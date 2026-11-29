@@ -77,6 +77,16 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    builds: only hand-off paths (SMD, `lws_cancel_service()`) are (G-661).
    A thread-ownership fix needs an inventory of every public entry point,
    setters included.
+   `lws_set_timeout()` / `_us()` may be used on another pt's wsi since
+   16208fae8 (all under the pt lock, `close_decided` a byte, owner woken);
+   most other wsi apis may not: a bitfield store from a foreign thread
+   races the owner's unlocked writes of the neighbouring bits (#3698).
+   Async-dns resolver sockets are per pt since 2e6c7c891, so a lookup only
+   touches its own pt's wsi.  A clang `-fsanitize=thread` DEBUG
+   `LWS_MAX_SMP=4` build of api-test-async-dns-smp shows these cross-pt
+   races, among ~40 pre-existing reports per run (alloc counter,
+   `lws_pt_now`, lock-debug reads, listener adoption onto another pt's fd
+   table): compare report families before and after, not totals.
    `lws_set_timeout()` takes the context lock and `LWS_CALLBACK_CLOSED`
    runs with the cx and pt locks held: a protocol mutex that CLOSED takes
    must never be held while calling `lws_set_timeout()` (or any lws api),
