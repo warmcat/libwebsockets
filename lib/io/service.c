@@ -2141,7 +2141,13 @@ lws_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 	pt = &context->pt[tsi];
 	pt->inside_service = 1;
 #if LWS_MAX_SMP > 1
-	pt->self = pthread_self();
+	/*
+	 * Other threads read it any time, to tell if they are us
+	 * (lws_pthread_self_to_tsi()): only write it when it changes, ie, the
+	 * first time we service the pt
+	 */
+	if (!pthread_equal(pt->self, pthread_self()))
+		pt->self = pthread_self();
 #endif
 
 	if (context->event_loop_ops->run_pt) {
