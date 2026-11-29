@@ -58,6 +58,14 @@ lws_async_ipc_create(const struct lws_async_ipc_info *info);
 LWS_VISIBLE LWS_EXTERN void
 lws_async_ipc_destroy(struct lws_async_ipc **ipc);
 
+/*
+ * lws_async_ipc_queue_payload() - queue a message, connecting if need be
+ *
+ * An ipc's connection is made on the service thread queueing a message while
+ * it has none, and is serviced there, so with more than one service thread,
+ * only use an ipc from that one, eg, from callbacks on connections serviced
+ * by it.  Its callback comes on that thread too.
+ */
 LWS_VISIBLE LWS_EXTERN int
 lws_async_ipc_queue_payload(struct lws_async_ipc *ipc,
 			    const void *payload, size_t len);

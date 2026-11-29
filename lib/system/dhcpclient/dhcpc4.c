@@ -362,11 +362,13 @@ lws_dhcpc4_retry_conn(struct lws_sorted_usec_list *sul)
 	/* create the UDP socket aimed at the server */
 
 	r->retry_count_write = 0;
-	r->wsi_raw = lws_create_adopt_udp(r->context->vhost_system, "0.0.0.0",
-					  68, LWS_CAUDP_PF_PACKET |
-					      LWS_CAUDP_BROADCAST,
-					  "lws-dhcp4client", (const char *)&r[1],
-					  NULL, NULL, &bo2, "dhcpc");
+	/* on pt 0 with our suls, so all of it is on one thread */
+	r->wsi_raw = lws_create_adopt_udp_tsi(r->context->vhost_system,
+					      "0.0.0.0", 68, LWS_CAUDP_PF_PACKET |
+						      LWS_CAUDP_BROADCAST,
+					      "lws-dhcp4client",
+					      (const char *)&r[1], NULL, 0,
+					      NULL, &bo2, "dhcpc");
 	lwsl_debug("%s: created wsi_raw: %s\n", __func__, lws_wsi_tag(r->wsi_raw));
 	if (!r->wsi_raw) {
 		lwsl_err("%s: unable to create udp skt\n", __func__);

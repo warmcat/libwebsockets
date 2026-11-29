@@ -42,8 +42,9 @@ struct lws_async_ipc {
 
 	struct lws              *wsi;
 	lws_dll2_owner_t        msg_queue;
-	lws_sorted_usec_list_t  sul_timeout;
+	lws_sorted_usec_list_t  sul_timeout;	/* on tsi, with wsi */
 
+	int                     tsi;	/* service thread of the connection */
 	int                     connecting;
 };
 
@@ -150,7 +151,7 @@ callback_async_ipc(struct lws *wsi, enum lws_callback_reasons reason,
 		lwsl_notice("lws_async_ipc: RAW_CONNECTED / ESTABLISHED\n");
 		if (ipc) {
 			ipc->connecting = 0;
-			lws_sul_schedule(ipc->cx, 0, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
+			lws_sul_schedule(ipc->cx, ipc->tsi, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
 			lws_callback_on_writable(wsi);
 
 			if (ipc->cb) {
@@ -189,7 +190,7 @@ callback_async_ipc(struct lws *wsi, enum lws_callback_reasons reason,
 				lws_free(msg);
 
 				/* Extend timeout on successful write, expecting a response soon */
-				lws_sul_schedule(ipc->cx, 0, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
+				lws_sul_schedule(ipc->cx, ipc->tsi, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
 			}
 
 			if(!lws_dll2_is_empty(&ipc->msg_queue))
@@ -258,8 +259,19 @@ lws_async_ipc_connect(struct lws_async_ipc *ipc)
 	/* Actually, we should just use the context's internal logic, or register dynamically? */
 	/* The cleanest way is to use a custom protocol array for the client connection. */
 
+	/*
+	 * The connection goes on the service thread asking for it, and its
+	 * timeout must fire there too, since it closes it
+	 */
+	ipc->tsi = lws_pthread_self_to_tsi(ipc->cx);
+	if (ipc->tsi < 0) {
+		lwsl_cx_err(ipc->cx, "not called from a service thread");
+		ipc->tsi = 0;
+		return 1;
+	}
+
 	ipc->connecting = 1;
-	lws_sul_schedule(ipc->cx, 0, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
+	lws_sul_schedule(ipc->cx, ipc->tsi, &ipc->sul_timeout, lws_async_ipc_timeout_cb, 5 * LWS_US_PER_SEC);
 
 	ipc->wsi = lws_client_connect_via_info(&i);
 	if (!ipc->wsi) {

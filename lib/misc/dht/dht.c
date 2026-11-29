@@ -1647,8 +1647,15 @@ lws_dht_create(const lws_dht_info_t *info)
 #endif
 
 	if (info->port >= 0) {
-		ctx->wsi_v4 = lws_create_adopt_udp(ctx->vhost, "0.0.0.0", info->port, LWS_CAUDP_BIND,
-						   lws_dht_protocol.name, ctx->iface, NULL, ctx, NULL, "dht-v4");
+		/*
+		 * On pt 0 with the dht's suls, so its sockets' rx and its
+		 * timers change its state on the same thread
+		 */
+		ctx->wsi_v4 = lws_create_adopt_udp_tsi(ctx->vhost, "0.0.0.0",
+						       info->port, LWS_CAUDP_BIND,
+						       lws_dht_protocol.name,
+						       ctx->iface, NULL, 0, ctx,
+						       NULL, "dht-v4");
 		if (!ctx->wsi_v4) {
 			lwsl_err("lws_create_adopt_udp v4 failed for port %d\n", info->port);
 			goto fail;
@@ -1656,8 +1663,11 @@ lws_dht_create(const lws_dht_info_t *info)
 		*((struct lws_dht_ctx **)lws_wsi_user(ctx->wsi_v4)) = ctx;
 
 		if (info->ipv6) {
-			ctx->wsi_v6 = lws_create_adopt_udp(ctx->vhost, "::", info->port, LWS_CAUDP_BIND,
-							   lws_dht_protocol.name, ctx->iface, NULL, ctx, NULL, "dht-v6");
+			ctx->wsi_v6 = lws_create_adopt_udp_tsi(ctx->vhost, "::",
+							info->port, LWS_CAUDP_BIND,
+							lws_dht_protocol.name,
+							ctx->iface, NULL, 0, ctx,
+							NULL, "dht-v6");
 			if (ctx->wsi_v6)
 				*((struct lws_dht_ctx **)lws_wsi_user(ctx->wsi_v6)) = ctx;
 			/* It's OK if IPv6 fails if not supported */

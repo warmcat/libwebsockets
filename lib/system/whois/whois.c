@@ -59,7 +59,9 @@ lws_whois_destroy(struct lws_whois *w)
 		return;
 
 	lws_sul_cancel(&w->sul_deadline);
+	lws_context_lock(w->args.context, __func__); /* ------- context { */
 	lws_dll2_remove(&w->list);
+	lws_context_unlock(w->args.context); /* ----------------- } context */
 	lws_free(w);
 }
 
@@ -584,10 +586,22 @@ LWS_VISIBLE int
 lws_whois_query(const struct lws_whois_args *args)
 {
 	struct lws_whois *w;
+	int tsi;
 
 	if (!args || !args->context || !args->domain ||
 	    lws_context_is_being_destroyed(args->context))
 		return 1;
+
+	/*
+	 * A query belongs to the service thread asking: its connections are
+	 * made there, so its deadline is kept there too, and closes them on
+	 * their own thread
+	 */
+	tsi = lws_pthread_self_to_tsi(args->context);
+	if (tsi < 0) {
+		lwsl_cx_err(args->context, "not called from a service thread");
+		return 1;
+	}
 
 	w = lws_zalloc(sizeof(*w), "whois_query");
 	if (!w)
@@ -597,11 +611,13 @@ lws_whois_query(const struct lws_whois_args *args)
 	lws_strncpy(w->domain, args->domain, sizeof(w->domain));
 	w->args.domain = w->domain;
 
-	/* so it can't outlive the context */
+	/* so it can't outlive the context: other threads' queries are on it */
+	lws_context_lock(args->context, __func__); /* ----------- context { */
 	lws_dll2_add_tail(&w->list, &args->context->whois_owner);
+	lws_context_unlock(args->context); /* ------------------- } context */
 
 	/* one deadline for the whole query, including any referral */
-	lws_sul_schedule(args->context, 0, &w->sul_deadline,
+	lws_sul_schedule(args->context, tsi, &w->sul_deadline,
 			 lws_whois_deadline_cb, (lws_usec_t)(args->timeout_ms ?
 				args->timeout_ms : LWS_WHOIS_TIMEOUT_DEFAULT_MS) *
 				LWS_US_PER_MS);

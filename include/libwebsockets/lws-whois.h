@@ -87,6 +87,9 @@ struct lws_whois_args {
  * Returns 0 if the query was successfully initiated, or nonzero if failed.
  * The results are delivered asynchronously via the callback in args, which
  * is only called if this returned 0.
+ *
+ * Call it from a service thread, eg, a callback: the query's connections and
+ * its callback are on that service thread.
  */
 #if defined(LWS_WITH_SYS_WHOIS)
 LWS_VISIBLE LWS_EXTERN int
