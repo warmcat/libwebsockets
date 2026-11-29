@@ -422,6 +422,7 @@ _lws_vhost_bind_wsi(struct lws_vhost *vh, struct lws *wsi, int tls_hs)
 	const struct lws_protocols *p = NULL, *np = NULL;
 	const lws_retry_bo_t *old_rbo = NULL;
 	char policy_moved = 0;
+	int bound;
 
 	if (wsi->a.vhost == vh)
 		return 0;
@@ -569,7 +570,8 @@ _lws_vhost_bind_wsi(struct lws_vhost *vh, struct lws *wsi, int tls_hs)
 	}
 #endif
 
-	vh->count_bound_wsi++;
+	/* the count is only stable under the lock: other pts bind too */
+	bound = ++vh->count_bound_wsi;
 
 	/* relink him on the new vhost's equivalent protocol, if there is one */
 
@@ -597,8 +599,9 @@ _lws_vhost_bind_wsi(struct lws_vhost *vh, struct lws *wsi, int tls_hs)
 	lwsl_wsi_debug(wsi, "vh %s: wsi %s/%s, count_bound_wsi %d\n", vh->name,
 			wsi->role_ops ? wsi->role_ops->name : "none",
 			wsi->a.protocol ? wsi->a.protocol->name : "none",
-			vh->count_bound_wsi);
-	assert(wsi->a.vhost->count_bound_wsi > 0);
+			bound);
+	assert(bound > 0);
+	(void)bound;
 
 	return 0;
 }
