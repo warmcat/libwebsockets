@@ -388,7 +388,11 @@ lws_pthread_self_to_tsi(struct lws_context *context)
 		return 0;
 
 	for (n = 0; n < context->count_threads; n++) {
-		if (pthread_equal(ps, pt->self))
+		pthread_t self;
+
+		/* its own thread writes it, see lws_service_tsi() */
+		lws_pthread_t_get(&pt->self, &self);
+		if (pthread_equal(ps, self))
 			return n;
 		pt++;
 	}
@@ -1904,6 +1908,29 @@ lws_strcmp_wildcard(const char *wildcard, size_t wlen, const char *check,
 
 #if defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
 
+/*
+ * Only the thread taking or giving back the lock writes lock_owner, but every
+ * thread that wants the lock first reads it, to see if it is the owner
+ * already (lws_pthread_t_get()).  lock_depth is only read after lock_owner
+ * said it is ours.
+ */
+
+static int
+lws_mutex_refcount_owner_is_me(const struct lws_mutex_refcount *mr)
+{
+	pthread_t o;
+
+	lws_pthread_t_get(&mr->lock_owner, &o);
+
+	return pthread_equal(o, pthread_self());
+}
+
+static void
+lws_mutex_refcount_owner_set(struct lws_mutex_refcount *mr, pthread_t o)
+{
+	lws_pthread_t_set(&mr->lock_owner, &o);
+}
+
 void
 lws_mutex_refcount_init(struct lws_mutex_refcount *mr)
 {
@@ -1911,13 +1938,7 @@ lws_mutex_refcount_init(struct lws_mutex_refcount *mr)
 	mr->last_lock_reason = NULL;
 	mr->lock_depth = 0;
 	mr->metadata = 0;
-#ifdef __PTW32_H
-	/* If we use implementation of PThreads for Win that is
-	 * distributed by VCPKG */
 	memset(&mr->lock_owner, 0, sizeof(pthread_t));
-#else
-	mr->lock_owner = 0;
-#endif
 }
 
 void
@@ -1939,14 +1960,7 @@ lws_mutex_refcount_lock(struct lws_mutex_refcount *mr, const char *reason)
 	 *
 	 *  - it can be false and change to a different tid that is also false
 	 */
-#ifdef __PTW32_H
-	/* If we use implementation of PThreads for Win that is
-	 * distributed by VCPKG */
-	if (pthread_equal(mr->lock_owner, pthread_self()))
-#else
-	if (mr->lock_owner == pthread_self())
-#endif
-	{
+	if (lws_mutex_refcount_owner_is_me(mr)) {
 		/* atomic because we only change it if we own the lock */
 		mr->lock_depth++;
 		return;
@@ -1955,7 +1969,7 @@ lws_mutex_refcount_lock(struct lws_mutex_refcount *mr, const char *reason)
 	pthread_mutex_lock(&mr->lock);
 	/* atomic because only we can have the lock */
 	mr->last_lock_reason = reason;
-	mr->lock_owner = pthread_self();
+	lws_mutex_refcount_owner_set(mr, pthread_self());
 	mr->lock_depth = 1;
 	//lwsl_notice("tid %d: lock %s\n", mr->tid, reason);
 }
@@ -1963,18 +1977,15 @@ lws_mutex_refcount_lock(struct lws_mutex_refcount *mr, const char *reason)
 void
 lws_mutex_refcount_unlock(struct lws_mutex_refcount *mr)
 {
+	pthread_t none;
+
 	if (--mr->lock_depth)
 		/* atomic because only thread that has the lock can unlock */
 		return;
 
 	mr->last_lock_reason = "free";
-#ifdef __PTW32_H
-	/* If we use implementation of PThreads for Win that is
-	 * distributed by VCPKG */
-	memset(&mr->lock_owner, 0, sizeof(pthread_t));
-#else
-	mr->lock_owner = 0;
-#endif
+	memset(&none, 0, sizeof(none));
+	lws_mutex_refcount_owner_set(mr, none);
 	// lwsl_notice("tid %d: unlock %s\n", mr->tid, mr->last_lock_reason);
 	pthread_mutex_unlock(&mr->lock);
 }
@@ -1982,26 +1993,19 @@ lws_mutex_refcount_unlock(struct lws_mutex_refcount *mr)
 void
 lws_mutex_refcount_assert_held(struct lws_mutex_refcount *mr)
 {
-#ifdef __PTW32_H
-	/* If we use implementation of PThreads for Win that is
-	 * distributed by VCPKG */
-	assert(pthread_equal(mr->lock_owner, pthread_self()) && mr->lock_depth);
-#else
-	assert(mr->lock_owner == pthread_self() && mr->lock_depth);
-#endif
+	assert(lws_mutex_refcount_owner_is_me(mr) && mr->lock_depth);
 }
 
 /*
  * Lock order checking, for debug builds: see the lock order comment above
  * lws_context_lock() in private-lib-core.h.  Only whether the calling thread
- * owns a lock is looked at, which only the calling thread can change, so
- * nothing races here.
+ * owns a lock is looked at, which only the calling thread can change.
  */
 
 static int
 lws_mutex_refcount_held_by_me(const struct lws_mutex_refcount *mr)
 {
-	return mr->lock_depth && pthread_equal(mr->lock_owner, pthread_self());
+	return lws_mutex_refcount_owner_is_me(mr) && mr->lock_depth;
 }
 
 /*

@@ -392,6 +392,23 @@ extern "C" {
 #define lws_memory_barrier()
 #endif
 
+#if defined(LWS_HAVE_PTHREAD_H)
+/*
+ * A pthread_t one thread writes while others read it, to see if it is them,
+ * eg, a lock's owner or a pt's service thread: they must see it whole, and
+ * any recent value will do, since only the thread itself can make the answer
+ * yes.  Where the compiler has them, these are relaxed atomics, which also
+ * tells a thread sanitizer they are meant.
+ */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__PTW32_H)
+#define lws_pthread_t_get(_p, _o)	__atomic_load(_p, _o, __ATOMIC_RELAXED)
+#define lws_pthread_t_set(_p, _v)	__atomic_store(_p, _v, __ATOMIC_RELAXED)
+#else
+#define lws_pthread_t_get(_p, _o)	(*(_o) = *(_p))
+#define lws_pthread_t_set(_p, _v)	(*(_p) = *(_v))
+#endif
+#endif
+
 
 struct lws_ring {
 	void *buf;

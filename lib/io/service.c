@@ -2144,10 +2144,14 @@ lws_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 	/*
 	 * Other threads read it any time, to tell if they are us
 	 * (lws_pthread_self_to_tsi()): only write it when it changes, ie, the
-	 * first time we service the pt
+	 * first time we service the pt.  Only we write it, so our own read
+	 * needn't be atomic.
 	 */
-	if (!pthread_equal(pt->self, pthread_self()))
-		pt->self = pthread_self();
+	if (!pthread_equal(pt->self, pthread_self())) {
+		pthread_t self = pthread_self();
+
+		lws_pthread_t_set(&pt->self, &self);
+	}
 #endif
 
 	if (context->event_loop_ops->run_pt) {
