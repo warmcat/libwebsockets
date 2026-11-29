@@ -256,12 +256,41 @@ __lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	wsi->pending_timeout = (char)reason;
 }
 
+/*
+ * The timeout is armed on the wsi's own pt.  When we are another of the
+ * context's service threads, eg, a listener's, accepting onto the idlest pt,
+ * or one retiring a resolver socket another pt services, that pt only sees
+ * the new deadline when it next wakes: wake it now, or a LWS_TO_KILL_ASYNC
+ * waits on whatever it was blocked on.
+ */
+
+static void
+lws_set_timeout_wake_owner(struct lws *wsi)
+{
+#if LWS_MAX_SMP > 1
+	struct lws_context *cx = wsi->a.context;
+
+	if (lws_pthread_self_to_tsi(cx) != wsi->tsi &&
+	    cx->pt[(int)wsi->tsi].pipe_wsi)
+		lws_plat_pipe_signal(cx, wsi->tsi);
+#else
+	(void)wsi;
+#endif
+}
+
 void
 lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 {
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
 
 	lws_context_lock(pt->context, __func__);
+
+	/*
+	 * Everything of the wsi's we look at or change here is under its pt's
+	 * lock, so another of the context's service threads may set its
+	 * timeout as well as its own one, see the api docs
+	 */
+	lws_pt_lock(pt, __func__);
 
 	/* a decided close stands, see __lws_set_timeout() */
 	if (wsi->close_decided && secs != LWS_TO_KILL_SYNC) {
@@ -274,17 +303,15 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	 * code that asks what the wsi waits on, eg, to refresh it on rx, must
 	 * not find a deadline that no longer exists, and arm it again
 	 */
-	lws_pt_lock(pt, __func__);
 	lws_dll2_remove(&wsi->sul_timeout.list);
-	if (!secs)
+	if (!secs) {
 		wsi->pending_timeout = NO_PENDING_TIMEOUT;
-	lws_pt_unlock(pt);
-
-	if (!secs)
 		goto bail;
+	}
 
 	if (secs == LWS_TO_KILL_SYNC) {
 		lwsl_wsi_debug(wsi, "TO_KILL_SYNC");
+		lws_pt_unlock(pt);
 		lws_context_unlock(pt->context);
 		lws_close_free_wsi(wsi, LWS_CLOSE_STATUS_NOSTATUS,
 				   "to sync kill");
@@ -294,13 +321,12 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	if (secs == LWS_TO_KILL_ASYNC)
 		secs = 0;
 
-	if (reason == PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE && secs > 0) {
-		if (wsi->immortal_substream_count > 0) {
-			lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %d immortal substreams", wsi->immortal_substream_count);
-			lws_context_unlock(pt->context);
-			return;
-		}
+	if (reason == PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE && secs > 0 &&
+	    wsi->immortal_substream_count > 0) {
+		lwsl_wsi_info(wsi, "Refusing to set idle keepalive timeout because it has %d immortal substreams", wsi->immortal_substream_count);
+		goto bail;
 	}
+
 	/*
 	 * An immortal stream (eg, ws over h2) must not be timed out for being
 	 * idle, but once its close has started, bounding how long the close
@@ -309,14 +335,19 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	if (secs && wsi->mux_stream_immortal && lwsi_close(wsi) == LCS_NONE)
 		lwsl_wsi_err(wsi, "on immortal stream %d %d", reason, secs);
 
-	lws_pt_lock(pt, __func__);
 	__lws_set_timeout(wsi, reason, secs);
 	if (!secs)
 		/* LWS_TO_KILL_ASYNC */
 		wsi->close_decided = 1;
+
 	lws_pt_unlock(pt);
+	lws_set_timeout_wake_owner(wsi);
+	lws_context_unlock(pt->context);
+
+	return;
 
 bail:
+	lws_pt_unlock(pt);
 	lws_context_unlock(pt->context);
 }
 
@@ -325,23 +356,22 @@ lws_set_timeout_us(struct lws *wsi, enum pending_timeout reason, lws_usec_t us)
 {
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
 
+	/* all under the pt lock, as lws_set_timeout() */
+	lws_pt_lock(pt, __func__);
+
 	/* a decided close stands, see __lws_set_timeout() */
 	if (wsi->close_decided) {
 		lwsl_wsi_debug(wsi, "close decided, ignoring reason %d", reason);
-		return;
+		goto bail;
 	}
 
 	/* with none armed in its place, it waits on nothing, as above */
-	lws_pt_lock(pt, __func__);
 	lws_dll2_remove(&wsi->sul_timeout.list);
-	if (!us)
+	if (!us) {
 		wsi->pending_timeout = NO_PENDING_TIMEOUT;
-	lws_pt_unlock(pt);
+		goto bail;
+	}
 
-	if (!us)
-		return;
-
-	lws_pt_lock(pt, __func__);
 	/*
 	 * Arm the callback like __lws_set_timeout() does... a wsi that never
 	 * went through lws_set_timeout() still has a NULL cb here, and a sul
@@ -355,6 +385,12 @@ lws_set_timeout_us(struct lws *wsi, enum pending_timeout reason, lws_usec_t us)
 			     (unsigned long long)us, reason);
 
 	wsi->pending_timeout = (char)reason;
+	lws_pt_unlock(pt);
+	lws_set_timeout_wake_owner(wsi);
+
+	return;
+
+bail:
 	lws_pt_unlock(pt);
 }
 

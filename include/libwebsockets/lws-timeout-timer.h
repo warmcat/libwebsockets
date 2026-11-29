@@ -110,6 +110,15 @@ enum pending_timeout {
  *		LWS_TO_KILL_SYNC to close it synchronously if you know the
  *		wsi is not the one currently being serviced.  0 removes any
  *		timeout, leaving the wsi with NO_PENDING_TIMEOUT.
+ *
+ * With LWS_MAX_SMP > 1, this may be called from another thread than the one
+ * servicing wsi, eg, another service thread closing a connection of its pt
+ * with LWS_TO_KILL_ASYNC: the wsi's thread is woken to act on it.  The caller
+ * must know wsi can't be freed meanwhile, eg, it holds the context lock, and
+ * hears of wsi's close under it.  LWS_TO_KILL_SYNC closes wsi on the calling
+ * thread, so it may only be used on the wsi's own one.  With LWS_MAX_SMP 1
+ * there are no locks: other threads must hand the work to the service
+ * thread, eg, with lws_cancel_service().
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs);

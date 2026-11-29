@@ -1440,8 +1440,13 @@ struct lws {
 	unsigned int			cache_secs;
 	int				close_cause_arg; /* errno, timeout... */
 
+	/*
+	 * LWS_TO_KILL_ASYNC set.  Not a bitfield: it's only accessed under
+	 * the pt lock, but lws_set_timeout() may set it from another service
+	 * thread, while the owner writes its other bitfields without a lock
+	 */
+	uint8_t				close_decided;
 
-	unsigned int			close_decided:1; /* LWS_TO_KILL_ASYNC set */
 	unsigned int			mux_substream:1;
 	/*
 	 * lws' own, carrying nothing the user asked for, so it has nothing to
