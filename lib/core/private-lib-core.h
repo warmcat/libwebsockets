@@ -1079,25 +1079,32 @@ struct lws_context {
 	uint8_t		protocol_init_done;
 	uint8_t		doing_protocol_init;
 
-	unsigned int deprecated:1;
-	unsigned int interrupted:1;
-	unsigned int inside_context_destroy:1;
-	unsigned int being_destroyed:1;
-	unsigned int service_no_longer_possible:1;
-	unsigned int being_destroyed2:1;
-	unsigned int requested_stop_internal_loops:1;
+	/* only set while the context is created */
 	unsigned int privs_dropped:1;
-	unsigned int done_protocol_destroy_cb:1;
-	unsigned int evlib_finalize_destroy_after_int_loops_stop:1;
 	unsigned int max_fds_unrelated_to_ulimit:1;
-	unsigned int policy_updated:1;
+
+	/*
+	 * Set while the service threads run, by one thread while the others
+	 * read them, or by more than one: bytes of their own, for the same
+	 * reason as protocol_init_done
+	 */
+	uint8_t		deprecated;
+	uint8_t		interrupted;
+	uint8_t		inside_context_destroy;
+	uint8_t		being_destroyed;
+	uint8_t		service_no_longer_possible;
+	uint8_t		being_destroyed2;
+	uint8_t		requested_stop_internal_loops;
+	uint8_t		done_protocol_destroy_cb;
+	uint8_t		evlib_finalize_destroy_after_int_loops_stop;
+	uint8_t		policy_updated;
 #if defined(LWS_WITH_ROUTING)
-	unsigned int nl_initial_done:1;
+	uint8_t		nl_initial_done;
 	/* a route dump was still running, ask again when it ends */
-	unsigned int nl_dump_again:1;
+	uint8_t		nl_dump_again;
 #endif
 	/* some interface has acquired an IP, via SMD "ipacq" */
-	unsigned int ipacq_seen:1;
+	uint8_t		ipacq_seen;
 
 	unsigned short count_threads;
 	unsigned short undestroyed_threads;

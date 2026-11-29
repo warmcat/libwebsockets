@@ -616,17 +616,22 @@ struct lws_context_per_thread {
 
 	unsigned char tid;
 
-	unsigned char inside_service:1;
-	unsigned char inside_lws_service:1;
-	unsigned char event_loop_foreign:1;
-	unsigned char event_loop_destroy_processing_done:1;
-	unsigned char event_loop_pt_unused:1;
-	unsigned char destroy_self:1;
-	unsigned char is_destroyed:1;
-	unsigned char now_external:1;
+	/*
+	 * Not bitfields: the pt's own thread writes some on every service,
+	 * while other threads read them (now_external, when they schedule
+	 * on to us) or write others (destroy)
+	 */
+	uint8_t inside_service;
+	uint8_t inside_lws_service;
+	uint8_t event_loop_foreign;
+	uint8_t event_loop_destroy_processing_done;
+	uint8_t event_loop_pt_unused;
+	uint8_t destroy_self;
+	uint8_t is_destroyed;
+	uint8_t now_external;
 	/**< the thread's time is the embedder's input (now_us, now_wall), set
 	 * with lws_service_set_now(), not the platform's clock */
-	unsigned char accept_pause_warned:1;
+	uint8_t accept_pause_warned;
 	/**< we logged that a full fds table paused this pt's listeners */
 
 	lws_usec_t now_us;	/* now_external: the monotonic time, and */
