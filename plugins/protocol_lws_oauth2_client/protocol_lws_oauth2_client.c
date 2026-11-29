@@ -135,6 +135,18 @@ struct vhd_oauth2_client {
 	lws_log_ratelimit_t rl_evict_peer; /* a peer at its cap evicting */
 	lws_log_ratelimit_t rl_evict_vhost; /* the vhost at its cap evicting */
 
+	/*
+	 * With LWS_MAX_SMP > 1, /oauth/login, /oauth/callback and the expiry
+	 * of an entry nobody claimed may each be on a different thread.  The
+	 * list, and which entries are claimed, and by which server wsi, are
+	 * under lock.  A claimed entry is only used by the thread of the wsi
+	 * that claimed it, whose /api/token client is on that thread too.
+	 *
+	 * Expiry runs holding its pt lock, so this lock is taken after that,
+	 * and nothing that takes a pt lock, eg, cancelling a sul or closing a
+	 * wsi, is done holding it.
+	 */
+	lws_pthread_mutex(lock)
 	lws_dll2_owner_t pending_auth_list;
 };
 
@@ -147,7 +159,7 @@ struct pending_auth_state {
 	lws_sorted_usec_list_t sul;
 	struct vhd_oauth2_client *vhd;
 
-	struct lws *wsi_server;
+	struct lws *wsi_server; /* written under vhd->lock */
 	struct lws *wsi_client;
 
 	/*
@@ -160,7 +172,7 @@ struct pending_auth_state {
 	 * live client wsi still holds it as its user_space (write-after-free
 	 * and a double free).
 	 */
-	uint8_t claimed;
+	uint8_t claimed; /* vhd->lock */
 
 	/* the host key of the peer that asked for the login, per-peer cap */
 	char peer[LWS_HOST_KEY_LEN];
@@ -427,6 +439,18 @@ oauth_lejp_cb(struct lejp_ctx *ctx, char reason)
  * once BOTH legs are done.  The TIMEOUT_PENDING sul is also cancelled so a
  * late 5min timeout cannot free ps under a still-live wsi either.
  */
+/* ps is no longer listed: nothing else can find it */
+
+static void
+pending_auth_free(struct pending_auth_state *ps)
+{
+	lws_sul_cancel(&ps->sul);
+	lejp_destruct(&ps->jctx);
+	free(ps);
+}
+
+/* not holding vhd->lock */
+
 static void
 pending_auth_release(struct pending_auth_state *ps)
 {
@@ -436,52 +460,82 @@ pending_auth_release(struct pending_auth_state *ps)
 	if (ps->wsi_server || ps->wsi_client)
 		return;
 
-	lws_sul_cancel(&ps->sul);
+	lws_pthread_mutex_lock(&ps->vhd->lock); /* +++++++++++++++++++++ vhd */
 	lws_dll2_remove(&ps->list);
-	lejp_destruct(&ps->jctx);
-	free(ps);
+	lws_pthread_mutex_unlock(&ps->vhd->lock); /* ------------------- vhd */
+
+	pending_auth_free(ps);
 }
 
+/* the server leg's own thread sets or clears it */
+
+static void
+pending_auth_set_server(struct pending_auth_state *ps, struct lws *wsi)
+{
+	lws_pthread_mutex_lock(&ps->vhd->lock); /* +++++++++++++++++++++ vhd */
+	ps->wsi_server = wsi;
+	lws_pthread_mutex_unlock(&ps->vhd->lock); /* ------------------- vhd */
+}
+
+/*
+ * The listed entry of this server wsi, on the wsi's own thread, so the entry
+ * stays ours after the lock is dropped
+ */
+
+static struct pending_auth_state *
+pending_auth_of_server(struct vhd_oauth2_client *vhd, struct lws *wsi)
+{
+	struct pending_auth_state *ps = NULL;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->pending_auth_list)) {
+		struct pending_auth_state *s = lws_container_of(d,
+					struct pending_auth_state, list);
+
+		if (s->wsi_server == wsi) {
+			ps = s;
+			break;
+		}
+	} lws_end_foreach_dll(d);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	return ps;
+}
+
+/*
+ * The 5min validity of the auth code elapsed for an entry no /oauth/callback
+ * claimed, on the thread it was scheduled on.  A claim cancels the sul, and
+ * the legs only exist once an entry is claimed, so an unclaimed entry has no
+ * wsi to close.  If another thread claimed or evicted it as the sul came due,
+ * it is that thread's, and it waits for us to return before it frees it.
+ */
 static void
 sul_pending_auth_cb(lws_sorted_usec_list_t *sul)
 {
 	struct pending_auth_state *ps = lws_container_of(sul,
 					struct pending_auth_state, sul);
+	struct vhd_oauth2_client *vhd = ps->vhd;
+	int ours;
 
-	if (ps->wsi_server || ps->wsi_client) {
-		/* a callback is still mid-exchange at 5min: not routine */
-		lwsl_vhost_notice(ps->vhd->vhost, "%s: login from %s timed "
-				  "out mid-exchange (server=%p, client=%p)",
-				  __func__, ps->peer, (void *)ps->wsi_server,
-				  (void *)ps->wsi_client);
-	} else {
-		lwsl_vhost_info(ps->vhd->vhost, "%s: unclaimed login from %s "
-				"expired", __func__, ps->peer);
-		lwsl_ratelimit_notice(&ps->vhd->rl_expired,
-				      OAUTH2_ROUTINE_LOG_INTERVAL_US,
-				      "%s: %s: unclaimed login from %s "
-				      "expired\n", __func__,
-				      lws_get_vhost_name(ps->vhd->vhost),
-				      ps->peer);
-	}
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	ours = !ps->claimed && !lws_dll2_is_detached(&ps->list);
+	if (ours)
+		lws_dll2_remove(&ps->list);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 
-	/*
-	 * The 5min validity of the auth code elapsed.  Close any still-live
-	 * wsis; their close callbacks clear the matching back-pointer and
-	 * call pending_auth_release(), so ps is freed only after both legs
-	 * are gone -- never while a wsi still references it (which was a
-	 * use-after-free in the old "free ps here unconditionally" code).
-	 */
-	if (ps->wsi_server)
-		lws_wsi_close(ps->wsi_server, LWS_TO_KILL_ASYNC);
-	if (ps->wsi_client)
-		lws_wsi_close(ps->wsi_client, LWS_TO_KILL_ASYNC);
+	if (!ours)
+		return;
 
-	/*
-	 * If both legs already finished, no close callback will fire, so
-	 * release here.  Otherwise the close callbacks do it.
-	 */
-	pending_auth_release(ps);
+	lwsl_vhost_info(vhd->vhost, "%s: unclaimed login from %s expired",
+			__func__, ps->peer);
+	lwsl_ratelimit_notice(&vhd->rl_expired,
+			      OAUTH2_ROUTINE_LOG_INTERVAL_US,
+			      "%s: %s: unclaimed login from %s expired\n",
+			      __func__, lws_get_vhost_name(vhd->vhost),
+			      ps->peer);
+
+	pending_auth_free(ps);
 }
 
 /*
@@ -504,14 +558,20 @@ sul_pending_auth_cb(lws_sorted_usec_list_t *sul)
  * frees it at once.
  *
  * \p from_peer_out is set to how many unclaimed entries \p peer has pending
- * once the newcomer is admitted, not counting the newcomer, and
- * \p evicted_out to whether one of them had to make way for it.
+ * once the newcomer is admitted, not counting the newcomer, and \p evicted_out
+ * to the entry that had to make way for it, or NULL.  It is unlisted, and
+ * the caller frees it once it has dropped the lock.
+ *
+ * Called holding vhd->lock.  The newcomer is listed later, after the lock was
+ * dropped, so with LWS_MAX_SMP > 1 the caps may be overshot by one entry per
+ * other service thread logging in at the same moment.
  *
  * Returns 0 if the newcomer may be added, nonzero to refuse it.
  */
 static int
 pending_auth_make_room(struct vhd_oauth2_client *vhd, const char *peer,
-		       unsigned int *from_peer_out, int *evicted_out)
+		       unsigned int *from_peer_out,
+		       struct pending_auth_state **evicted_out)
 {
 	struct pending_auth_state *oldest = NULL, *oldest_peer = NULL;
 	unsigned int from_peer = 0;
@@ -533,7 +593,7 @@ pending_auth_make_room(struct vhd_oauth2_client *vhd, const char *peer,
 	} lws_end_foreach_dll(d);
 
 	*from_peer_out = from_peer;
-	*evicted_out = 0;
+	*evicted_out = NULL;
 
 	if (vhd->max_pending_auths_per_peer &&
 	    from_peer >= vhd->max_pending_auths_per_peer) {
@@ -545,9 +605,9 @@ pending_auth_make_room(struct vhd_oauth2_client *vhd, const char *peer,
 				      "auths, evicting its oldest\n",
 				      lws_get_vhost_name(vhd->vhost), peer,
 				      from_peer);
-		pending_auth_release(oldest_peer);
+		lws_dll2_remove(&oldest_peer->list);
 		*from_peer_out = from_peer - 1;
-		*evicted_out = 1;
+		*evicted_out = oldest_peer;
 
 		return 0;
 	}
@@ -576,8 +636,8 @@ pending_auth_make_room(struct vhd_oauth2_client *vhd, const char *peer,
 			      oldest->peer);
 	if (!strcmp(oldest->peer, peer))
 		(*from_peer_out)--;
-	*evicted_out = 1;
-	pending_auth_release(oldest);
+	lws_dll2_remove(&oldest->list);
+	*evicted_out = oldest;
 
 	return 0;
 }
@@ -621,6 +681,7 @@ callback_lws_oauth2_client(struct lws *wsi, enum lws_callback_reasons reason,
 
 		vhd->context = lws_get_context(wsi);
 		vhd->vhost = lws_get_vhost(wsi);
+		lws_pthread_mutex_init(&vhd->lock);
 		vhd->cookie_name = "auth_session";
 		vhd->max_pending_auths = OAUTH2_DEFAULT_MAX_PENDING_AUTHS;
 		vhd->max_pending_auths_per_peer =
@@ -728,7 +789,8 @@ callback_lws_oauth2_client(struct lws *wsi, enum lws_callback_reasons reason,
 			struct pending_auth_state *ps;
 			char peer[LWS_HOST_KEY_LEN];
 			unsigned int from_peer = 0;
-			int evicted = 0;
+			struct pending_auth_state *evicted = NULL;
+			int refuse, was_evicted;
 			uint8_t rand_bytes[32];
 			uint8_t hash[32];
 			char code_challenge[64];
@@ -766,8 +828,14 @@ callback_lws_oauth2_client(struct lws *wsi, enum lws_callback_reasons reason,
 			 */
 			lws_get_peer_host_key(wsi, peer, sizeof(peer));
 
-			if (pending_auth_make_room(vhd, peer, &from_peer,
-						   &evicted)) {
+			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++ vhd */
+			refuse = pending_auth_make_room(vhd, peer, &from_peer,
+							&evicted);
+			lws_pthread_mutex_unlock(&vhd->lock); /* ------- vhd */
+			was_evicted = !!evicted;
+			if (evicted)
+				pending_auth_free(evicted);
+			if (refuse) {
 				lws_return_http_status(wsi,
 					HTTP_STATUS_SERVICE_UNAVAILABLE,
 					"Too many pending logins");
@@ -1049,11 +1117,17 @@ rand_fail:
 				return lws_http_transaction_completed(wsi);
 			}
 
-			lws_dll2_add_tail(&ps->list, &vhd->pending_auth_list);
+			/*
+			 * Its expiry is set before another thread can find it
+			 * listed, and claim it, which cancels it
+			 */
 			lws_sul_schedule(vhd->context, 0, &ps->sul,
 					 sul_pending_auth_cb,
 					 OAUTH2_PENDING_AUTH_SECS *
 							 LWS_US_PER_SEC);
+			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++ vhd */
+			lws_dll2_add_tail(&ps->list, &vhd->pending_auth_list);
+			lws_pthread_mutex_unlock(&vhd->lock); /* ------- vhd */
 
 			{
 				char enc_uri[512];
@@ -1108,7 +1182,7 @@ rand_fail:
 			 * the ratelimited eviction notice speaks for it.
 			 */
 			from_peer++;
-			if (!evicted && !(from_peer & (from_peer - 1)))
+			if (!was_evicted && !(from_peer & (from_peer - 1)))
 				lwsl_wsi_notice(wsi, "/oauth/login: %s (%u "
 						"pending from it): 302 -> "
 						"%s/api/authorize", peer,
@@ -1156,8 +1230,9 @@ rand_fail:
 				return lws_http_transaction_completed(wsi);
 			}
 
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-						   lws_dll2_get_head(&vhd->pending_auth_list)) {
+			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++ vhd */
+			lws_start_foreach_dll(struct lws_dll2 *, d,
+					lws_dll2_get_head(&vhd->pending_auth_list)) {
 				struct pending_auth_state *s = lws_container_of(d, struct pending_auth_state, list);
 				/*
 				 * A state is single-use: an entry already
@@ -1171,7 +1246,17 @@ rand_fail:
 					ps = s;
 					break;
 				}
-			} lws_end_foreach_dll_safe(d, d1);
+			} lws_end_foreach_dll(d);
+
+			/*
+			 * Claim it before anything else can fail: from here the
+			 * entry belongs to this wsi alone, on our thread, and no
+			 * later callback, nor its expiry, can select it,
+			 * whichever way we leave.
+			 */
+			if (ps)
+				ps->claimed = 1;
+			lws_pthread_mutex_unlock(&vhd->lock); /* ------- vhd */
 
 			if (!ps) {
 				lwsl_wsi_notice(wsi, "/oauth/callback: invalid / expired state");
@@ -1181,13 +1266,9 @@ rand_fail:
 			}
 
 			/*
-			 * Claim it before anything else can fail: from here the
-			 * entry belongs to this wsi alone and no later callback
-			 * can select it, whichever way we leave.
+			 * We found it! Suspend timeout.  If it is due right now
+			 * on another thread, this waits for it to see the claim
 			 */
-			ps->claimed = 1;
-
-			// We found it! Suspend timeout
 			lws_sul_cancel(&ps->sul);
 
 			/*
@@ -1279,7 +1360,7 @@ rand_fail:
 			}
 
 			lws_strncpy(ps->code, code_in, sizeof(ps->code));
-			ps->wsi_server = wsi;
+			pending_auth_set_server(ps, wsi);
 			lws_get_peer_simple(wsi, ps->client_ip,
 					    sizeof(ps->client_ip));
 
@@ -1327,7 +1408,7 @@ rand_fail:
 					lwsl_wsi_notice(wsi, "/oauth/callback: "
 							"token exchange body "
 							"would truncate");
-					ps->wsi_server = NULL;
+					pending_auth_set_server(ps, NULL);
 					pending_auth_release(ps);
 					lws_return_http_status(wsi,
 						HTTP_STATUS_BAD_REQUEST,
@@ -1411,7 +1492,7 @@ rand_fail:
 				 * No client wsi was created, so the server leg is
 				 * the only owner; clear wsi_server and release.
 				 */
-				ps->wsi_server = NULL;
+				pending_auth_set_server(ps, NULL);
 				ps->wsi_client = NULL;
 				pending_auth_release(ps);
 				lws_return_http_status(wsi,
@@ -1451,14 +1532,7 @@ rand_fail:
 			break;
 
 		// Find if this WSI belongs to a pending auth state that just finished
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->pending_auth_list)) {
-			struct pending_auth_state *s = lws_container_of(d, struct pending_auth_state, list);
-			if (s->wsi_server == wsi) {
-				ps = s;
-				break;
-			}
-		} lws_end_foreach_dll_safe(d, d1);
+		ps = pending_auth_of_server(vhd, wsi);
 
 		if (!ps)
 			break;
@@ -1505,7 +1579,7 @@ rand_fail:
 			 * pending_auth_release() tear ps down only when the client
 			 * leg is also done.
 			 */
-			ps->wsi_server = NULL;
+			pending_auth_set_server(ps, NULL);
 			pending_auth_release(ps);
 			return lws_http_transaction_completed(wsi);
 		}
@@ -1533,7 +1607,7 @@ rand_fail:
 				     vhd->cookie_name,
 				     (int)strlen(ps->token),
 				     (int)strlen(vhd->cookie_domain));
-			ps->wsi_server = NULL;
+			pending_auth_set_server(ps, NULL);
 			pending_auth_release(ps);
 			lws_return_http_status(wsi,
 					HTTP_STATUS_INTERNAL_SERVER_ERROR,
@@ -1647,7 +1721,7 @@ rand_fail:
 		 * path, don't free ps outright if the /api/token client wsi is
 		 * still alive -- it still references ps as its user_space.
 		 */
-		ps->wsi_server = NULL;
+		pending_auth_set_server(ps, NULL);
 		pending_auth_release(ps);
 
 		/* headers-only 302 (set-cookies + Location): under h2 the HEADERS
@@ -1662,17 +1736,18 @@ rand_fail:
 		if (!vhd)
 			break;
 
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->pending_auth_list)) {
-			struct pending_auth_state *s = lws_container_of(d, struct pending_auth_state, list);
-			if (s->wsi_server == wsi) {
+		{
+			struct pending_auth_state *s =
+					pending_auth_of_server(vhd, wsi);
+
+			if (s) {
 				/* The /oauth/callback server wsi closed (eg the
 				 * browser gave up).  Detach the server leg; ps is
 				 * released if the client leg is also done. */
-				s->wsi_server = NULL;
+				pending_auth_set_server(s, NULL);
 				pending_auth_release(s);
 			}
-		} lws_end_foreach_dll_safe(d, d1);
+		}
 		break;
 	}
 
@@ -1863,11 +1938,10 @@ rand_fail:
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 					   lws_dll2_get_head(&vhd->pending_auth_list)) {
 			struct pending_auth_state *ps = lws_container_of(d, struct pending_auth_state, list);
-			lws_sul_cancel(&ps->sul);
-			lejp_destruct(&ps->jctx);
 			lws_dll2_remove(&ps->list);
-			free(ps);
+			pending_auth_free(ps);
 		} lws_end_foreach_dll_safe(d, d1);
+		lws_pthread_mutex_destroy(&vhd->lock);
 		break;
 	}
 
