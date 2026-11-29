@@ -379,9 +379,12 @@ lws_adopt_descriptor_vhost2(struct lws *new_wsi, lws_adoption_type type,
 		if (new_wsi->io->do_bind) {
 			new_wsi->io->listener = 1;
 #if defined(LWS_WITH_SERVER)
+			/* the list is changed under it, see vhost.c */
+			lws_context_lock(new_wsi->a.context, __func__);
 			if (!lws_dll2_owner(&new_wsi->listen_list))
 				lws_dll2_add_tail(&new_wsi->listen_list,
 						  &new_wsi->a.vhost->listen_wsi);
+			lws_context_unlock(new_wsi->a.context);
 #endif
 		}
 	}

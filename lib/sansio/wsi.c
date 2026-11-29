@@ -1835,16 +1835,30 @@ lws_pmo_get_str(const struct lws_http_mount *mount, const char *name,
 }
 
 
+/*
+ * Every protocol of every vhost is called back, on the pt's thread.  Other
+ * threads may create and destroy vhosts meanwhile, under the context lock.
+ * We don't call back holding it, but each vhost is held while its protocols
+ * are called back, by a count of its bound wsi like a real bound wsi's: the
+ * vhost, its protocols and its place on the list stay until it drops to 0.
+ */
 int lws_broadcast(struct lws_context_per_thread *pt, int reason, void *in,
 		size_t len) {
-	struct lws_vhost *v = lws_vhost_first(pt->context);
+	struct lws_context *cx = pt->context;
 	lws_fakewsi_def_plwsa(pt);
+	struct lws_vhost *v, *next;
 	int n, ret = 0;
 
-	lws_fakewsi_prep_plwsa_ctx(pt->context);
+	lws_fakewsi_prep_plwsa_ctx(cx);
 #if !defined(LWS_PLAT_FREERTOS) && LWS_MAX_SMP > 1
-	((struct lws *)plwsa)->tsi = (char)(int)(pt - &pt->context->pt[0]);
+	((struct lws *)plwsa)->tsi = (char)(int)(pt - &cx->pt[0]);
 #endif
+
+	lws_context_lock(cx, __func__); /* ---------------------- context { */
+	v = lws_vhost_first(cx);
+	if (v)
+		v->count_bound_wsi++;
+	lws_context_unlock(cx); /* ------------------------------ } context */
 
 	while (v) {
 		const struct lws_protocols *p = v->protocols;
@@ -1860,7 +1874,16 @@ int lws_broadcast(struct lws_context_per_thread *pt, int reason, void *in,
 			p++;
 		}
 
-		v = lws_vhost_next(v);
+		lws_context_lock(cx, __func__); /* -------------- context { */
+		next = lws_vhost_next(v);
+		if (next)
+			next->count_bound_wsi++;
+		if (!--v->count_bound_wsi && v->being_destroyed)
+			/* it waited for us to finish with it */
+			__lws_vhost_destroy2(v);
+		lws_context_unlock(cx); /* ---------------------- } context */
+
+		v = next;
 	}
 
 	return ret;

@@ -241,7 +241,7 @@ bail:
  *
  * A stream listener is paused while no pt has room for another connection
  * (lws_accept_modulation()), and, on a tls vhost, while the tls restriction
- * is reached (lws_gate_accepts()).  Each of those decides from both, so one
+ * is reached (lws_accept_gate()).  Each of those decides from both, so one
  * opening never undoes the other's pause: a listener with POLLIN that then
  * declines to accept would be readable for ever, and spin the loop.
  */
@@ -255,7 +255,7 @@ lws_accept_listener_open(struct lws *wsi)
 		return -1;
 
 #if defined(LWS_WITH_TLS)
-	if (wsi->a.vhost->tls.use_ssl && cx->tls_gate_accepts)
+	if (wsi->a.vhost->tls.use_ssl && lws_tls_restrict_reached(cx))
 		return 0;
 #endif
 
@@ -274,7 +274,7 @@ lws_accept_listener_open(struct lws *wsi)
  * in effect would otherwise keep the POLLIN it was inserted with, and its
  * connects, declined at accept, keep it readable: the loop spins.  It takes
  * the same decision now; whichever pause is lifted later reopens it with the
- * rest, since it is on the list they walk.
+ * rest, since it is in its pt's fds table, which they walk.
  *
  * Call with the listener's pt lock held.
  */
@@ -309,9 +309,9 @@ static void
 lws_accept_modulation(struct lws_context_per_thread *pt)
 {
 	struct lws_context *cx = pt->context;
-	struct lws_vhost *vh;
 	struct lws_pollargs pa1;
 	int n, allow = 0, acted = 0, open;
+	unsigned int u;
 
 	for (n = 0; n < cx->count_threads; n++)
 		if (!cx->pt[n].accept_full) {
@@ -319,19 +319,20 @@ lws_accept_modulation(struct lws_context_per_thread *pt)
 			break;
 		}
 
-	for (vh = lws_vhost_first(cx); vh; vh = lws_vhost_next(vh)) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				      lws_dll2_get_head(&vh->listen_wsi)) {
-			struct lws *wsi = lws_container_of(d, struct lws,
-							   listen_list);
+	/*
+	 * Our listeners are in our fds table, which our lock guards, unlike
+	 * the vhosts' listen lists, which other threads change under the
+	 * context lock, that we can't take after ours
+	 */
+	for (u = 0; u < pt->fds_count; u++) {
+		struct lws *wsi = wsi_from_fd_tsi(cx, (int)pt->tid,
+						  pt->fds[u].fd);
 
-			if (wsi->tsi == pt->tid &&
-			    (open = lws_accept_listener_open(wsi)) >= 0) {
-				_lws_change_pollfd(wsi, open ? 0 : LWS_POLLIN,
-						   open ? LWS_POLLIN : 0, &pa1);
-				acted = 1;
-			}
-		} lws_end_foreach_dll(d);
+		if (wsi && (open = lws_accept_listener_open(wsi)) >= 0) {
+			_lws_change_pollfd(wsi, open ? 0 : LWS_POLLIN,
+					   open ? LWS_POLLIN : 0, &pa1);
+			acted = 1;
+		}
 	}
 
 	if (!allow && acted && !pt->accept_pause_warned) {
@@ -350,6 +351,33 @@ lws_accept_modulation(struct lws_context_per_thread *pt)
 	}
 }
 
+/*
+ * Flag the pts other than self (a tsi, or -1) to decide again for their own
+ * listeners on their own thread (lws_accept_modulation_recheck())
+ */
+static void
+lws_accept_recheck_others(struct lws_context *cx, int self)
+{
+#if LWS_MAX_SMP > 1
+	int n;
+
+	/*
+	 * What changed must be visible before any pt we flag clears its flag
+	 * and looks
+	 */
+	lws_memory_barrier();
+
+	for (n = 0; n < cx->count_threads; n++)
+		if (n != self && cx->pt[n].pipe_wsi) {
+			cx->pt[n].accept_recheck = 1;
+			lws_plat_pipe_signal(cx, n);
+		}
+#else
+	(void)cx;
+	(void)self;
+#endif
+}
+
 /* the pt's fds table was changed, with its lock held */
 static void
 lws_accept_room_changed(struct lws_context_per_thread *pt)
@@ -357,31 +385,41 @@ lws_accept_room_changed(struct lws_context_per_thread *pt)
 	struct lws_context *cx = pt->context;
 	unsigned char full = (unsigned int)pt->fds_count >=
 					cx->fd_limit_per_thread - 1;
-#if LWS_MAX_SMP > 1
-	int n;
-#endif
 
 	if (cx->being_destroyed || pt->accept_full == full)
 		return;
 
 	pt->accept_full = full;
 
-#if LWS_MAX_SMP > 1
-	/*
-	 * Our accept_full must be visible before any pt we flag clears its
-	 * flag and looks at the others' (lws_accept_modulation_recheck())
-	 */
-	lws_memory_barrier();
-
-	for (n = 0; n < cx->count_threads; n++)
-		if (n != pt->tid && cx->pt[n].pipe_wsi) {
-			cx->pt[n].accept_recheck = 1;
-			lws_plat_pipe_signal(cx, n);
-		}
-#endif
-
+	lws_accept_recheck_others(cx, (int)pt->tid);
 	lws_accept_modulation(pt);
 }
+
+#if defined(LWS_WITH_TLS)
+/*
+ * The tls restriction was reached, or is no longer: tls vhosts' stream
+ * listeners stop, or start again, taking new connections.  Each pt decides
+ * for its own (lws_accept_listener_open()), as when the fds tables fill.
+ * Called from any thread, holding at most our own pt's lock.
+ */
+void
+lws_accept_gate(struct lws_context *cx)
+{
+	int self = lws_pthread_self_to_tsi(cx);
+
+	lwsl_cx_info(cx, "tls restriction %s",
+		     lws_tls_restrict_reached(cx) ? "reached" : "lifted");
+
+	lws_accept_recheck_others(cx, self);
+
+	if (self < 0 || cx->being_destroyed)
+		return;
+
+	lws_pt_lock(&cx->pt[self], __func__);
+	lws_accept_modulation(&cx->pt[self]);
+	lws_pt_unlock(&cx->pt[self]);
+}
+#endif
 
 #if LWS_MAX_SMP > 1
 /* on the pt's service thread, when its event pipe was signalled */

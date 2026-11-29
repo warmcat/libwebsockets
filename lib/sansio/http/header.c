@@ -977,8 +977,12 @@ lws_add_http_header_status(struct lws *wsi, unsigned int _code,
 
 #if defined(LWS_ROLE_QUIC)
 	if (lws_wsi_is_h2(wsi) || !wsi->mux_substream) {
-		struct lws_vhost *vh = lws_vhost_first(wsi->a.context);
+		struct lws_vhost *vh;
 		int quic_listening = 0;
+
+		/* other threads change the vhost and listen lists under it */
+		lws_context_lock(wsi->a.context, __func__); /* --- context { */
+		vh = lws_vhost_first(wsi->a.context);
 		while (vh) {
 			if (vh->listen_port == wsi->a.vhost->listen_port) {
 				lws_start_foreach_dll_safe(struct lws_dll2 *, d, d_tmp, lws_dll2_get_head(&vh->listen_wsi)) {
@@ -994,6 +998,7 @@ lws_add_http_header_status(struct lws *wsi, unsigned int _code,
 				break;
 			vh = lws_vhost_next(vh);
 		}
+		lws_context_unlock(wsi->a.context); /* ----------- } context */
 			if (quic_listening) {
 				char buf[64];
 				int n = lws_snprintf(buf, sizeof(buf), "h3=\":%d\"; ma=2592000", wsi->a.vhost->listen_port);

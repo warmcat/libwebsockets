@@ -416,11 +416,17 @@ alpn_cb_openhitls(HITLS_Ctx *ctx, uint8_t **selectedProto,
 /*
  * Is either tls restriction, of sessions or of handshakes in progress, at its
  * limit?  Then nothing more may borrow (lws_tls_restrict_borrow()), and new
- * connections are refused: stream listeners are paused (lws_gate_accepts()),
+ * connections are refused: stream listeners are paused (lws_accept_gate()),
  * validated new quic connections refused (lws_tls_quic_admit()).
+ *
+ * Every pt borrows and returns, so the counts, and tls_gate_accepts that says
+ * which way the listeners were last told, are under cx->tls_restrict_lock.
+ * That is a leaf: nothing is called holding it, so it can be taken under any
+ * other lws lock, eg, the pt lock a wsi's socket leaves the fds table under.
  */
-int
-lws_tls_restrict_reached(struct lws_context *cx)
+
+static int
+__lws_tls_restrict_reached(struct lws_context *cx)
 {
 	return (cx->simultaneous_ssl_restriction &&
 		cx->simultaneous_ssl >= cx->simultaneous_ssl_restriction) ||
@@ -430,33 +436,62 @@ lws_tls_restrict_reached(struct lws_context *cx)
 }
 
 int
+lws_tls_restrict_reached(struct lws_context *cx)
+{
+	int n;
+
+	lws_tls_restrict_lock(cx); /* +++++++++++++++++++++++ tls restrict */
+	n = __lws_tls_restrict_reached(cx);
+	lws_tls_restrict_unlock(cx); /* --------------------- tls restrict */
+
+	return n;
+}
+
+/*
+ * After the counts changed, with the lock held: do the listeners need telling?
+ * Only the change is acted on, after the lock is let go (lws_accept_gate()).
+ */
+
+static int
+__lws_tls_restrict_gate_changed(struct lws_context *cx)
+{
+	char on = (char)__lws_tls_restrict_reached(cx);
+
+	if (cx->tls_gate_accepts == on)
+		return 0;
+
+	cx->tls_gate_accepts = on;
+
+	return 1;
+}
+
+int
 lws_tls_restrict_borrow(struct lws *wsi)
 {
 	struct lws_context *cx = wsi->a.context;
+	int ssl, hs, gate;
+
+	lws_tls_restrict_lock(cx); /* +++++++++++++++++++++++ tls restrict */
+
+	ssl = cx->simultaneous_ssl;
+	hs = cx->simultaneous_ssl_handshake;
 
 	if (cx->simultaneous_ssl_restriction &&
-	    cx->simultaneous_ssl >= cx->simultaneous_ssl_restriction) {
-		lwsl_notice("%s: tls connection limit %d\n", __func__,
-			    cx->simultaneous_ssl);
+	    ssl >= cx->simultaneous_ssl_restriction) {
+		lws_tls_restrict_unlock(cx); /* ------------- tls restrict */
+		lwsl_notice("%s: tls connection limit %d\n", __func__, ssl);
 		return 1;
 	}
 
 	if (cx->simultaneous_ssl_handshake_restriction &&
-	    cx->simultaneous_ssl_handshake >=
-			    cx->simultaneous_ssl_handshake_restriction) {
-		lwsl_notice("%s: tls handshake limit %d\n", __func__,
-			    cx->simultaneous_ssl_handshake);
+	    hs >= cx->simultaneous_ssl_handshake_restriction) {
+		lws_tls_restrict_unlock(cx); /* ------------- tls restrict */
+		lwsl_notice("%s: tls handshake limit %d\n", __func__, hs);
 		return 1;
 	}
 
 	cx->simultaneous_ssl++;
 	cx->simultaneous_ssl_handshake++;
-	wsi->io->tls_borrowed_hs = 1;
-	wsi->io->tls_borrowed = 1;
-
-	lwsl_info("%s: %d -> %d\n", __func__,
-		  cx->simultaneous_ssl - 1,
-		  cx->simultaneous_ssl);
 
 	assert(!cx->simultaneous_ssl_restriction ||
 			cx->simultaneous_ssl <=
@@ -465,67 +500,90 @@ lws_tls_restrict_borrow(struct lws *wsi)
 			cx->simultaneous_ssl_handshake <=
 				cx->simultaneous_ssl_handshake_restriction);
 
+	gate = __lws_tls_restrict_gate_changed(cx);
+
+	lws_tls_restrict_unlock(cx); /* --------------------- tls restrict */
+
+	/* only the wsi's own thread looks at these */
+	wsi->io->tls_borrowed_hs = 1;
+	wsi->io->tls_borrowed = 1;
+
+	lwsl_info("%s: %d -> %d\n", __func__, ssl, ssl + 1);
+
 #if defined(LWS_WITH_SERVER)
-	lws_gate_accepts(cx, lws_tls_restrict_reached(cx));
+	if (gate)
+		lws_accept_gate(cx);
+#else
+	(void)gate;
 #endif
 
 	return 0;
 }
 
+/*
+ * Give back the handshake part (hs) or the session part (ssl), or both, of
+ * what the wsi borrowed
+ */
+
 static void
-_lws_tls_restrict_return(struct lws *wsi)
+lws_tls_restrict_give_back(struct lws *wsi, int ssl, int hs)
 {
-#if defined(LWS_WITH_SERVER)
 	struct lws_context *cx = wsi->a.context;
+	int gate, was_ssl, was_hs;
+
+	lws_tls_restrict_lock(cx); /* +++++++++++++++++++++++ tls restrict */
+
+	was_ssl = cx->simultaneous_ssl;
+	was_hs = cx->simultaneous_ssl_handshake;
+	cx->simultaneous_ssl -= ssl;
+	cx->simultaneous_ssl_handshake -= hs;
 
 	assert(cx->simultaneous_ssl_handshake >= 0);
 	assert(cx->simultaneous_ssl >= 0);
 
-	lws_gate_accepts(cx, lws_tls_restrict_reached(cx));
+	gate = __lws_tls_restrict_gate_changed(cx);
+
+	lws_tls_restrict_unlock(cx); /* --------------------- tls restrict */
+
+	if (ssl)
+		lwsl_info("%s: %d -> %d\n", __func__, was_ssl, was_ssl - 1);
+	if (hs)
+		lwsl_info("%s: hs %d -> %d\n", __func__, was_hs, was_hs - 1);
+
+#if defined(LWS_WITH_SERVER)
+	if (gate)
+		lws_accept_gate(cx);
+#else
+	(void)gate;
 #endif
 }
 
 void
 lws_tls_restrict_return_handshake(struct lws *wsi)
 {
-	struct lws_context *cx = wsi->a.context;
-
-	/* we're just returning the hs part */
+	/* we're just returning the hs part, one time per wsi */
 
 	if (!wsi->io->tls_borrowed_hs)
 		return;
 
-	wsi->io->tls_borrowed_hs = 0; /* return it one time per wsi */
-	cx->simultaneous_ssl_handshake--;
-
-	lwsl_info("%s:  %d -> %d\n", __func__,
-		  cx->simultaneous_ssl_handshake + 1,
-		  cx->simultaneous_ssl_handshake);
-
-	_lws_tls_restrict_return(wsi);
+	wsi->io->tls_borrowed_hs = 0;
+	lws_tls_restrict_give_back(wsi, 0, 1);
 }
 
 void
 lws_tls_restrict_return(struct lws *wsi)
 {
-	struct lws_context *cx = wsi->a.context;
+	int hs;
 
 	if (!wsi->io->tls_borrowed)
 		return;
 
-	wsi->io->tls_borrowed = 0;
-	cx->simultaneous_ssl--;
-
-	lwsl_info("%s: %d -> %d\n", __func__,
-		  cx->simultaneous_ssl + 1,
-		  cx->simultaneous_ssl);
-
 	/* We're returning everything, even if hs didn't complete */
 
-	if (wsi->io->tls_borrowed_hs)
-		lws_tls_restrict_return_handshake(wsi);
-	else
-		_lws_tls_restrict_return(wsi);
+	hs = wsi->io->tls_borrowed_hs;
+	wsi->io->tls_borrowed = 0;
+	wsi->io->tls_borrowed_hs = 0;
+	lws_tls_restrict_give_back(wsi, 1, hs);
 }
 
 void

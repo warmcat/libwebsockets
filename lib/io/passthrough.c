@@ -1148,6 +1148,9 @@ lws_qpt_listener(struct lws_vhost *sv)
 {
 	struct lws_vhost *v;
 
+	/* the vhost and listen lists are only stable under it */
+	lws_context_assert_lock_held(sv->context);
+
 	for (v = lws_vhost_first(sv->context); v; v = lws_vhost_next(v)) {
 		if (v->being_destroyed || !lws_vhost_shares_listener(sv, v))
 			continue;
@@ -2414,18 +2417,11 @@ lws_relayed_dgram_tx(struct lws *wsi, struct lws *nwsi, lws_sockfd_type fd,
 	 * need not be the client's that the caller chose the socket by
 	 */
 	if (nwsi->a.vhost) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				lws_dll2_get_head(&nwsi->a.vhost->listen_wsi)) {
-			struct lws *lw = lws_container_of(d, struct lws,
-							  listen_list);
+		lws_sockfd_type lfd = lws_vhost_udp_listener_fd(nwsi->a.vhost,
+					(int)nwsi->tsi, relay.sa4.sin_family);
 
-			if (lw->io->udp && lw->io->udp->sa46.sa4.sin_family ==
-						relay.sa4.sin_family &&
-			    lws_socket_is_valid(lw->io->desc.sockfd)) {
-				fd = lw->io->desc.sockfd;
-				break;
-			}
-		} lws_end_foreach_dll(d);
+		if (lws_socket_is_valid(lfd))
+			fd = lfd;
 	}
 
 	n = (int)sendto(fd, (const char *)b, LWS_POSIX_LENGTH_CAST((size_t)n + len),

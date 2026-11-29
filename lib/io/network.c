@@ -1012,19 +1012,11 @@ lws_io_send_dgram(struct lws *wsi, const uint8_t *buf, size_t len,
 #if defined(LWS_WITH_SERVER)
 	if (dest && !lwsi_role_client(nwsi) && nwsi->io->udp && nwsi->a.vhost &&
 	    nwsi->io->udp->sa46.sa4.sin_family != dest->sa4.sin_family) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				lws_dll2_get_head(&nwsi->a.vhost->listen_wsi)) {
-			struct lws *lw = lws_container_of(d, struct lws,
-							  listen_list);
+		lws_sockfd_type lfd = lws_vhost_udp_listener_fd(nwsi->a.vhost,
+					(int)nwsi->tsi, dest->sa4.sin_family);
 
-			if (lw->io->udp &&
-			    lw->io->udp->sa46.sa4.sin_family ==
-						dest->sa4.sin_family &&
-			    lws_socket_is_valid(lw->io->desc.sockfd)) {
-				fd = lw->io->desc.sockfd;
-				break;
-			}
-		} lws_end_foreach_dll(d);
+		if (lws_socket_is_valid(lfd))
+			fd = lfd;
 	}
 #endif
 

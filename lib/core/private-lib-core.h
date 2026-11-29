@@ -1045,9 +1045,12 @@ struct lws_context {
 	/* how many of the pool one mux connection's streams may hold */
 	unsigned int max_http_header_pool_per_mux;
 	int simultaneous_ssl_restriction;
-	int simultaneous_ssl;
+	int simultaneous_ssl;		/* under tls_restrict_lock */
 	int simultaneous_ssl_handshake_restriction;
-	int simultaneous_ssl_handshake;
+	int simultaneous_ssl_handshake;	/* under tls_restrict_lock */
+#if defined(LWS_WITH_TLS) && defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+	lws_mutex_t	tls_restrict_lock; /* leaf, see lws_tls_restrict_borrow() */
+#endif
 #if defined(LWS_WITH_TLS_JIT_TRUST)
 	int		vh_idle_grace_ms;
 #endif
@@ -1068,7 +1071,7 @@ struct lws_context {
 	lws_route_uidx_t			route_uidx;
 #endif
 
-	char		tls_gate_accepts;
+	char		tls_gate_accepts;	/* under tls_restrict_lock */
 
 	/*
 	 * Set under the context lock by lws_protocol_init(); bytes of their
@@ -1565,6 +1568,14 @@ lws_lock_order_check_gated(struct lws_context *cx, const char *reason);
 #define lws_vhost_unlock(_a) (void)(_a)
 #define lws_pt_stats_lock(_a) (void)(_a)
 #define lws_pt_stats_unlock(_a) (void)(_a)
+#endif
+
+#if defined(LWS_WITH_TLS) && defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+#define lws_tls_restrict_lock(_c) (void)lws_mutex_lock((_c)->tls_restrict_lock)
+#define lws_tls_restrict_unlock(_c) lws_mutex_unlock((_c)->tls_restrict_lock)
+#else
+#define lws_tls_restrict_lock(_c) (void)(_c)
+#define lws_tls_restrict_unlock(_c) (void)(_c)
 #endif
 
 void

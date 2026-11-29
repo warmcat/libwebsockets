@@ -3025,6 +3025,8 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 		 * let a peer choose which thread drives its connection.
 		 */
 		if (!nwsi && wsi->a.vhost) {
+			/* other threads change the list, under the lock */
+			lws_context_lock(wsi->a.context, __func__); /* cx { */
 			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 					lws_dll2_get_head(&wsi->a.vhost->listen_wsi)) {
 				struct lws *lw = lws_container_of(d, struct lws,
@@ -3036,6 +3038,7 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 				if (nwsi)
 					break;
 			} lws_end_foreach_dll_safe(d, d1);
+			lws_context_unlock(wsi->a.context); /* } cx */
 		}
 #endif
 	}

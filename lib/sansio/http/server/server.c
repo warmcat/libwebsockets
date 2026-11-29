@@ -5151,12 +5151,20 @@ lws_http_transaction_completed(struct lws *wsi)
 			 */
 
 			if (wsi->a.vhost->tls.use_ssl &&
-			    wsi->a.context->simultaneous_ssl_restriction &&
-			    wsi->a.context->simultaneous_ssl ==
-				   wsi->a.context->simultaneous_ssl_restriction) {
-				lwsl_info("%s: simultaneous_ssl_restriction\n",
-					  __func__);
-				return 1;
+			    wsi->a.context->simultaneous_ssl_restriction) {
+				struct lws_context *cx = wsi->a.context;
+				int full;
+
+				lws_tls_restrict_lock(cx); /* ++ tls restrict */
+				full = cx->simultaneous_ssl ==
+					cx->simultaneous_ssl_restriction;
+				lws_tls_restrict_unlock(cx); /* - tls restrict */
+
+				if (full) {
+					lwsl_info("%s: simultaneous_ssl_"
+						  "restriction\n", __func__);
+					return 1;
+				}
 			}
 #endif
 		} else {

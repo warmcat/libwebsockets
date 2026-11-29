@@ -902,6 +902,12 @@ bail:
 static void
 lws_vhost_init_server_unlisten(struct lws_vhost *vhost)
 {
+	/*
+	 * Every pt has a listener of its own: closing one is a timeout set on
+	 * it, which is how another thread's wsi may be closed
+	 */
+	lws_context_assert_lock_held(vhost->context);
+
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&vhost->listen_wsi)) {
 		struct lws *wsi = lws_container_of(d, struct lws, listen_list);

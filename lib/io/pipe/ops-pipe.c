@@ -190,7 +190,9 @@ rops_handle_POLLIN_pipe(struct lws_context_per_thread *pt, struct lws *wsi,
 	 * is going down
 	 */
 
-	if(!lws_dll2_is_empty(&pt->context->owner_vh_being_destroyed)) {
+	/* destroy1 adds to it, and destroy2 takes off it, under the lock */
+	lws_context_lock(pt->context, __func__); /* ------------ context { */
+	if (!lws_dll2_is_empty(&pt->context->owner_vh_being_destroyed)) {
 
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				      lws_dll2_get_head(&pt->context->owner_vh_being_destroyed)) {
@@ -198,18 +200,21 @@ rops_handle_POLLIN_pipe(struct lws_context_per_thread *pt, struct lws *wsi,
 				lws_container_of(d, struct lws_vhost,
 						 vh_being_destroyed_list);
 
-			lws_vhost_lock(v); /* -------------- vh { */
+			/*
+			 * Binds and unbinds are under the context lock, so its
+			 * count is stable here, as for lws_vhost_destroy().
+			 * Not under the vh lock: closing takes the pt lock.
+			 */
 			v->count_bound_wsi++;
 			__lws_vhost_destroy_pt_wsi_dieback_start(v);
 			v->count_bound_wsi--;
-			int do_destroy2 = !v->count_bound_wsi && v->being_destroyed;
-			lws_vhost_unlock(v); /* } vh -------------- */
 
-			if (do_destroy2)
+			if (!v->count_bound_wsi && v->being_destroyed)
 				__lws_vhost_destroy2(v);
 
 		} lws_end_foreach_dll_safe(d, d1);
 	}
+	lws_context_unlock(pt->context); /* ------------------- } context */
 
 #endif
 

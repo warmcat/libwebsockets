@@ -946,18 +946,24 @@ struct lws_vhost {
 	 * trust store */
 #endif
 
+	/*
+	 * Set under the context lock while every pt services the vhost's wsi
+	 * and reads it unlocked, eg, its listeners on each connect: bytes of
+	 * their own, so they never share a word with bits set at creation
+	 */
+	uint8_t being_destroyed;
+#if defined(LWS_ROLE_WT)
+	uint8_t wt_optin_warned;
+	/**< we logged that a protocol was refused a WebTransport session
+	 * for lack of its "webtransport" pvo, which is only done once */
+#endif
+
 	uint8_t allocated_vhost_protocols:1;
 	uint8_t created_vhost_protocols:1;
-	uint8_t being_destroyed:1;
 	uint8_t from_ss_policy:1;
 	uint8_t internal:1;
 	/**< lws made it for its own use, eg, "system": a peer's connection
 	 * may never be moved onto it by a name he sends */
-#if defined(LWS_ROLE_WT)
-	uint8_t wt_optin_warned:1;
-	/**< we logged that a protocol was refused a WebTransport session
-	 * for lack of its "webtransport" pvo, which is only done once */
-#endif
 #if defined(LWS_WITH_TLS_JIT_TRUST)
 	uint8_t 		grace_after_unref:1;
 	/* grace time / autodelete aoplies to us */
@@ -2598,6 +2604,10 @@ __lws_vhost_destroy_pt_wsi_dieback_start(struct lws_vhost *vh);
 
 int
 lws_vhost_compare_listen(struct lws_vhost *v1, struct lws_vhost *v2);
+#if defined(LWS_WITH_SERVER) && defined(LWS_WITH_UDP)
+lws_sockfd_type
+lws_vhost_udp_listener_fd(struct lws_vhost *vh, int tsi, int af);
+#endif
 
 /* nonzero if a connection that arrived on lv may be moved to v by name */
 int

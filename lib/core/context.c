@@ -1371,13 +1371,12 @@ lws_create_context(const struct lws_context_creation_info *info)
 #if defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
 	lws_mutex_refcount_init(&context->mr);
 #endif
+#if defined(LWS_WITH_TLS) && defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+	lws_mutex_init(context->tls_restrict_lock);
+#endif
 
 #if defined(LWS_PLAT_FREERTOS)
-#if defined(LWS_AMAZON_RTOS)
-	context->last_free_heap = xPortGetFreeHeapSize();
-#else
-	context->last_free_heap = esp_get_free_heap_size();
-#endif
+	context->last_free_heap = (uint32_t)lws_plat_free_heap();
 #endif
 
 #if defined(LWS_WITH_FILE_OPS)
@@ -3344,6 +3343,9 @@ next_l:
 			lws_pt_mutex_destroy(&context->pt[n]);
 
 		lws_mutex_refcount_destroy(&context->mr);
+#endif
+#if defined(LWS_WITH_TLS) && defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+		lws_mutex_destroy(context->tls_restrict_lock);
 #endif
 #if defined(LWS_WITH_NETWORK)
 		/* likewise the handoff locks, which the wsi frees above take */

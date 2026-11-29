@@ -286,18 +286,38 @@ lws_tls_check_cert_lifetime(struct lws_vhost *v)
 	return 0;
 }
 
+/*
+ * Other threads create and destroy vhosts meanwhile: each is held while it is
+ * checked, as lws_broadcast() does, which the check calls
+ */
 int
 lws_tls_check_all_cert_lifetimes(struct lws_context *context)
 {
-	struct lws_vhost *v = lws_vhost_first(context);
+	struct lws_vhost *v, *next;
+	int r = 0;
+
+	lws_context_lock(context, __func__); /* ----------------- context { */
+	v = lws_vhost_first(context);
+	if (v)
+		v->count_bound_wsi++;
+	lws_context_unlock(context); /* ------------------------- } context */
 
 	while (v) {
-		if (lws_tls_check_cert_lifetime(v) < 0)
-			return -1;
-		v = lws_vhost_next(v);
+		if (!r && lws_tls_check_cert_lifetime(v) < 0)
+			r = -1;
+
+		lws_context_lock(context, __func__); /* --------- context { */
+		next = r ? NULL : lws_vhost_next(v);
+		if (next)
+			next->count_bound_wsi++;
+		if (!--v->count_bound_wsi && v->being_destroyed)
+			__lws_vhost_destroy2(v);
+		lws_context_unlock(context); /* ----------------- } context */
+
+		v = next;
 	}
 
-	return 0;
+	return r;
 }
 
 /*
@@ -552,43 +572,6 @@ lws_tls_cert_updated(struct lws_context *context, const char *certpath,
 	return !!failed;
 }
 
-/*
- * The tls restriction was reached (on), or is no longer: tls vhosts' stream
- * listeners stop, or start again, taking new connections.  Only those: see
- * lws_accept_listener_open() for why the udp listeners on the list are left
- * alone, and how this and the fds table pause agree.
- */
-int
-lws_gate_accepts(struct lws_context *context, int on)
-{
-	struct lws_vhost *v = lws_vhost_first(context);
-	int open;
-
-	if (context->tls_gate_accepts == (char)on)
-		return 0;
-
-	lwsl_cx_info(context, "on = %d", on);
-
-	context->tls_gate_accepts = (char)on;
-
-	while (v) {
-		lws_start_foreach_dll(struct lws_dll2 *, d,
-				      lws_dll2_get_head(&v->listen_wsi)) {
-			struct lws *wsi = lws_container_of(d, struct lws,
-							   listen_list);
-
-			if (v->tls.use_ssl &&
-			    (open = lws_accept_listener_open(wsi)) >= 0 &&
-			    lws_change_pollfd(wsi, open ? 0 : LWS_POLLIN,
-						   open ? LWS_POLLIN : 0))
-				lwsl_cx_notice(context, "Unable to set POLLIN %d", on);
-		} lws_end_foreach_dll(d);
-
-		v = lws_vhost_next(v);
-	}
-
-	return 0;
-}
 #endif
 
 /*

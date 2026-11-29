@@ -249,6 +249,10 @@ int
 lws_accept_listener_open(struct lws *wsi);
 int
 __lws_accept_listener_arm(struct lws *wsi);
+#if defined(LWS_WITH_TLS)
+void
+lws_accept_gate(struct lws_context *cx);
+#endif
 #endif
 
 #if defined(LWS_WITH_SERVER) && LWS_MAX_SMP > 1

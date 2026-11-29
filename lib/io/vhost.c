@@ -925,18 +925,22 @@ lws_init_vhost_client_ssl(const struct lws_context_creation_info *info,
 void
 __lws_vhost_destroy_pt_wsi_dieback_start(struct lws_vhost *vh)
 {
-#if LWS_MAX_SMP > 1
-	/* calling pt thread has done its wsi dieback */
 	int tsi = lws_pthread_self_to_tsi(vh->context);
-#else
-	int tsi = 0;
-#endif
 	struct lws_context *ctx = vh->context;
-	struct lws_context_per_thread *pt = &ctx->pt[tsi];
+	struct lws_context_per_thread *pt;
 	unsigned int n;
 
+	/*
+	 * Not a service thread: each pt does its own when its event pipe is
+	 * signalled, see lws_vhost_destroy()
+	 */
+	if (tsi < 0)
+		return;
+
+	pt = &ctx->pt[tsi];
+
 #if LWS_MAX_SMP > 1
-	if (vh->close_flow_vs_tsi[lws_pthread_self_to_tsi(vh->context)])
+	if (vh->close_flow_vs_tsi[tsi])
 		/* this pt has already done its bit */
 		return;
 #endif
@@ -955,7 +959,15 @@ __lws_vhost_destroy_pt_wsi_dieback_start(struct lws_vhost *vh)
 	while (n < pt->fds_count) {
 		struct lws *wsi = wsi_from_fd_tsi(ctx, tsi, pt->fds[n].fd);
 
-		if (wsi && wsi->tsi == tsi && wsi->a.vhost == vh) {
+		/*
+		 * A listener still on our list is waiting for its pass on to
+		 * another vhost, handed to us by lws_vhost_destroy1()
+		 */
+		if (wsi && wsi->tsi == tsi && wsi->a.vhost == vh
+#if defined(LWS_WITH_SERVER)
+		    && lws_dll2_owner(&wsi->listen_list) != &vh->listen_wsi
+#endif
+		) {
 
 			lwsl_wsi_debug(wsi, "pt %d: closin, role %s", tsi,
 					    wsi->role_ops->name);
@@ -970,30 +982,160 @@ __lws_vhost_destroy_pt_wsi_dieback_start(struct lws_vhost *vh)
 
 #if LWS_MAX_SMP > 1
 	/* calling pt thread has done its wsi dieback */
-	vh->close_flow_vs_tsi[lws_pthread_self_to_tsi(vh->context)] = 1;
+	vh->close_flow_vs_tsi[tsi] = 1;
 #endif
 }
 
 #if defined(LWS_WITH_NETWORK)
+
+/*
+ * A vhost's listen list, like the vhost list, is changed under the context
+ * lock, from any thread: listeners are made, closed, or passed to another
+ * vhost there, and every pt has its own.  It is walked under it too.
+ */
 
 /* helper to interate every listen socket on any vhost and call cb on it */
 int
 lws_vhost_foreach_listen_wsi(struct lws_context *cx, void *arg,
 			     lws_dll2_foreach_cb_t cb)
 {
-	struct lws_vhost *v = lws_vhost_first(cx);
-	int n;
+	struct lws_vhost *v;
+	int n = 0;
 
-	while (v) {
+	lws_context_lock(cx, __func__); /* ---------------------- context { */
 
+	for (v = lws_vhost_first(cx); v && !n; v = lws_vhost_next(v))
 		n = lws_dll2_foreach_safe(&v->listen_wsi, arg, cb);
-		if (n)
-			return n;
 
-		v = lws_vhost_next(v);
-	}
+	lws_context_unlock(cx); /* ------------------------------ } context */
 
-	return 0;
+	return n;
+}
+
+#if defined(LWS_WITH_SERVER) && defined(LWS_WITH_UDP)
+/*
+ * The socket of one of vh's udp listeners of family af on thread tsi, or
+ * LWS_SOCK_INVALID.  Only one on the caller's own thread will do: only that
+ * thread may close it, so the fd is still it after we let go of the lock.
+ */
+lws_sockfd_type
+lws_vhost_udp_listener_fd(struct lws_vhost *vh, int tsi, int af)
+{
+	lws_sockfd_type fd = LWS_SOCK_INVALID;
+
+	lws_context_lock(vh->context, __func__); /* ------------- context { */
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vh->listen_wsi)) {
+		struct lws *lw = lws_container_of(d, struct lws, listen_list);
+
+		if (lw->tsi == tsi && lw->io->udp &&
+		    lw->io->udp->sa46.sa4.sin_family == af &&
+		    lws_socket_is_valid(lw->io->desc.sockfd)) {
+			fd = lw->io->desc.sockfd;
+			break;
+		}
+	} lws_end_foreach_dll(d);
+
+	lws_context_unlock(vh->context); /* --------------------- } context */
+
+	return fd;
+}
+#endif
+
+#endif
+
+#if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_SERVER)
+
+/*
+ * A listener of a vhost being destroyed: are other vhosts piggybacking on it?
+ * If so it is handed to one of them, so it stays open, otherwise it is closed.
+ * ipv4 and ipv6 listeners both match and are migrated.
+ *
+ * On the listener's own thread, since it reads its vhost and protocol without
+ * a lock when it accepts, or before any thread services it.  Call with the
+ * context and listener's pt locks held, and its vhost's count of bound wsi
+ * raised, so its unbind can't destroy the vhost before the protocol it had
+ * from there is replaced.
+ */
+
+static void
+__lws_vhost_listener_pass_on(struct lws *wsi)
+{
+	struct lws_vhost *vh = wsi->a.vhost;
+	const struct lws_protocols *pr;
+
+	lws_start_foreach_vhost(v, vh->context) {
+		if (v != vh && !v->being_destroyed &&
+		    lws_vhost_compare_listen(v, vh)) {
+			/*
+			 * This can only be a listen wsi, which is restricted:
+			 * it has no other bindings or states.  So we can
+			 * simply swap it to a vhost that has the same iface +
+			 * port, but is not closing.  Its protocol is one of
+			 * ours, which go with us: it takes v's.
+			 */
+
+			lwsl_vhost_notice(vh, "listen skt migrate -> %s",
+					  lws_vh_tag(v));
+
+			lws_dll2_remove(&wsi->listen_list);
+			lws_dll2_add_tail(&wsi->listen_list, &v->listen_wsi);
+
+			/*
+			 * If v sees it's being destroyed and in the unbind the
+			 * number of wsis bound to it falls to zero, it will
+			 * destroy itself opportunistically before we can
+			 * complete the transfer.  Add a fake wsi bind
+			 * temporarily to disallow this...
+			 */
+			v->count_bound_wsi++;
+			__lws_vhost_unbind_wsi(wsi);
+			lws_vhost_bind_wsi(v, wsi);
+			pr = NULL;
+			if (wsi->a.protocol && wsi->a.protocol->name)
+				pr = lws_vhost_name_to_protocol(v,
+						wsi->a.protocol->name);
+			wsi->a.protocol = pr ? pr : v->protocols;
+			/*
+			 * v may be tls where we were not, or the other way:
+			 * pause or reopen it for v
+			 */
+			__lws_accept_listener_arm(wsi);
+			/* ... remove the fake wsi bind */
+			v->count_bound_wsi--;
+
+			return;
+		}
+	} lws_end_foreach_vhost(v);
+
+	/* nobody else can use it */
+
+	lws_dll2_remove(&wsi->listen_list);
+	lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+}
+
+/* on the listener's thread, under the context lock (lws_pt_handoff()) */
+
+static void
+lws_vhost_listener_pass_on_cb(struct lws_context_per_thread *pt,
+			      struct lws *wsi, void *buf, size_t len)
+{
+	struct lws_vhost *vh = wsi->a.vhost;
+
+	(void)buf;
+	(void)len;
+
+	/* binds and unbinds are under the context lock, which we have */
+	vh->count_bound_wsi++; /* protect from opportunistic destroy */
+	lws_pt_lock(pt, __func__);
+	__lws_vhost_listener_pass_on(wsi);
+	lws_pt_unlock(pt);
+	vh->count_bound_wsi--;
+
+	/* if it was the last thing keeping the vhost, it goes now */
+	if (!vh->count_bound_wsi && vh->being_destroyed)
+		__lws_vhost_destroy2(vh);
 }
 
 #endif
@@ -1008,6 +1150,9 @@ void
 lws_vhost_destroy1(struct lws_vhost *vh)
 {
 	struct lws_context *context = vh->context;
+#if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_SERVER)
+	int self;
+#endif
 	int n;
 
 	lwsl_vhost_info(vh, "\n");
@@ -1041,92 +1186,26 @@ lws_vhost_destroy1(struct lws_vhost *vh)
 
 #if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_SERVER)
 	/*
-	 * PHASE 1: take down or reassign any listen wsi
-	 *
-	 * Are there other vhosts that are piggybacking on our listen sockets?
-	 * If so we need to hand each listen socket off to one of the others
-	 * so it will remain open.
-	 *
-	 * If not, close the listen socket now.
-	 *
-	 * Either way the listen socket response to the vhost close is
-	 * immediately performed.
+	 * PHASE 1: take down or reassign each of our listen wsi, on the
+	 * listener's own thread (__lws_vhost_listener_pass_on()).  Until then it
+	 * ignores connects, since we are being destroyed, and stays bound to
+	 * us, so we can't go before it is dealt with.
 	 */
+
+	self = lws_pthread_self_to_tsi(context);
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 			      lws_dll2_get_head(&vh->listen_wsi)) {
 		struct lws *wsi = lws_container_of(d, struct lws, listen_list);
-		const struct lws_protocols *pr;
 
-		/*
-		 * For each of our listen sockets, check every other vhost to
-		 * see if another vhost should be given our listen socket.
-		 *
-		 * ipv4 and ipv6 sockets will both match and be migrated.
-		 */
-
-		lws_start_foreach_vhost(v, context) {
-			if (v != vh && !v->being_destroyed &&
-			    lws_vhost_compare_listen(v, vh)) {
-				/*
-				 * this can only be a listen wsi, which is
-				 * restricted... it has no other bindings or
-				 * states.  So we can simply swap it to a
-				 * vhost that has the same iface + port, but
-				 * is not closing.  Its protocol is one of
-				 * ours, which go with us: it takes v's.
-				 */
-
-				lwsl_vhost_notice(vh, "listen skt migrate -> %s",
-						      lws_vh_tag(v));
-
-				lws_dll2_remove(&wsi->listen_list);
-				lws_dll2_add_tail(&wsi->listen_list,
-						  &v->listen_wsi);
-
-				/* req cx + vh lock */
-				/*
-				 * If the vhost sees it's being destroyed and
-				 * in the unbind the number of wsis bound to
-				 * it falls to zero, it will destroy the
-				 * vhost opportunistically before we can
-				 * complete the transfer.  Add a fake wsi
-				 * bind temporarily to disallow this...
-				 */
-				v->count_bound_wsi++;
-				__lws_vhost_unbind_wsi(wsi);
-				lws_vhost_bind_wsi(v, wsi);
-				pr = NULL;
-				if (wsi->a.protocol && wsi->a.protocol->name)
-					pr = lws_vhost_name_to_protocol(v,
-							wsi->a.protocol->name);
-				wsi->a.protocol = pr ? pr : v->protocols;
-				/*
-				 * v may be tls where we were not, or the other
-				 * way: pause or reopen it for v
-				 */
-				__lws_accept_listener_arm(wsi);
-				/*
-				 * ... remove the fake wsi bind
-				 */
-				v->count_bound_wsi--;
-				break;
-			}
-		} lws_end_foreach_vhost(v);
-
-	} lws_end_foreach_dll_safe(d, d1);
-
-	/*
-	 * If any listen wsi left we couldn't pass to other vhosts, close them
-	 */
-
-	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-			           lws_dll2_get_head(&vh->listen_wsi)) {
-		struct lws *wsi = lws_container_of(d, struct lws, listen_list);
-
-		lws_dll2_remove(&wsi->listen_list);
-		lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
-
+		if (wsi->tsi == self ||
+		    lws_pt_handoff(&context->pt[(int)wsi->tsi], wsi, NULL,
+				   lws_vhost_listener_pass_on_cb, NULL, NULL, 0))
+			/*
+			 * Ours, or its thread is not servicing (eg, we are
+			 * destroying the context after the pts stopped)
+			 */
+			__lws_vhost_listener_pass_on(wsi);
 	} lws_end_foreach_dll_safe(d, d1);
 
 #endif
@@ -1443,7 +1522,8 @@ out:
 void
 lws_context_deprecate(struct lws_context *cx, lws_reload_func cb)
 {
-	struct lws_vhost *vh = lws_vhost_first(cx);
+	int self = lws_pthread_self_to_tsi(cx);
+	struct lws_vhost *vh;
 
 	/*
 	 * "deprecation" means disable the cx from accepting any new
@@ -1453,25 +1533,33 @@ lws_context_deprecate(struct lws_context *cx, lws_reload_func cb)
 	 * Otherwise the deprecated cx remains operational, until its
 	 * number of connected sockets falls to zero, when it is deleted.
 	 *
-	 * So, for each vhost, close his listen sockets
+	 * So, for each vhost, close his listen sockets.  Each pt has its own,
+	 * which only that pt may close at once: the others' are closed by
+	 * their own thread, as soon as it next services.
 	 */
 
-	while (vh) {
+	lws_context_lock(cx, __func__); /* ------------------------ context { */
+
+	for (vh = lws_vhost_first(cx); vh; vh = lws_vhost_next(vh)) {
 
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 					   lws_dll2_get_head(&vh->listen_wsi)) {
 			struct lws *wsi = lws_container_of(d, struct lws,
 							   listen_list);
 
-			lwsi_set_skt_unusable(wsi, 1);
-			lws_close_free_wsi(wsi, LWS_CLOSE_STATUS_NOSTATUS,
-					   __func__);
+			if (wsi->tsi == self) {
+				lwsi_set_skt_unusable(wsi, 1);
+				lws_close_free_wsi(wsi,
+						   LWS_CLOSE_STATUS_NOSTATUS,
+						   __func__);
+			} else
+				lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
 			cx->deprecation_pending_listen_close_count++;
 
 		} lws_end_foreach_dll_safe(d, d1);
-
-		vh = lws_vhost_next(vh);
 	}
+
+	lws_context_unlock(cx); /* -------------------------------- } context */
 
 	/*
 	 * Its vhosts serve no new connections, so have no use for renewed
