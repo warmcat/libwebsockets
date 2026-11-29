@@ -503,6 +503,108 @@ lws_vhost_listen_defer(struct lws_vhost *vh)
 }
 
 /*
+ * A vhost's listen socket for one pt: its wsi is made, and put in the pt's
+ * fds, on the pt's own thread
+ */
+
+struct lws_listen_handoff {
+	struct lws_vhost	*vh;
+	lws_sockfd_type		sockfd;
+	int			af;
+	int			port;
+};
+
+/* the context lock is held, on pt's thread or before it services */
+
+static int
+lws_vhost_listen_wsi(struct lws_context_per_thread *pt,
+		     const struct lws_listen_handoff *lh)
+{
+	struct lws_context *cx = pt->context;
+	struct lws_vhost *vh = lh->vh;
+	struct lws *wsi;
+
+	lws_context_assert_lock_held(cx);
+
+	wsi = __lws_wsi_create_with_role(cx, (int)pt->tid, &role_ops_listen,
+					 NULL);
+	if (!wsi) {
+		lwsl_err("Out of mem\n");
+		return 1;
+	}
+
+	wsi->io->af = (uint8_t)lh->af;
+#ifdef LWS_WITH_UNIX_SOCK
+	if (LWS_UNIX_SOCK_ENABLED(vh))
+		wsi->io->unix_skt = 1;
+#endif
+	wsi->io->desc.sockfd = lh->sockfd;
+	wsi->a.protocol = vh->protocols;
+	lws_vhost_bind_wsi(vh, wsi);
+	wsi->io->listener = 1;
+
+	if (cx->event_loop_ops->init_vhost_listen_wsi)
+		cx->event_loop_ops->init_vhost_listen_wsi(wsi);
+
+	lws_pt_lock(pt, __func__); /* -------------------------------- pt { */
+
+	if (__insert_wsi_socket_into_fds(cx, wsi)) {
+		lwsl_notice("inserting wsi socket into fds failed\n");
+		/* the caller closes the socket */
+		wsi->io->desc.sockfd = LWS_SOCK_INVALID;
+		__lws_free_wsi(wsi);
+		lws_pt_unlock(pt); /* ------------------------------- } pt */
+		return 1;
+	}
+
+	lws_dll2_remove(&wsi->pre_natal);
+	lws_dll2_add_tail(&wsi->listen_list, &vh->listen_wsi);
+	/* paused from the start if accepts are paused now */
+	__lws_accept_listener_arm(wsi);
+
+	lws_pt_unlock(pt); /* -------------------------------------- } pt */
+
+	__lws_lc_tag(cx, &cx->lcg[LWSLCG_WSI], &wsi->lc, "listen|%s|%s|%d",
+		     vh->name, vh->iface ? vh->iface : "", lh->port);
+
+	return 0;
+}
+
+/* on the pt's thread, under the context lock (lws_pt_handoff()) */
+
+static void
+lws_vhost_listen_wsi_handoff_cb(struct lws_context_per_thread *pt,
+				struct lws *wsi, void *buf, size_t len)
+{
+	const struct lws_listen_handoff *lh =
+				(const struct lws_listen_handoff *)buf;
+
+	(void)wsi;
+
+	if (!lh || len != sizeof(*lh))
+		return;
+
+	if (lws_vhost_listen_wsi(pt, lh))
+		compatible_close(lh->sockfd);
+}
+
+/* the vhost went first */
+
+static void
+lws_vhost_listen_wsi_handoff_drop(struct lws_context_per_thread *pt,
+				  struct lws *wsi, void *buf, size_t len)
+{
+	const struct lws_listen_handoff *lh =
+				(const struct lws_listen_handoff *)buf;
+
+	(void)pt;
+	(void)wsi;
+
+	if (lh && len == sizeof(*lh))
+		compatible_close(lh->sockfd);
+}
+
+/*
  * Creates a single listen socket of a specific AF
  */
 
@@ -510,10 +612,9 @@ int
 _lws_vhost_init_server_af(struct vh_sock_args *a)
 {
 	struct lws_context *cx = a->vhost->context;
-	struct lws_context_per_thread *pt;
-	int n, opt = 1, limit = 1, san = 2;
+	int n, opt = 1, limit = 1, san = 2, self = -1;
+	struct lws_listen_handoff lh;
 	lws_sockfd_type sockfd;
-	struct lws *wsi;
 	int m = 0, is = 0;
 #if defined(LWS_WITH_IPV6) && defined(IPV6_V6ONLY)
 #if defined(LWS_WITH_IPV4)
@@ -627,6 +728,16 @@ deal:
 
 	if (cx->lws_stub && !LWS_UNIX_SOCK_ENABLED(a->vhost))
 		limit = 0;
+
+#if LWS_MAX_SMP > 1
+	/*
+	 * On a service thread, the other pts' listeners are made by their
+	 * own threads.  Otherwise the pts aren't being serviced yet, eg, we
+	 * are creating the context, and we make them all.
+	 */
+	if (cx->count_threads > 1)
+		self = lws_pthread_self_to_tsi(cx);
+#endif
 
 	for (m = 0; m < limit; m++) {
 
@@ -777,59 +888,10 @@ deal:
 			}
 		}
 
-		/*
-		 * Create the listen wsi and customize it
-		 */
-
-		lws_context_lock(cx, __func__);
-		wsi = __lws_wsi_create_with_role(cx, m, &role_ops_listen, NULL);
-		lws_context_unlock(cx);
-		if (wsi == NULL) {
-			lwsl_err("Out of mem\n");
-			goto bail;
-		}
-
-		wsi->io->af = (uint8_t)a->af;
-
-#ifdef LWS_WITH_UNIX_SOCK
-		if (LWS_UNIX_SOCK_ENABLED(a->vhost)) {
-			wsi->io->unix_skt = 1;
-		} else
-#endif
-		{
-			a->vhost->listen_port = is;
-			lwsl_debug("%s: lws_socket_bind says %d\n", __func__, is);
-		}
-
-		wsi->io->desc.sockfd = sockfd;
-		wsi->a.protocol = a->vhost->protocols;
-		lws_vhost_bind_wsi(a->vhost, wsi);
-		wsi->io->listener = 1;
-
-		if (wsi->a.context->event_loop_ops->init_vhost_listen_wsi)
-			wsi->a.context->event_loop_ops->init_vhost_listen_wsi(wsi);
-
-		pt = &cx->pt[m];
-		lws_pt_lock(pt, __func__);
-
-		if (__insert_wsi_socket_into_fds(cx, wsi)) {
-			lwsl_notice("inserting wsi socket into fds failed\n");
-			lws_pt_unlock(pt);
-			goto bail;
-		}
-
-		lws_dll2_remove(&wsi->pre_natal);
-
-		lws_dll2_add_tail(&wsi->listen_list, &a->vhost->listen_wsi);
-		/* paused from the start if accepts are paused now */
-		__lws_accept_listener_arm(wsi);
-		lws_pt_unlock(pt);
-
 #if defined(WIN32) && defined(TCP_FASTOPEN)
 		if (a->vhost->fo_listen_queue) {
 			int optval = 1;
-			if (setsockopt(wsi->io->desc.sockfd, IPPROTO_TCP,
-				       TCP_FASTOPEN,
+			if (setsockopt(sockfd, IPPROTO_TCP, TCP_FASTOPEN,
 				       (const char*)&optval, sizeof(optval)) < 0) {
 #if (_LWS_ENABLED_LOGS & LLL_WARN)
 				int error = LWS_ERRNO;
@@ -843,32 +905,49 @@ deal:
 		if (a->vhost->fo_listen_queue) {
 			int qlen = a->vhost->fo_listen_queue;
 
-			if (setsockopt(wsi->io->desc.sockfd, SOL_TCP, TCP_FASTOPEN,
+			if (setsockopt(sockfd, SOL_TCP, TCP_FASTOPEN,
 				       &qlen, sizeof(qlen)))
 				lwsl_warn("%s: TCP_FASTOPEN failed\n", __func__);
 		}
 #endif
 #endif
 
-		n = listen(wsi->io->desc.sockfd, LWS_SOMAXCONN);
-		if (n < 0) {
+		if (listen(sockfd, LWS_SOMAXCONN) < 0) {
 			lwsl_err("listen failed with error %d\n", LWS_ERRNO);
-			lws_dll2_remove(&wsi->listen_list);
-			__remove_wsi_socket_from_fds(wsi);
 			goto bail;
 		}
 
-		if (wsi) {
-			if (a->info && a->info->vh_listen_sockfd)
-				a->vhost->listen_port = a->info->port;
-
-			__lws_lc_tag(a->vhost->context,
-				     &a->vhost->context->lcg[LWSLCG_WSI],
-				     &wsi->lc, "listen|%s|%s|%d",
-				     a->vhost->name,
-				     a->vhost->iface ? a->vhost->iface : "",
-				     (int)a->vhost->listen_port);
+#ifdef LWS_WITH_UNIX_SOCK
+		if (!LWS_UNIX_SOCK_ENABLED(a->vhost))
+#endif
+		{
+			a->vhost->listen_port = is;
+			lwsl_debug("%s: lws_socket_bind says %d\n", __func__, is);
 		}
+		if (a->info && a->info->vh_listen_sockfd)
+			a->vhost->listen_port = a->info->port;
+
+		lh.vh		= a->vhost;
+		lh.sockfd	= sockfd;
+		lh.af		= a->af;
+		lh.port		= a->vhost->listen_port;
+
+		/*
+		 * The listen wsi goes in pt m's fds, which only pt m's thread
+		 * may change while it services.  If that isn't us, its own
+		 * thread makes it, a little later: until then, connects wait
+		 * in the backlog.  A vhost going before then purges it, and
+		 * the socket is closed.
+		 */
+		if (self >= 0 && m != self &&
+		    !lws_pt_handoff(&cx->pt[m], NULL, a->vhost,
+				    lws_vhost_listen_wsi_handoff_cb,
+				    lws_vhost_listen_wsi_handoff_drop,
+				    &lh, sizeof(lh)))
+			continue;
+
+		if (lws_vhost_listen_wsi(&cx->pt[m], &lh))
+			goto bail;
 
 	} /* for each thread able to independently listen */
 
@@ -907,6 +986,9 @@ lws_vhost_init_server_unlisten(struct lws_vhost *vhost)
 	 * it, which is how another thread's wsi may be closed
 	 */
 	lws_context_assert_lock_held(vhost->context);
+
+	/* those still to be made on their own threads close their sockets */
+	lws_pt_handoff_purge_vhost(vhost);
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&vhost->listen_wsi)) {
