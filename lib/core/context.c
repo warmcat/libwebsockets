@@ -2393,7 +2393,7 @@ lws_create_context(const struct lws_context_creation_info *info)
 	lws_cancel_service(context);
 #endif
 
-#if defined(LWS_WITH_NETWORK)
+#if defined(LWS_ROLE_QUIC)
 	/*
 	 * This keys the QUIC Retry token... if we silently accepted a failed
 	 * or short read here, the secret would stay all-zeros from the
