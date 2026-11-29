@@ -1508,6 +1508,11 @@ lws_svg_heap(struct lws_svg *s);
  * Peer limits accounting is under the context lock, so code that does it
  * holding a pt lock takes the context lock before the pt one: eg, ah attach
  * and detach, which hold the pt lock for the pt's ah pool (G-691).
+ *
+ * SMD's lock_peers, then lock_messages, come after the context lock: SMD
+ * delivers holding the context lock and lock_peers, and its callbacks may
+ * take pt locks, so code holding the context lock may register, unregister
+ * or send, but code holding a pt lock without the context lock may not.
  */
 #if defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
 /*
@@ -1521,8 +1526,11 @@ lws_context_lock_checked(struct lws_context *cx, const char *reason);
 LWS_VISIBLE LWS_EXTERN void
 lws_pt_lock_checked(struct lws_context_per_thread *pt, const char *reason);
 #if defined(_DEBUG)
+void
+lws_lock_order_check_gated(struct lws_context *cx, const char *reason);
 #define lws_context_lock(c, reason) lws_context_lock_checked(c, reason)
 #else
+#define lws_lock_order_check_gated(_a, _b) (void)(_a)
 #define lws_context_lock(c, reason) lws_mutex_refcount_lock(&c->mr, reason)
 #endif
 #define lws_context_unlock(c) lws_mutex_refcount_unlock(&c->mr)
@@ -1541,6 +1549,7 @@ lws_pt_lock_checked(struct lws_context_per_thread *pt, const char *reason);
 #define lws_pt_unlock(_a) (void)(_a)
 #define lws_context_lock(_a, _b) (void)(_a)
 #define lws_context_unlock(_a) (void)(_a)
+#define lws_lock_order_check_gated(_a, _b) (void)(_a)
 #define lws_context_assert_lock_held(_a) (void)(_a)
 #define lws_vhost_assert_lock_held(_a) (void)(_a)
 #define lws_vhost_lock(_a) (void)(_a)

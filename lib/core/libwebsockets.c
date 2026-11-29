@@ -2057,6 +2057,31 @@ lws_pt_lock_checked(struct lws_context_per_thread *pt, const char *reason)
 	lws_mutex_refcount_lock(&pt->mr, reason);
 }
 
+#if defined(_DEBUG)
+/*
+ * A lock that nests with pt locks either way round, but only under the
+ * context lock, eg, SMD's lock_peers: a thread holding a pt lock may only
+ * take it if it holds the context lock too
+ */
+
+void
+lws_lock_order_check_gated(struct lws_context *cx, const char *reason)
+{
+	int n;
+
+	if (lws_mutex_refcount_held_by_me(&cx->mr))
+		return;
+
+	for (n = 0; n < cx->count_threads; n++)
+		if (lws_mutex_refcount_held_by_me(&cx->pt[n].mr)) {
+			lwsl_cx_err(cx, "lock order: %s holds pt %d's lock (%s) "
+				    "without the context lock", reason, n,
+				    cx->pt[n].mr.last_lock_reason);
+			assert(0);
+		}
+}
+#endif
+
 #endif /* SMP */
 
 #if !defined(LWS_PLAT_FREERTOS) && !defined(LWS_PLAT_BAREMETAL)

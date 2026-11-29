@@ -243,6 +243,7 @@ _lws_smd_msg_send(struct lws_context *ctx, void *pay, struct lws_smd_peer *exc)
 	 */
 
 	if (!ctx->smd.delivering || !lws_thread_is(ctx->smd.tid_holding)) {
+		lws_lock_order_check_gated(ctx, __func__);
 		if (lws_mutex_lock(ctx->smd.lock_peers)) /* +++++++++++++++ peers */
 			return 1; /* For Coverity */
 		locked_peers = 1;
@@ -648,8 +649,17 @@ lws_smd_msg_distribute(struct lws_context *ctx)
 
 	do {
 		more = 0;
-		if (lws_mutex_lock(ctx->smd.lock_peers)) /* +++++++++++++++ peers */
+		/*
+		 * The context lock comes before lock_peers (see the lock
+		 * order comment in private-lib-core.h): delivery callbacks use
+		 * lws apis that take it, and a thread already holding it, eg,
+		 * in a sul callback, may register or unregister a peer
+		 */
+		lws_context_lock(ctx, __func__); /* ------------- context { */
+		if (lws_mutex_lock(ctx->smd.lock_peers)) { /* +++++++++ peers */
+			lws_context_unlock(ctx);
 			return 1; /* For Coverity */
+		}
 
 		lws_start_foreach_dll_safe(struct lws_dll2 *, p, p1,
 					   lws_dll2_get_head(&ctx->smd.owner_peers)) {
@@ -679,6 +689,7 @@ lws_smd_msg_distribute(struct lws_context *ctx)
 		} lws_end_foreach_dll_safe(p, p1);
 
 		lws_mutex_unlock(ctx->smd.lock_peers); /* ------------- peers */
+		lws_context_unlock(ctx); /* ----------------------- } context */
 	} while (more);
 
 
@@ -701,6 +712,7 @@ lws_smd_register(struct lws_context *ctx, void *opaque, int flags,
 	pr->ctx = ctx;
 
 	if (!ctx->smd.delivering || !lws_thread_is(ctx->smd.tid_holding)) {
+		lws_lock_order_check_gated(ctx, __func__);
 		if (lws_mutex_lock(ctx->smd.lock_peers)) { /* +++++++++++++++ peers */
 			lws_free(pr);
 			return NULL; /* For Coverity */
@@ -777,6 +789,7 @@ lws_smd_unregister(struct lws_smd_peer *pr)
 		return;
 	}
 
+	lws_lock_order_check_gated(pr->ctx, __func__);
 	if (lws_mutex_lock(smd->lock_peers)) /* +++++++++++++++++++++++ peers */
 		return; /* For Coverity */
 
@@ -817,6 +830,7 @@ lws_smd_message_pending(struct lws_context *ctx)
 	 */
 
 	if (!ctx->smd.delivering || !lws_thread_is(ctx->smd.tid_holding)) {
+		lws_lock_order_check_gated(ctx, __func__);
 		if (lws_mutex_lock(ctx->smd.lock_peers)) /* +++++++++++++++++++++++ peers */
 			return 1; /* For Coverity */
 		locked_peers = 1;
