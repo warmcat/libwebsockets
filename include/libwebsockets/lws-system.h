@@ -588,6 +588,14 @@ lws_ntpc_trigger(struct lws_context *context);
  * we are on don't see it.  There's one per context: starting it again moves
  * it.  Requires LWS_WITH_SYS_CAPTIVE_DNS at cmake.
  *
+ * It listens on the service thread this is called from, or before the
+ * service threads start, the first one.  With LWS_MAX_SMP > 1, call this and
+ * lws_captive_dns_stop() from the same service thread, so that stopping it
+ * frees its port at once, for starting it again there on the same port.
+ * Started again from another thread than the one it listens on, the old one
+ * is closed a little later by its own thread, so it can move to another
+ * address or port at once, but not to the same one.
+ *
  * Returns 0 if it is listening, else nonzero.
  */
 LWS_EXTERN LWS_VISIBLE int
@@ -598,7 +606,9 @@ lws_captive_dns_start(struct lws_context *context, const char *ads, int port);
  *
  * \param context: the lws_context
  *
- * Stops what lws_captive_dns_start() started, if anything.
+ * Stops what lws_captive_dns_start() started, if anything.  From the service
+ * thread it was started on, it has stopped, and its port is free, when this
+ * returns.  From another, it stops a little later, on its own thread.
  */
 LWS_EXTERN LWS_VISIBLE void
 lws_captive_dns_stop(struct lws_context *context);

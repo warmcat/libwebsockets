@@ -173,22 +173,33 @@ lws_captive_dns_answer(const uint8_t *q, size_t ql, const lws_sockaddr46 *ans,
 	return need;
 }
 
+/*
+ * The listener is on the service thread that started it, and keeps what it
+ * answers with in its own pss, so with LWS_MAX_SMP > 1 nothing it uses is
+ * changed by another thread.  Only which wsi is the context's listener is
+ * shared, under the context lock.
+ */
+
+struct lws_cdns_pss {
+	lws_sockaddr46		ans;
+};
+
 static int
 callback_captive_dns(struct lws *wsi, enum lws_callback_reasons reason,
 		     void *user, void *in, size_t len)
 {
+	struct lws_cdns_pss *pss = (struct lws_cdns_pss *)user;
 	struct lws_context *cx = lws_get_context(wsi);
 	uint8_t buf[LWS_PRE + 512];
 	size_t n;
 
 	switch (reason) {
 	case LWS_CALLBACK_RAW_RX:
-		if (!in || wsi != cx->captive_dns_wsi)
+		if (!in || !pss)
 			break;
 
 		n = lws_captive_dns_answer((const uint8_t *)in, len,
-					   &cx->captive_dns_ans,
-					   buf + LWS_PRE,
+					   &pss->ans, buf + LWS_PRE,
 					   sizeof(buf) - LWS_PRE);
 		/*
 		 * The answer goes to whoever asked, where recvfrom() left them
@@ -204,8 +215,10 @@ callback_captive_dns(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_RAW_CLOSE:
+		lws_context_lock(cx, __func__); /* ------------------ cx { */
 		if (wsi == cx->captive_dns_wsi)
 			cx->captive_dns_wsi = NULL;
+		lws_context_unlock(cx); /* -------------------------- } cx */
 		break;
 
 	default:
@@ -216,12 +229,16 @@ callback_captive_dns(struct lws *wsi, enum lws_callback_reasons reason,
 }
 
 const struct lws_protocols lws_system_protocol_captive_dns =
-	{ "lws-captive-dns", callback_captive_dns, 0, 512, 0, NULL, 0 };
+	{ "lws-captive-dns", callback_captive_dns, sizeof(struct lws_cdns_pss),
+	  512, 0, NULL, 0 };
 
 int
 lws_captive_dns_start(struct lws_context *cx, const char *ads, int port)
 {
+	struct lws_cdns_pss *pss;
 	lws_sockaddr46 sa46;
+	struct lws *wsi;
+	int tsi;
 
 	if (!cx || !ads || !cx->vhost_system || port < 0 || port > 65535)
 		return 1;
@@ -231,36 +248,82 @@ lws_captive_dns_start(struct lws_context *cx, const char *ads, int port)
 	if (lws_sa46_parse_numeric_address(ads, &sa46))
 		return 1;
 
+	/* ours, or before the service threads start, the first's */
+	tsi = lws_pthread_self_to_tsi(cx);
+	if (tsi < 0)
+		tsi = 0;
+
+	lws_context_lock(cx, __func__); /* -------------------------- cx { */
+	if (cx->captive_dns_wsi && (int)cx->captive_dns_wsi->tsi != tsi)
+		lwsl_cx_info(cx, "moving from tsi %d: it closes there later",
+			     (int)cx->captive_dns_wsi->tsi);
+	lws_context_unlock(cx); /* ---------------------------------- } cx */
+
 	lws_captive_dns_stop(cx);
 
-	cx->captive_dns_ans = sa46;
-	cx->captive_dns_wsi = lws_create_adopt_udp(cx->vhost_system, ads,
+	wsi = lws_create_adopt_udp_tsi(cx->vhost_system, ads,
 				port ? port : LWS_CDNS_PORT_DEFAULT,
 				LWS_CAUDP_BIND,
 				lws_system_protocol_captive_dns.name, NULL,
-				NULL, NULL, NULL, "captive-dns");
-	if (!cx->captive_dns_wsi) {
+				NULL, tsi, NULL, NULL, "captive-dns");
+	if (!wsi) {
 		lwsl_cx_err(cx, "unable to listen on %s:%d", ads,
 			    port ? port : LWS_CDNS_PORT_DEFAULT);
 		return 1;
 	}
+
+	/* it's on our thread, so it can't have been asked anything yet */
+	pss = (struct lws_cdns_pss *)lws_wsi_user(wsi);
+	if (!pss) {
+		lws_set_timeout(wsi, 1, LWS_TO_KILL_SYNC);
+		return 1;
+	}
+	pss->ans = sa46;
+
+	lws_context_lock(cx, __func__); /* -------------------------- cx { */
+	cx->captive_dns_wsi = wsi;
+	lws_context_unlock(cx); /* ---------------------------------- } cx */
 
 	lwsl_cx_notice(cx, "every name is %s", ads);
 
 	return 0;
 }
 
+/* on the listener's own thread */
+
+static void
+lws_captive_dns_close_cb(struct lws *wsi, void *buf, size_t len)
+{
+	(void)buf;
+	(void)len;
+
+	lws_set_timeout(wsi, 1, LWS_TO_KILL_SYNC);
+}
+
 void
 lws_captive_dns_stop(struct lws_context *cx)
 {
 	struct lws *wsi;
+	int ours;
 
-	if (!cx || !cx->captive_dns_wsi)
+	if (!cx)
 		return;
 
+	/*
+	 * Under the context lock, the listener can't be freed by its own
+	 * thread meanwhile, so it can be handed to it to close
+	 */
+	lws_context_lock(cx, __func__); /* -------------------------- cx { */
 	wsi = cx->captive_dns_wsi;
 	cx->captive_dns_wsi = NULL;
+	ours = wsi && (int)wsi->tsi == lws_pthread_self_to_tsi(cx);
+	if (wsi && !ours &&
+	    lws_wsi_handoff(wsi, lws_captive_dns_close_cb, NULL, 0))
+		/* its thread is not servicing any more */
+		ours = 1;
+	lws_context_unlock(cx); /* ---------------------------------- } cx */
 
-	/* now, so its port is free to listen on again at once */
-	lws_set_timeout(wsi, 1, LWS_TO_KILL_SYNC);
+	if (ours)
+		/* now, so its port is free to listen on again at once */
+		lws_set_timeout(wsi, 1, LWS_TO_KILL_SYNC);
 }

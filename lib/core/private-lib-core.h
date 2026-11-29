@@ -830,9 +830,8 @@ struct lws_context {
 #endif
 #if defined(LWS_WITH_SYS_CAPTIVE_DNS)
 	struct lws			*captive_dns_wsi;
-					/**< answering dns, if we are */
-	lws_sockaddr46			captive_dns_ans;
-					/**< the address every name is */
+					/**< answering dns, if we are: under
+					 * the context lock */
 #endif
 #if defined(LWS_WITH_SYS_WHOIS)
 	lws_dll2_owner_t		whois_owner;
