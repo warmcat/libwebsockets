@@ -10,6 +10,16 @@
  * been paired/authorized via RFC 8628 Device Flow. It allows an admin
  * to verify their physical serial number and trigger "pairing indications"
  * (like blinking LEDs) over a pre-authenticated WebSocket connection.
+ *
+ * With more than one service thread, the devices and listeners may be on
+ * different threads, and only a connection's own thread may use lws apis on
+ * it.  So the lists, and what a device announced, are under vhd->lock, and
+ * whatever one connection's callback wants done to another, sending it JSON
+ * or evicting it, is handed to that one's own thread with lws_wsi_handoff(),
+ * which is safe to call holding the lock: CLOSED takes it to leave the list,
+ * so nobody on the list can be freed meanwhile.  No other lws api is called
+ * holding the lock, since CLOSED on another thread holds lws locks while it
+ * waits for ours.
  */
 
 #if !defined (LWS_PLUGIN_STATIC)
@@ -26,6 +36,7 @@
 #include <stdlib.h>
 
 struct vhd_oauth_preauth {
+	lws_pthread_mutex(lock) /* the lists, and the devices' announcements */
 	struct lws_context *context;
 	struct lws_vhost *vhost;
 	struct lws_dll2_owner devices;
@@ -42,29 +53,81 @@ struct pss_oauth_preauth {
 	struct lws *wsi;
 
 	int is_listener;
+	/* these, set before we are listed, are under vhd->lock after */
 	char peer[LWS_HOST_KEY_LEN]; /* lws_get_peer_host_key() */
 	char serial[64];
 	char name[64];
 	char user_code[16];
 	uint64_t expires;
 
+	/* only our own thread uses these */
 	char tx_buf[512];
 	size_t tx_len;
 	int tx_pending;
 };
 
-static int
-send_json(struct pss_oauth_preauth *pss, const char *json)
-{
-	if (pss->tx_pending)
-		return 1;
+/* what is handed to a connection's own thread: an op, then any JSON */
+enum preauth_op {
+	PREAUTH_OP_SEND,
+	PREAUTH_OP_EVICT,
+};
 
-	pss->tx_len = (size_t)lws_snprintf(pss->tx_buf + LWS_PRE, sizeof(pss->tx_buf) - LWS_PRE, "%s", json);
-	pss->tx_pending = 1;
-	lws_callback_on_writable(pss->wsi);
-	return 0;
+/* on the connection's own thread, while it is up */
+static void
+preauth_op_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct pss_oauth_preauth *pss =
+			(struct pss_oauth_preauth *)lws_wsi_user(wsi);
+	const char *p = (const char *)buf;
+
+	if (!len)
+		return;
+
+	switch (p[0]) {
+	case PREAUTH_OP_SEND:
+		if (pss->tx_pending)
+			break;
+		/* the copy is NUL-terminated, see preauth_hand() */
+		pss->tx_len = (size_t)lws_snprintf(pss->tx_buf + LWS_PRE,
+						   sizeof(pss->tx_buf) - LWS_PRE,
+						   "%s", p + 1);
+		pss->tx_pending = 1;
+		lws_callback_on_writable(wsi);
+		break;
+	case PREAUTH_OP_EVICT:
+		lws_set_timeout(wsi, PENDING_TIMEOUT_KILLED_BY_PARENT,
+				LWS_TO_KILL_ASYNC);
+		break;
+	}
 }
 
+/*
+ * Call holding vhd->lock, which keeps pss from being freed meanwhile, or on
+ * pss's own thread
+ */
+static void
+preauth_hand(struct pss_oauth_preauth *pss, enum preauth_op op,
+	     const char *json)
+{
+	char buf[1 + 512];
+	size_t n = 1;
+
+	buf[0] = (char)op;
+	if (json)
+		n += (size_t)lws_snprintf(buf + 1, sizeof(buf) - 1, "%s", json);
+	buf[n++] = '\0';
+
+	if (lws_wsi_handoff(pss->wsi, preauth_op_cb, buf, n))
+		lwsl_wsi_warn(pss->wsi, "unable to hand it op %d", (int)op);
+}
+
+static void
+send_json(struct pss_oauth_preauth *pss, const char *json)
+{
+	preauth_hand(pss, PREAUTH_OP_SEND, json);
+}
+
+/* call holding vhd->lock */
 static void
 broadcast_to_listeners(struct vhd_oauth_preauth *vhd, const char *json)
 {
@@ -78,15 +141,14 @@ broadcast_to_listeners(struct vhd_oauth_preauth *vhd, const char *json)
  * Take a device out of the waiting room to make room for a newcomer: off the
  * list at once so the caps are exact, and closed asynchronously.  Its CLOSED
  * finds the list node already detached (a no-op remove) and still broadcasts
- * device_left if it had announced a serial.
+ * device_left if it had announced a serial.  Call holding vhd->lock.
  */
 static void
 preauth_evict(struct pss_oauth_preauth *dpss, const char *why)
 {
 	lwsl_wsi_notice(dpss->wsi, "evicting device '%s': %s", dpss->serial, why);
 	lws_dll2_remove(&dpss->list);
-	lws_set_timeout(dpss->wsi, PENDING_TIMEOUT_KILLED_BY_PARENT,
-			LWS_TO_KILL_ASYNC);
+	preauth_hand(dpss, PREAUTH_OP_EVICT, NULL);
 }
 
 /*
@@ -110,7 +172,8 @@ preauth_evict(struct pss_oauth_preauth *dpss, const char *why)
  * room is shared evenly is the newcomer refused.
  *
  * The list is in arrival order, so the first match is the oldest.  Returns
- * 0 if the newcomer may be added, nonzero to refuse it.
+ * 0 if the newcomer may be added, nonzero to refuse it.  Call holding
+ * vhd->lock.
  */
 static int
 preauth_make_room(struct vhd_oauth_preauth *vhd, const char *peer)
@@ -231,6 +294,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 	struct vhd_oauth_preauth *vhd = (struct vhd_oauth_preauth *)
 			lws_protocol_vh_priv_get(lws_get_vhost(wsi), lws_get_protocol(wsi));
 	char peerip[LWS_PEER_DESC_LEN];
+	int refused;
 
 	switch (reason) {
 	case LWS_CALLBACK_PROTOCOL_INIT:
@@ -243,6 +307,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 
 		vhd->context = lws_get_context(wsi);
 		vhd->vhost = lws_get_vhost(wsi);
+		lws_pthread_mutex_init(&vhd->lock);
 
 		/*
 		 * The waiting room is for devices with no session, and we
@@ -327,6 +392,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 
 		if (pss->is_listener) {
 			lwsl_wsi_notice(wsi, "new oauth listener device_joined, peer: %s", peerip);
+			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
 			lws_dll2_add_tail(&pss->list, &vhd->listeners);
 
 			/* dump current waiters to the new listener */
@@ -339,32 +405,36 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 					send_json(pss, buf);
 				}
 			} lws_end_foreach_dll(d);
+			lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
 		} else {
 			lws_get_peer_host_key(wsi, pss->peer, sizeof(pss->peer));
+			pss->expires = lws_now_secs() + (5 * 60);
 
-			if (preauth_make_room(vhd, pss->peer)) {
+			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
+			refused = preauth_make_room(vhd, pss->peer);
+			if (refused)
 				lwsl_wsi_warn(wsi, "rejecting device: too many pending devices (%u)", lws_dll2_count(
 					&vhd->devices));
+			else
+				lws_dll2_add_tail(&pss->list, &vhd->devices);
+			lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
+			if (refused)
 				return -1;
-			}
+
 			lwsl_wsi_notice(wsi, "new device connected, peer: %s", peerip);
-			pss->expires = lws_now_secs() + (5 * 60);
 			lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, 5 * 60);
-			lws_dll2_add_tail(&pss->list, &vhd->devices);
 		}
 		break;
 
 	case LWS_CALLBACK_CLOSED:
-		if (pss->is_listener) {
-			lws_dll2_remove(&pss->list);
-		} else {
-			if (pss->serial[0]) {
-				char buf[512];
-				lws_snprintf(buf, sizeof(buf), "{\"event\":\"device_left\",\"serial\":\"%s\"}", pss->serial);
-				broadcast_to_listeners(vhd, buf);
-			}
-			lws_dll2_remove(&pss->list);
+		lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
+		if (!pss->is_listener && pss->serial[0]) {
+			char buf[512];
+			lws_snprintf(buf, sizeof(buf), "{\"event\":\"device_left\",\"serial\":\"%s\"}", pss->serial);
+			broadcast_to_listeners(vhd, buf);
 		}
+		lws_dll2_remove(&pss->list);
+		lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
 		break;
 
 	case LWS_CALLBACK_RECEIVE:
@@ -397,6 +467,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 					      sizeof(target_serial)))
 				break;
 
+			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
 			lws_start_foreach_dll(struct lws_dll2 *, d,
 					      lws_dll2_get_head(&vhd->devices)) {
 				struct pss_oauth_preauth *dpss =
@@ -408,32 +479,47 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 					break;
 				}
 			} lws_end_foreach_dll(d);
+			lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
 			break;
 		}
 
-		/* a device's announcement is recognised by its serial */
-		if (!preauth_json_str((const char *)in, len, "\"serial\":",
-				      pss->serial, sizeof(pss->serial)))
-			break;
-
-		preauth_json_str((const char *)in, len, "\"name\":", pss->name,
-				 sizeof(pss->name));
-		preauth_json_str((const char *)in, len, "\"user_code\":",
-				 pss->user_code, sizeof(pss->user_code));
-
 		{
-			char ip[46], temp_name[256];
+			char serial[sizeof(pss->serial)], name[sizeof(pss->name)],
+			     user_code[sizeof(pss->user_code)], ip[46],
+			     temp_name[256];
+
+			/* a device's announcement is recognised by its serial */
+			if (!preauth_json_str((const char *)in, len,
+					      "\"serial\":", serial,
+					      sizeof(serial)))
+				break;
+
+			/* only we write ours, so we may read them unlocked */
+			name[0] = '\0';
+			lws_strncpy(user_code, pss->user_code,
+				    sizeof(user_code));
+			preauth_json_str((const char *)in, len, "\"name\":",
+					 name, sizeof(name));
+			preauth_json_str((const char *)in, len,
+					 "\"user_code\":", user_code,
+					 sizeof(user_code));
 
 			ip[0] = '\0';
 			lws_get_peer_simple(wsi, ip, sizeof(ip));
 
-			if (pss->name[0])
+			if (name[0])
 				lws_snprintf(temp_name, sizeof(temp_name),
-					     "%s (%s)", pss->name, ip);
+					     "%s (%s)", name, ip);
 			else
 				lws_snprintf(temp_name, sizeof(temp_name),
 					     "Unknown (%s)", ip);
+
+			/* listeners on other threads read these */
+			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
+			lws_strncpy(pss->serial, serial, sizeof(pss->serial));
 			lws_strncpy(pss->name, temp_name, sizeof(pss->name));
+			lws_strncpy(pss->user_code, user_code,
+				    sizeof(pss->user_code));
 		}
 
 		if (pss->serial[0]) {
@@ -447,6 +533,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 				     (unsigned long long)pss->expires);
 			broadcast_to_listeners(vhd, buf);
 		}
+		lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
 		break;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
@@ -459,8 +546,10 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:
-		if (vhd)
+		if (vhd) {
 			lws_jwk_destroy(&vhd->jwk);
+			lws_pthread_mutex_destroy(&vhd->lock);
+		}
 		break;
 
 	default:

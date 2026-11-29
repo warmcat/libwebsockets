@@ -949,8 +949,12 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 	ps->payload_pos = 0;
 
 	lws_dll2_add_tail(&ps->list, &vhd->pending_refresh_list);
-	lws_sul_schedule(vhd->context, 0, &ps->sul, sul_pending_refresh_cb,
-			 5 * 60 * LWS_US_PER_SEC);
+	/*
+	 * The side channel is made on this, the browser leg's, service thread
+	 * and the sul closes it, so it must fire here too
+	 */
+	lws_sul_schedule(vhd->context, lws_get_tsi(wsi), &ps->sul,
+			 sul_pending_refresh_cb, 5 * 60 * LWS_US_PER_SEC);
 
 	puri = lws_parse_uri_create(vhd->auth_api_url);
 	if (!puri) {

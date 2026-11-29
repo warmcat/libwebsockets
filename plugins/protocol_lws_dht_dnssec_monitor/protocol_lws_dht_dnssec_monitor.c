@@ -3532,7 +3532,14 @@ connect_retry_cb(lws_sorted_usec_list_t *sul)
 		pss->cwsi = NULL;
 		if (++pss->retry_count < 20) {
 			lwsl_notice("dnssec_monitor: %s: UDS connection delayed, retrying (%d/20)\n", __func__, pss->retry_count);
-			lws_sul_schedule(vhd->context, 0, &pss->sul, connect_retry_cb, 250 * LWS_US_PER_MS);
+			/*
+			 * On the browser leg's service thread, like the first
+			 * try from its ESTABLISHED, so the onward connection is
+			 * on that thread too, and closing the leg is ours
+			 */
+			lws_sul_schedule(vhd->context, lws_get_tsi(pss->wsi),
+					 &pss->sul, connect_retry_cb,
+					 250 * LWS_US_PER_MS);
 		} else {
 			lwsl_err("dnssec_monitor: %s: failed to connect UI WS proxy to UDS server after retries\n", __func__);
 			lws_wsi_close(pss->wsi, LWS_TO_KILL_ASYNC);

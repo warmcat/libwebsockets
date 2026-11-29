@@ -87,8 +87,9 @@ serials_round_cb(lws_sorted_usec_list_t *sul);
 static void
 serials_schedule(struct pss *pss, lws_usec_t us)
 {
-	lws_sul_schedule(pss->vhd->context, 0, &pss->sul_serials,
-			 serials_round_cb, us);
+	/* on the browser leg's own thread: the round pushes to it */
+	lws_sul_schedule(pss->vhd->context, lws_get_tsi(pss->wsi),
+			 &pss->sul_serials, serials_round_cb, us);
 }
 
 static void

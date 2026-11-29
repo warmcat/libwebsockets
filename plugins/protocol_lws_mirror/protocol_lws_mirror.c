@@ -21,6 +21,16 @@
  * NOPs in the case LWS_MAX_SMP == 1, which is the default.  When lws
  * is built for multiple service threads though, they resolve to their
  * pthreads equivalents.
+ *
+ * With more than one service thread, the connections to one mirror instance
+ * may be on different threads, and only a connection's own thread may use
+ * lws apis on it.  So whatever one connection's callback wants done to the
+ * others (ask for writeable, flow control, a timeout) is handed to each one's
+ * own thread with lws_wsi_handoff(), which is safe to call holding the
+ * instance lock: it takes no lws lock, and the instance lock keeps every
+ * member from being freed, since CLOSED takes it to leave.  Calling the apis
+ * directly holding the lock would also deadlock against CLOSED on another
+ * thread, which holds lws locks while it waits for ours.
  */
 
 #if !defined (LWS_PLUGIN_STATIC)
@@ -76,6 +86,15 @@ struct per_session_data__lws_mirror {
 	uint8_t *rx;		/* LWS_PRE + message being reassembled, or NULL */
 	size_t rx_len;		/* bytes of message in rx after LWS_PRE */
 	uint32_t tail;
+	char writable_handed;	/* under mi->lock: a MIRROR_OP_WRITABLE queued */
+};
+
+/* what one connection's callback hands to another's own thread to do */
+enum mirror_op {
+	MIRROR_OP_WRITABLE,
+	MIRROR_OP_RX_ON,
+	MIRROR_OP_RX_OFF,
+	MIRROR_OP_HOG_TIMEOUT,
 };
 
 /* this is the element in the ring */
@@ -103,6 +122,71 @@ struct per_vhost_data__lws_mirror {
 };
 
 
+/*
+ * On the connection's own thread: do what another connection's callback, or
+ * our own, asked for while holding the instance lock.  It is only called
+ * while the connection is up: not once it has started to close.
+ */
+static void
+mirror_op_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct per_session_data__lws_mirror *pss =
+			(struct per_session_data__lws_mirror *)lws_wsi_user(wsi);
+	struct mirror_instance *mi = pss->mi;
+	int hog;
+
+	if (len != 1 || !mi)
+		return;
+
+	switch (*(const uint8_t *)buf) {
+	case MIRROR_OP_WRITABLE:
+		/* a message after this hands us another */
+		lws_pthread_mutex_lock(&mi->lock); /* mi lock { */
+		pss->writable_handed = 0;
+		lws_pthread_mutex_unlock(&mi->lock); /* } mi lock */
+		lws_callback_on_writable(wsi);
+		break;
+	case MIRROR_OP_RX_ON:
+		lws_rx_flow_control(wsi, 1);
+		break;
+	case MIRROR_OP_RX_OFF:
+		lws_rx_flow_control(wsi, 0);
+		break;
+	case MIRROR_OP_HOG_TIMEOUT:
+		/*
+		 * Our policy is if you are the slowest connection, you had
+		 * better transmit something to help with that within 3s, or we
+		 * will hang up on you to stop you blocking the FIFO for
+		 * everyone else.  We may have caught up since we were told,
+		 * so only if we still are.
+		 */
+		lws_pthread_mutex_lock(&mi->lock); /* mi lock { */
+		hog = lws_ring_get_count_waiting_elements(mi->ring,
+							  &pss->tail) &&
+		      pss->tail == lws_ring_get_oldest_tail(mi->ring);
+		lws_pthread_mutex_unlock(&mi->lock); /* } mi lock */
+		if (hog)
+			lws_set_timeout(wsi, PENDING_TIMEOUT_USER_REASON_BASE,
+					3);
+		break;
+	}
+}
+
+/* call holding mi->lock, which keeps pss from being freed meanwhile */
+static int
+__mirror_hand(struct per_session_data__lws_mirror *pss, enum mirror_op op)
+{
+	uint8_t o = (uint8_t)op;
+
+	if (!lws_wsi_handoff(pss->wsi, mirror_op_cb, &o, sizeof(o)))
+		return 0;
+
+	lwsl_warn("%s: unable to hand op %d to %s\n", __func__, (int)op,
+		  lws_wsi_tag(pss->wsi));
+
+	return 1;
+}
+
 /* enable or disable rx from all connections to this mirror instance */
 static void
 __mirror_rxflow_instance(struct mirror_instance *mi, int enable)
@@ -113,7 +197,7 @@ __mirror_rxflow_instance(struct mirror_instance *mi, int enable)
 			lws_container_of(d, struct per_session_data__lws_mirror,
 					 same_mi_list);
 
-		lws_rx_flow_control(pss->wsi, enable);
+		__mirror_hand(pss, enable ? MIRROR_OP_RX_ON : MIRROR_OP_RX_OFF);
 	} lws_end_foreach_dll(d);
 
 	mi->rx_enabled = (char)enable;
@@ -195,14 +279,7 @@ __mirror_update_worst_tail(struct mirror_instance *mi)
 					 same_mi_list);
 
 		if (pss->tail == worst_tail)
-			/*
-			 * Our policy is if you are the slowest connection,
-			 * you had better transmit something to help with that
-			 * within 3s, or we will hang up on you to stop you
-			 * blocking the FIFO for everyone else.
-			 */
-			lws_set_timeout(pss->wsi,
-					PENDING_TIMEOUT_USER_REASON_BASE, 3);
+			__mirror_hand(pss, MIRROR_OP_HOG_TIMEOUT);
 	} lws_end_foreach_dll(d2);
 
 	return 1;
@@ -218,7 +295,10 @@ __mirror_callback_all_in_mi_on_writable(struct mirror_instance *mi)
 			lws_container_of(d, struct per_session_data__lws_mirror,
 					 same_mi_list);
 
-		lws_callback_on_writable(pss->wsi);
+		/* one queued is enough: it asks after any more messages */
+		if (!pss->writable_handed && !__mirror_hand(pss,
+							MIRROR_OP_WRITABLE))
+			pss->writable_handed = 1;
 	} lws_end_foreach_dll(d);
 }
 
@@ -304,7 +384,7 @@ callback_lws_mirror(struct lws *wsi, enum lws_callback_reasons reason,
 			(struct per_vhost_data__lws_mirror *)
 			lws_protocol_vh_priv_get(lws_get_vhost(wsi),
 						 lws_get_protocol(wsi));
-	char name[300], update_worst, sent_something, *pn = name;
+	char name[300], update_worst, sent_something, more, *pn = name;
 	struct mirror_instance *mi = NULL;
 	const struct a_message *msg;
 	struct a_message amsg;
@@ -523,29 +603,30 @@ callback_lws_mirror(struct lws *wsi, enum lws_callback_reasons reason,
 
 		} while (!lws_send_pipe_choked(wsi));
 
-		/* if any left for us to send, ask for writeable again */
-		if (lws_ring_get_count_waiting_elements(pss->mi->ring,
-							&pss->tail))
-			lws_callback_on_writable(wsi);
+		/* any left for us to send? */
+		more = !!lws_ring_get_count_waiting_elements(pss->mi->ring,
+							     &pss->tail);
 
-		if (!sent_something || !update_worst)
-			goto done1;
+		if (sent_something && update_worst)
+			/*
+			 * If we were originally at the oldest fifo position of
+			 * all the tails, now we used some up we may have
+			 * changed the oldest fifo position and made some space.
+			 */
+			__mirror_update_worst_tail(pss->mi);
 
-		/*
-		 * We are no longer holding the oldest tail (since we sent
-		 * something.  So free us of the timeout related to hogging the
-		 * oldest tail.
-		 */
-		lws_set_timeout(pss->wsi, NO_PENDING_TIMEOUT, 0);
-		/*
-		 * If we were originally at the oldest fifo position of
-		 * all the tails, now we used some up we may have
-		 * changed the oldest fifo position and made some space.
-		 */
-		__mirror_update_worst_tail(pss->mi);
-
-done1:
 		lws_pthread_mutex_unlock(&pss->mi->lock); /* } instance lock */
+
+		/* our own wsi, on our own thread, now we let go of the lock */
+		if (more)
+			lws_callback_on_writable(wsi);
+		if (sent_something && update_worst)
+			/*
+			 * We are no longer holding the oldest tail (since we
+			 * sent something).  So free us of the timeout related
+			 * to hogging the oldest tail.
+			 */
+			lws_set_timeout(wsi, NO_PENDING_TIMEOUT, 0);
 		break;
 
 bail2:
