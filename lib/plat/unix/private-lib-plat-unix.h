@@ -191,6 +191,8 @@ struct lws_fd_slot {
 };
 
 struct lws *
+wsi_from_fd_tsi(const struct lws_context *context, int tsi, int fd);
+struct lws *
 wsi_from_fd(const struct lws_context *context, int fd);
 
 int
@@ -201,7 +203,7 @@ int
 lws_plat_ifconfig(int fd, struct lws_dhcpc_ifstate *is);
 
 void
-delete_from_fd(const struct lws_context *context, int fd);
+delete_from_fd_tsi(const struct lws_context *context, int tsi, int fd);
 
 #ifndef LWS_NO_FORK
 #ifdef LWS_HAVE_SYS_PRCTL_H

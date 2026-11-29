@@ -164,3 +164,7 @@ insert_wsi(struct lws_context *context, struct lws *wsi);
 
 LWS_EXTERN int
 delete_from_fd(struct lws_context *context, lws_sockfd_type fd);
+
+/* one table for every service thread, so which one doesn't matter */
+#define wsi_from_fd_tsi(_cx, _tsi, _fd) wsi_from_fd(_cx, _fd)
+#define delete_from_fd_tsi(_cx, _tsi, _fd) delete_from_fd(_cx, _fd)

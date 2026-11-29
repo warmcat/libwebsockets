@@ -49,27 +49,42 @@ lookup_slots(const struct lws_context *cx, int tsi, struct lws_fd_slot **done)
 	return s;
 }
 
+/*
+ * The wsi fd was entered for.  In the small lookup scheme, an fd is only in
+ * the slots of the thread its wsi is serviced on, and each thread's slots
+ * change only under its pt lock, so a thread finding one of its own fds
+ * must look in only its own slots, tsi: another thread's are changing under
+ * a lock it doesn't hold.  With tsi -1, all the slots are searched.
+ */
+
 struct lws *
-wsi_from_fd(const struct lws_context *context, int fd)
+wsi_from_fd_tsi(const struct lws_context *context, int tsi, int fd)
 {
 	struct lws_fd_slot *s, *done;
 
 	if (!context->max_fds_unrelated_to_ulimit)
 		return context->lws_lookup[fd - lws_plat_socket_offset()];
 
-	/*
-	 * slow fds handling: an fd is open in only one thread's table at a
-	 * time, the one its wsi is serviced on, so the first match is it
-	 */
-
 	if (fd < 0)
 		return NULL;
 
-	for (s = lookup_slots(context, -1, &done); s < done; s++)
+	for (s = lookup_slots(context, tsi, &done); s < done; s++)
 		if (s->fd == fd)
 			return s->wsi;
 
 	return NULL;
+}
+
+/*
+ * For a caller that doesn't know the fd's thread: on a service thread, it is
+ * one of that thread's fds, eg, an event library or TLS callback about it
+ */
+
+struct lws *
+wsi_from_fd(const struct lws_context *context, int fd)
+{
+	return wsi_from_fd_tsi(context, lws_pthread_self_to_tsi(
+					(struct lws_context *)context), fd);
 }
 
 #if defined(_DEBUG)
@@ -217,10 +232,13 @@ insert_wsi(const struct lws_context *context, struct lws *wsi)
 	return 0;
 }
 
-/* the caller holds the pt lock of the wsi the fd was entered for */
+/*
+ * The caller holds the pt lock of tsi, the thread of the wsi the fd was
+ * entered for, whose slots are the only ones it is in
+ */
 
 void
-delete_from_fd(const struct lws_context *context, int fd)
+delete_from_fd_tsi(const struct lws_context *context, int tsi, int fd)
 {
 	struct lws_fd_slot *s, *done;
 
@@ -243,7 +261,7 @@ delete_from_fd(const struct lws_context *context, int fd)
 	if (fd < 0)
 		return;
 
-	for (s = lookup_slots(context, -1, &done); s < done; s++)
+	for (s = lookup_slots(context, tsi, &done); s < done; s++)
 		if (s->fd == fd) {
 			s->fd = LWS_SOCK_INVALID;
 			s->wsi = NULL;

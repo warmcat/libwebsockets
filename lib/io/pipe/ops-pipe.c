@@ -412,7 +412,8 @@ lws_pipe_wsi_release_fds(struct lws *wsi)
 
 	__remove_wsi_socket_from_fds(wsi);
 	if (lws_socket_is_valid(wsi->io->desc.sockfd))
-		delete_from_fd(wsi->a.context, wsi->io->desc.sockfd);
+		delete_from_fd_tsi(wsi->a.context, (int)wsi->tsi,
+				   wsi->io->desc.sockfd);
 #if !defined(LWS_PLAT_FREERTOS) && !defined(WIN32) && !defined(LWS_PLAT_OPTEE)
 	delete_from_fdwsi(wsi->a.context, wsi);
 #endif

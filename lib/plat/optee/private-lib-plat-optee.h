@@ -48,4 +48,6 @@
 				  lws_plat_socket_offset()] = B
 #define delete_from_fd(A,B)  assert((int)A->max_fds > B - lws_plat_socket_offset()); \
     A->lws_lookup[B - lws_plat_socket_offset()] = 0
+#define wsi_from_fd_tsi(A,T,B) wsi_from_fd(A,B)
+#define delete_from_fd_tsi(A,T,B) delete_from_fd(A,B)
 

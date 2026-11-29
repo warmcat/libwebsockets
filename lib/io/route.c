@@ -518,7 +518,8 @@ _lws_route_pt_close_unroutable(struct lws_context_per_thread *pt)
 #endif
 
 	for (n = 0; n < pt->fds_count; n++) {
-		wsi = wsi_from_fd(pt->context, pt->fds[n].fd);
+		wsi = wsi_from_fd_tsi(pt->context, (int)pt->tid,
+				      pt->fds[n].fd);
 		if (!wsi)
 			continue;
 
@@ -544,7 +545,8 @@ _lws_route_pt_close_route_users(struct lws_context_per_thread *pt,
 	lwsl_cx_info(pt->context, "closing users of route %d", uidx);
 
 	for (n = 0; n < pt->fds_count; n++) {
-		wsi = wsi_from_fd(pt->context, pt->fds[n].fd);
+		wsi = wsi_from_fd_tsi(pt->context, (int)pt->tid,
+				      pt->fds[n].fd);
 		if (!wsi)
 			continue;
 

@@ -168,6 +168,10 @@ wsi_from_fd(const struct lws_context *context, int fd);
 int
 delete_from_fd(const struct lws_context *context, int fd);
 
+/* one table for every service thread, so which one doesn't matter */
+#define wsi_from_fd_tsi(_cx, _tsi, _fd) wsi_from_fd(_cx, _fd)
+#define delete_from_fd_tsi(_cx, _tsi, _fd) delete_from_fd(_cx, _fd)
+
 #define LWS_PLAT_TIMER_TYPE		TimerHandle_t
 #define LWS_PLAT_TIMER_CB(name, var)	void name(TimerHandle_t var)
 #define LWS_PLAT_TIMER_CB_GET_OPAQUE(x) pvTimerGetTimerID(x)

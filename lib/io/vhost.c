@@ -953,7 +953,7 @@ __lws_vhost_destroy_pt_wsi_dieback_start(struct lws_vhost *vh)
 
 	n = 0;
 	while (n < pt->fds_count) {
-		struct lws *wsi = wsi_from_fd(ctx, pt->fds[n].fd);
+		struct lws *wsi = wsi_from_fd_tsi(ctx, tsi, pt->fds[n].fd);
 
 		if (wsi && wsi->tsi == tsi && wsi->a.vhost == vh) {
 

@@ -414,7 +414,8 @@ __dump_fds(struct lws_context_per_thread *pt, const char *s)
 	lwsl_cx_warn(pt->context, "fds_count %u, %s", pt->fds_count, s);
 
 	for (n = 0; n < pt->fds_count; n++) {
-		struct lws *wsi = wsi_from_fd(pt->context, pt->fds[n].fd);
+		struct lws *wsi = wsi_from_fd_tsi(pt->context, (int)pt->tid,
+						  pt->fds[n].fd);
 
 		lwsl_cx_warn(pt->context, "  %d: fd %d, wsi %s, pos_in_fds: %d",
 			n + 1, pt->fds[n].fd, lws_wsi_tag(wsi),
@@ -575,7 +576,8 @@ __remove_wsi_socket_from_fds(struct lws *wsi)
 		assert(pt->fds_count && (unsigned int)m != pt->fds_count);
 
 		/* deletion guy's lws_lookup entry needs nuking */
-		delete_from_fd(context, wsi->io->desc.sockfd);
+		delete_from_fd_tsi(context, (int)wsi->tsi,
+				   wsi->io->desc.sockfd);
 
 		if ((unsigned int)m != pt->fds_count - 1) {
 			/* have the last guy take up the now vacant slot */
@@ -592,7 +594,7 @@ __remove_wsi_socket_from_fds(struct lws *wsi)
 			v = pt->fds[m].fd;
 			/* old end guy's "position in fds table" is now the
 			 * deletion guy's old one */
-			end_wsi = wsi_from_fd(context, v);
+			end_wsi = wsi_from_fd_tsi(context, (int)wsi->tsi, v);
 			if (!end_wsi) {
 				lwsl_wsi_err(wsi, "no wsi for fd %d pos %d, "
 						  "pt->fds_count=%d",
@@ -865,7 +867,8 @@ lws_io_close_pollfd(struct lws *wsi, int phase)
 
 		__remove_wsi_socket_from_fds(wsi);
 		if (lws_socket_is_valid(wsi->io->desc.sockfd))
-			delete_from_fd(wsi->a.context, wsi->io->desc.sockfd);
+			delete_from_fd_tsi(wsi->a.context, (int)wsi->tsi,
+					   wsi->io->desc.sockfd);
 
 		/*
 		 * if this is the pt pipe, skip the actual close,
@@ -967,7 +970,8 @@ int lws_callback_all_protocol(struct lws_context *context,
 
 	while (m--) {
 		for (n = 0; n < pt->fds_count; n++) {
-			wsi = wsi_from_fd(context, pt->fds[n].fd);
+			wsi = wsi_from_fd_tsi(context, (int)pt->tid,
+					      pt->fds[n].fd);
 			if (!wsi || !wsi->a.protocol)
 				continue;
 			if (wsi->a.protocol->callback == protocol->callback &&
@@ -1003,7 +1007,8 @@ int lws_callback_all_protocol_vhost_args(struct lws_vhost *vh,
 
 	while (m--) {
 		for (n = 0; n < pt->fds_count; n++) {
-			wsi = wsi_from_fd(context, pt->fds[n].fd);
+			wsi = wsi_from_fd_tsi(context, (int)pt->tid,
+					      pt->fds[n].fd);
 
 			if (!wsi || !wsi->a.protocol || wsi->a.vhost != vh)
 				continue;
@@ -1035,7 +1040,8 @@ void lws_rx_flow_allow_all_protocol(const struct lws_context *context,
 
 	while (m--) {
 		for (n = 0; n < pt->fds_count; n++) {
-			wsi = wsi_from_fd(context, pt->fds[n].fd);
+			wsi = wsi_from_fd_tsi(context, (int)pt->tid,
+					      pt->fds[n].fd);
 			if (!wsi || !wsi->a.protocol)
 				continue;
 			if (wsi->a.protocol->callback == protocol->callback &&

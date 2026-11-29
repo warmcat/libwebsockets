@@ -1593,7 +1593,7 @@ _lws_service_fd_tsi(struct lws_context *context, struct lws_pollfd *pollfd,
 	assert(lws_socket_is_valid(pollfd->fd));
 
 	/* no, here to service a socket descriptor */
-	wsi = wsi_from_fd(context, pollfd->fd);
+	wsi = wsi_from_fd_tsi(context, tsi, pollfd->fd);
 	if (!wsi)
 		/* not lws connection ... leave revents alone and return */
 		return 0;
@@ -1999,7 +1999,7 @@ lws_service_fd_tsi(struct lws_context *context, struct lws_pollfd *pollfd,
 	if (!pollfd)
 		return -1;
 
-	wsi = wsi_from_fd(context, pollfd->fd);
+	wsi = wsi_from_fd_tsi(context, tsi, pollfd->fd);
 	if (wsi) {
 		if (wsi->a.protocol && wsi->a.protocol->name)
 			pn = wsi->a.protocol->name;

@@ -188,7 +188,7 @@ _lws_plat_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 
 		if (lws_socket_is_valid(pfd->fd) &&
 		    (pfd->revents & (POLLIN | POLLOUT | POLLERR))) {
-			wsi = wsi_from_fd(context, pfd->fd);
+			wsi = wsi_from_fd_tsi(context, tsi, pfd->fd);
 #if defined(LWS_WITH_SECURE_STREAMS)
 			if (wsi->for_ss && wsi->a.opaque_user_data) {
 				lws_ss_handle_t *fih = (lws_ss_handle_t *)wsi->a.opaque_user_data;
@@ -237,7 +237,7 @@ _lws_plat_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 
 		pfd = &vpt->fds[ftp->fd_index];
 		if (lws_socket_is_valid(pfd->fd)) {
-			wsi = wsi_from_fd(context, pfd->fd);
+			wsi = wsi_from_fd_tsi(context, tsi, pfd->fd);
 			if (wsi)
 				__lws_change_pollfd((struct lws *)wsi,
 						    ftp->_and, ftp->_or);

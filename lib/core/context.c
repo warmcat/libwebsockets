@@ -2845,8 +2845,9 @@ lws_context_destroy(struct lws_context *context)
 			 */
 
 			while (pt->fds_count) {
-				struct lws *wsi = wsi_from_fd(context,
-							      pt->fds[0].fd);
+				struct lws *wsi = wsi_from_fd_tsi(context,
+							(int)pt->tid,
+							pt->fds[0].fd);
 
 				if (wsi) {
 
