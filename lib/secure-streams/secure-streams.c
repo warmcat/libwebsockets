@@ -2402,17 +2402,86 @@ lws_ss_server_ack(struct lws_ss_handle *h, int nack)
 	h->txn_resp_set = 1;
 }
 
+/*
+ * What lws_ss_server_foreach_client() hands to the thread of a client that
+ * is not on the caller's.  The server's list is only compared with, never
+ * used: the server may be gone by the time the client's thread gets it.
+ */
+
+typedef struct lws_ss_fec {
+	const lws_dll2_owner_t	*src_list;
+	lws_sssfec_cb		cb;
+	void			*arg;
+} lws_ss_fec_t;
+
+static void
+lws_ss_server_foreach_client_handoff_cb(struct lws *wsi, void *buf,
+					size_t len)
+{
+	const lws_ss_fec_t *f = (const lws_ss_fec_t *)buf;
+	lws_ss_handle_t *hh = NULL;
+
+	if (!f || len != sizeof(*f))
+		return;
+
+	/*
+	 * The connection is still there, but its stream may not be, or may
+	 * not be one of the server's clients any more if the server went
+	 */
+	lws_context_lock(wsi->a.context, __func__); /* ------------- cx { */
+	if (wsi->for_ss && wsi->a.opaque_user_data) {
+		hh = (lws_ss_handle_t *)wsi->a.opaque_user_data;
+		if (hh->wsi != wsi ||
+		    lws_dll2_owner(&hh->cli_list) != f->src_list)
+			hh = NULL;
+	}
+	lws_context_unlock(wsi->a.context); /* --------------------- } cx */
+
+	if (hh)
+		f->cb(hh, f->arg);
+}
+
 void
 lws_ss_server_foreach_client(struct lws_ss_handle *h, lws_sssfec_cb cb,
 			     void *arg)
 {
-	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, lws_dll2_get_head(&h->src_list)) {
+	lws_ss_fec_t f;
+
+	if (lws_get_count_threads(h->context) == 1) {
+		/* everything is on our thread, nothing else touches the list */
+		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+					   lws_dll2_get_head(&h->src_list)) {
+			cb(lws_container_of(d, struct lws_ss_handle, cli_list),
+			   arg);
+		} lws_end_foreach_dll_safe(d, d1);
+
+		return;
+	}
+
+	f.src_list	= &h->src_list;
+	f.cb		= cb;
+	f.arg		= arg;
+
+	/*
+	 * The accepted streams join and leave the list from their own
+	 * threads under the context lock, see lws_ss_server_accept_bind().
+	 * We must not call back holding it, so each is handed to its own
+	 * thread, ours too, and called back about from there
+	 */
+	lws_context_lock(h->context, __func__); /* ----------------- cx { */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&h->src_list)) {
 		struct lws_ss_handle *hh =
 			lws_container_of(d, struct lws_ss_handle, cli_list);
 
-		cb(hh, arg);
+		if (!hh->wsi ||
+		    lws_wsi_handoff(hh->wsi,
+				    lws_ss_server_foreach_client_handoff_cb,
+				    &f, sizeof(f)))
+			lwsl_ss_warn(hh, "unable to call back on its thread");
 
-	} lws_end_foreach_dll_safe(d, d1);
+	} lws_end_foreach_dll(d);
+	lws_context_unlock(h->context); /* ------------------------- } cx */
 }
 
 /*

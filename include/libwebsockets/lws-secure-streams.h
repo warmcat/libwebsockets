@@ -598,6 +598,13 @@ typedef void (*lws_sssfec_cb)(struct lws_ss_handle *h, void *arg);
  *
  * Call the callback \p cb once for each client ss connected to the server,
  * passing \p arg as an additional callback argument each time.
+ *
+ * Each client ss is called back about on its own service thread, so \p cb may
+ * use any ss api on it, eg, lws_ss_request_tx().  With one service thread,
+ * they are all called back about before this returns.  With more, clients are
+ * on any service thread, and each is called back about from its own thread
+ * soon after this returns, so \p arg must still be valid then, eg, be static
+ * or in the server's user object.  A client that has gone by then is skipped.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_ss_server_foreach_client(struct lws_ss_handle *h, lws_sssfec_cb cb,
