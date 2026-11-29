@@ -27,6 +27,10 @@
  * list, no CNAME chasing, no DNSSEC.  Each has its own UDP socket aimed at
  * its server, on the async dns protocol, which hands us the wsi when its
  * opaque is one of ours.
+ *
+ * With LWS_MAX_SMP > 1, a direct query's socket and its sul are both on pt 0,
+ * so pt 0's thread is the only one that asks, takes the answer and calls
+ * back.  A query asked for from another thread asks first from its sul.
  */
 
 #include "private-lib-core.h"
@@ -397,11 +401,11 @@ __lws_async_dns_query_direct(struct lws_context *cx,
 
 	lws_sa46_write_numeric_address(&ad->server, ads, sizeof(ads));
 	/* from a source port of our random choosing, as the resolver's are */
-	wsi = lws_create_adopt_udp(lws_vhost_first(cx), ads,
-				   ntohs(direct_port(&ad->server)),
-				   LWS_CAUDP_RANDOM_PORT,
-				   "lws-async-dns", NULL, NULL, ad, NULL,
-				   "adns-direct");
+	wsi = lws_create_adopt_udp_tsi(lws_vhost_first(cx), ads,
+				       ntohs(direct_port(&ad->server)),
+				       LWS_CAUDP_RANDOM_PORT,
+				       "lws-async-dns", NULL, NULL, 0, ad, NULL,
+				       "adns-direct");
 	ad->adopting = 0;
 
 	if (ad->closed_adopting || !wsi || !wsi->io->udp) {
@@ -418,7 +422,10 @@ __lws_async_dns_query_direct(struct lws_context *cx,
 	ad->wsi = wsi;
 	ad->wsi->io->udp->sa46 = ad->server;
 
-	direct_sul_cb(&ad->sul);
+	if (lws_adns_tsi_foreign(cx, 0))
+		lws_adns_sul_schedule(cx, 0, &ad->sul, direct_sul_cb, 0);
+	else
+		direct_sul_cb(&ad->sul);
 
 	return ad;
 }

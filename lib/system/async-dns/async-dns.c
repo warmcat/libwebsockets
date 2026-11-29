@@ -56,9 +56,10 @@ lws_adns_ns_port(void)
 }
 
 /*
- * How many sockets we open before queries share them (see lws_adns_sock_t):
- * a small fds table, as a client's is, holds the LWS_FD_LIMIT_INTERNAL_ADNS
- * it reserves for us, a bigger one more, up to LWS_ADNS_SOCKS_MAX
+ * How many sockets we open on a pt before its queries share them (see
+ * lws_adns_sock_t): a small fds table, as a client's is, holds the
+ * LWS_FD_LIMIT_INTERNAL_ADNS it reserves for us, a bigger one more, up to
+ * LWS_ADNS_SOCKS_MAX
  */
 
 static unsigned int
@@ -156,10 +157,11 @@ lws_async_dns_wsi_closing(struct lws *wsi)
 	lws_context_unlock(cx); /* } cx */
 }
 
-/* a new socket to dsrv, on a port of our own random choosing */
+/* a new socket to dsrv on pt tsi, on a port of our own random choosing */
 
 static lws_adns_sock_t *
-lws_adns_sock_create(struct lws_context *cx, lws_async_dns_server_t *dsrv)
+lws_adns_sock_create(struct lws_context *cx, lws_async_dns_server_t *dsrv,
+		     int tsi)
 {
 	uint16_t port = lws_adns_ns_port();
 	lws_adns_sock_t *s;
@@ -171,11 +173,15 @@ lws_adns_sock_create(struct lws_context *cx, lws_async_dns_server_t *dsrv)
 		return NULL;
 	}
 
+	/* only pt tsi's own thread opens, and so touches, its sockets */
+	assert(!lws_adns_tsi_foreign(cx, tsi));
+
 	s = lws_zalloc(sizeof(*s), __func__);
 	if (!s)
 		return NULL;
 
 	s->dsrv = dsrv;
+	s->tsi = (uint8_t)tsi;
 	sa46_sockport(&dsrv->sa46, htons(port));
 	lws_sa46_write_numeric_address(&dsrv->sa46, ads, sizeof(ads));
 
@@ -187,10 +193,10 @@ lws_adns_sock_create(struct lws_context *cx, lws_async_dns_server_t *dsrv)
 	lws_dll2_add_tail(&s->list, &cx->async_dns.socks);
 	s->adopting = 1;
 
-	wsi = lws_create_adopt_udp(lws_vhost_first(cx), ads, port,
-				   LWS_CAUDP_RANDOM_PORT,
-				   lws_async_dns_protocol.name, NULL, NULL, s,
-				   &retry_policy, "asyncdns");
+	wsi = lws_create_adopt_udp_tsi(lws_vhost_first(cx), ads, port,
+				       LWS_CAUDP_RANDOM_PORT,
+				       lws_async_dns_protocol.name, NULL, NULL,
+				       tsi, s, &retry_policy, "asyncdns");
 	s->adopting = 0;
 
 	/*
@@ -215,24 +221,32 @@ lws_adns_sock_create(struct lws_context *cx, lws_async_dns_server_t *dsrv)
 }
 
 /*
- * A socket to ask dsrv from: a new one if we may open another, else the
- * least used one to dsrv that may still take queries, else, rather than fail
- * the query, the least used one to dsrv at all.  The use cap only rotates the
- * ports while we can: it's no reason to refuse a lookup, which would let
- * whoever can make us do lookups, eg, by spoofing sources for the DNSBL
- * checks, fail everybody else's.  Only when there is no socket to dsrv and
- * none can be opened, eg, we are out of fds, is there nothing to ask from.
+ * A socket on pt tsi to ask dsrv from: a new one if we may open another
+ * there, else the least used one to dsrv that may still take queries, else,
+ * rather than fail the query, the least used one to dsrv at all.  The use
+ * cap only rotates the ports while we can: it's no reason to refuse a lookup,
+ * which would let whoever can make us do lookups, eg, by spoofing sources for
+ * the DNSBL checks, fail everybody else's.  Only when there is no socket to
+ * dsrv and none can be opened, eg, we are out of fds, is there nothing to ask
+ * from.
  */
 
 static lws_adns_sock_t *
-lws_adns_sock_get(struct lws_context *cx, lws_async_dns_server_t *dsrv)
+lws_adns_sock_get(struct lws_context *cx, lws_async_dns_server_t *dsrv,
+		  int tsi)
 {
 	lws_async_dns_t *dns = &cx->async_dns;
 	lws_adns_sock_t *s, *fresh = NULL, *least = NULL;
+	unsigned int on_pt = 0;
 
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&dns->socks)) {
 		s = lws_container_of(d, lws_adns_sock_t, list);
+
+		if (s->tsi != tsi)
+			continue;
+
+		on_pt++;
 
 		if (s->dsrv == dsrv && !s->adopting) {
 			if (!least || s->users < least->users)
@@ -243,8 +257,8 @@ lws_adns_sock_get(struct lws_context *cx, lws_async_dns_server_t *dsrv)
 		}
 	} lws_end_foreach_dll(d);
 
-	if (!least || lws_dll2_count(&dns->socks) < lws_adns_socks_max(cx)) {
-		s = lws_adns_sock_create(cx, dsrv);
+	if (!least || on_pt < lws_adns_socks_max(cx)) {
+		s = lws_adns_sock_create(cx, dsrv, tsi);
 		if (s)
 			return s;
 		/* eg, we are out of fds: one we already have will do */
@@ -256,7 +270,7 @@ lws_adns_sock_get(struct lws_context *cx, lws_async_dns_server_t *dsrv)
 static int
 lws_adns_q_sock_add(lws_adns_q_t *q, lws_async_dns_server_t *dsrv)
 {
-	lws_adns_sock_t *s = lws_adns_sock_get(q->context, dsrv);
+	lws_adns_sock_t *s = lws_adns_sock_get(q->context, dsrv, q->tsi);
 	lws_adns_qsock_t *qs;
 
 	if (!s)
@@ -339,13 +353,15 @@ lws_adns_q_promote(lws_adns_q_t *q)
  * The queries it was the first socket of ask from another of theirs at once,
  * if they have one, rather than at their next retry: eg, an AAAA question
  * still to go after the A is otherwise held up until then.  Others take a
- * new socket at their next retry.
+ * new socket at their next retry.  We are on s's pt, as are all the queries
+ * that use s, and so all their other sockets.
  */
 
 static void
 lws_adns_sock_lost(struct lws_context *cx, lws_adns_sock_t *s)
 {
 	unsigned int users = s->users;
+	int tsi = s->tsi;
 
 	lws_adns_sock_lost_wsi(s); /* s is gone if it had no users */
 
@@ -356,7 +372,7 @@ lws_adns_sock_lost(struct lws_context *cx, lws_adns_sock_t *s)
 			      lws_dll2_get_head(&cx->async_dns.waiting)) {
 		lws_adns_q_t *q = lws_container_of(d, lws_adns_q_t, list);
 
-		if (!q->is_tcp && !lws_adns_q_wsi(q) &&
+		if (q->tsi == tsi && !q->is_tcp && !lws_adns_q_wsi(q) &&
 		    !lws_adns_q_promote(q))
 			lws_callback_on_writable(lws_adns_q_wsi(q));
 	} lws_end_foreach_dll(d);
@@ -432,6 +448,21 @@ lws_adns_q_sul_cancel(lws_adns_q_t *q, lws_sorted_usec_list_t *sul)
 	lws_sul_cancel_tsi(q->context, q->tsi, sul);
 }
 
+/* we are not pt tsi's service thread */
+
+int
+lws_adns_tsi_foreign(struct lws_context *cx, int tsi)
+{
+#if LWS_MAX_SMP > 1
+	return lws_pthread_self_to_tsi(cx) != tsi;
+#else
+	(void)cx;
+	(void)tsi;
+
+	return 0;
+#endif
+}
+
 /*
  * Schedule a sul on pt tsi.  If that is another thread's, it only sees the
  * new deadline when it next wakes, so wake it now.
@@ -443,7 +474,7 @@ lws_adns_sul_schedule(struct lws_context *cx, int tsi,
 {
 	lws_sul_schedule(cx, tsi, sul, cb, us);
 #if LWS_MAX_SMP > 1
-	if (lws_pthread_self_to_tsi(cx) != tsi && cx->pt[tsi].pipe_wsi)
+	if (lws_adns_tsi_foreign(cx, tsi) && cx->pt[tsi].pipe_wsi)
 		lws_plat_pipe_signal(cx, tsi);
 #endif
 }
@@ -460,15 +491,14 @@ lws_adns_q_sul_schedule(lws_adns_q_t *q, lws_sorted_usec_list_t *sul,
 static void
 lws_async_dns_sul_cb_retry(struct lws_sorted_usec_list *sul);
 
-/* the next resend of q's questions, as wsi's retry policy says */
+/* the next resend of q's questions, as the retry policy rp says */
 
 static int
-lws_adns_q_retry_schedule(lws_adns_q_t *q, struct lws *wsi)
+lws_adns_q_retry_schedule(lws_adns_q_t *q, const lws_retry_bo_t *rp)
 {
 	char conceal;
-	lws_usec_t us = (lws_usec_t)lws_retry_get_delay_ms(q->context,
-					wsi->retry_policy, &q->retry,
-					&conceal) * LWS_US_PER_MS;
+	lws_usec_t us = (lws_usec_t)lws_retry_get_delay_ms(q->context, rp,
+					&q->retry, &conceal) * LWS_US_PER_MS;
 
 	if (!conceal)
 		/* the retries are used up */
@@ -477,6 +507,28 @@ lws_adns_q_retry_schedule(lws_adns_q_t *q, struct lws *wsi)
 	lws_adns_q_sul_schedule(q, &q->sul, lws_async_dns_sul_cb_retry, us);
 
 	return 0;
+}
+
+/*
+ * q was asked for from another thread than its own: now on its own, it opens
+ * its sockets and asks its questions, as __lws_async_dns_query() does when
+ * asked on it
+ */
+
+static void
+lws_adns_q_start_cb(lws_sorted_usec_list_t *sul)
+{
+	lws_adns_q_t *q = lws_container_of(sul, lws_adns_q_t, sul);
+
+	if (lws_adns_q_socks_bind(q) ||
+	    lws_adns_q_retry_schedule(q, &retry_policy)) {
+		lwsl_cx_notice(q->context, "no socket to ask a nameserver from");
+		lws_adns_q_finish(q, NULL);
+
+		return;
+	}
+
+	lws_callback_on_writable(lws_adns_q_wsi(q));
 }
 
 void
@@ -845,7 +897,7 @@ lws_async_dns_writeable(struct lws *wsi, lws_adns_q_t *q)
 	 * in the policy, just close without another write.
 	 */
 	if (lws_dll2_is_detached(&q->sul.list) &&
-	    lws_adns_q_retry_schedule(q, wsi)) {
+	    lws_adns_q_retry_schedule(q, wsi->retry_policy)) {
 		/*
 		 * We have reached the end of our concealed retries.  The
 		 * socket goes with the query, so the next query asks from a
@@ -1023,6 +1075,9 @@ lws_async_dns_writeable(struct lws *wsi, lws_adns_q_t *q)
 			lws_adns_sock_t *s = lws_container_of(d,
 					lws_adns_qsock_t, list)->sock;
 			lws_async_dns_server_t *ds = s->dsrv;
+
+			/* all on q's pt, the one we are serving */
+			assert(s->tsi == q->tsi);
 
 			if (!s->wsi)
 				continue;
@@ -2159,17 +2214,12 @@ sul_cb_write(struct lws_sorted_usec_list *sul)
 
 	/*
 	 * Our socket may not have been serviced yet, rather than not be
-	 * writeable: it is on whichever pt was idlest, and this timer is on
-	 * q's, so another thread's WRITEABLE may still be to come.  Even on
-	 * our own pt, a thread that didn't get the cpu for longer than the
+	 * writeable: a thread that didn't get the cpu for longer than the
 	 * timeout services this timer before poll() tells it the socket is
-	 * writeable.  Neither is the nameserver's fault, nor any reason to
+	 * writeable.  That is not the nameserver's fault, nor any reason to
 	 * fail the lookup: if the socket can take the question now, wait
-	 * again.  The deadline still bounds the query.
-	 *
-	 * It's the socket's own wsi: its pt's thread may be servicing it as
-	 * we look, but its fd stays open while it's ours, since the close
-	 * takes it from us under the context lock we hold before the fd goes.
+	 * again.  The deadline still bounds the query.  The socket is on our
+	 * pt, as all q's sockets are.
 	 *
 	 * A synthetic query is never written, it waits for its answers to be
 	 * injected, so its socket says nothing about it: it ends here as ever.
@@ -2719,6 +2769,12 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	char *p;
 	int m = 0;
 	uint8_t want_dnssec = (qtype & LWS_ADNS_WANT_DNSSEC) ? 1 : 0;
+	/*
+	 * A query's sockets are on its own pt, as its suls are.  Asked for
+	 * from another thread, eg, by a plugin on pt 1 asking for pt 0, its
+	 * own thread opens them and asks the questions.
+	 */
+	int foreign = lws_adns_tsi_foreign(context, tsi);
 #if defined(LWS_WITH_SYS_ASYNC_DNS_DNSSEC)
 	/* the same decision lws_adns_q_validates() makes for a new query */
 	int validates = (dns->dnssec_mode == LWS_ADNS_DNSSEC_REQUIRE ||
@@ -3131,7 +3187,7 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	 * to it we can share), we cannot actually issue the query.  Fail it
 	 * cleanly.
 	 */
-	if (!dsrv || lws_adns_q_socks_bind(q)) {
+	if (!dsrv || (!foreign && lws_adns_q_socks_bind(q))) {
 		lwsl_cx_notice(context, "no socket to ask a nameserver from");
 		goto failed_unpublished_q;
 	}
@@ -3149,9 +3205,13 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	if (!wsi)
 		q->standalone_cb = cb;
 
-	/* schedule a retry according to the retry policy on the wsi */
-	if (lws_adns_q_retry_schedule(q, lws_adns_q_wsi(q)))
-		goto failed_unpublished_q;
+	if (foreign)
+		/* it goes on from lws_adns_q_start_cb() on its own thread */
+		lws_adns_q_sul_schedule(q, &q->sul, lws_adns_q_start_cb, 0);
+	else
+		/* schedule a retry according to the sockets' retry policy */
+		if (lws_adns_q_retry_schedule(q, &retry_policy))
+			goto failed_unpublished_q;
 
 	/* fail us if we can't write by this timeout */
 	lws_adns_q_sul_schedule(q, &q->write_sul, sul_cb_write,
@@ -3179,7 +3239,8 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	/* ... which may make the working copy the first search candidate */
 	lws_adns_q_search_start(q);
 
-	lws_callback_on_writable(lws_adns_q_wsi(q));
+	if (!foreign)
+		lws_callback_on_writable(lws_adns_q_wsi(q));
 
 	lws_dll2_add_head(&q->list, &dns->waiting);
 

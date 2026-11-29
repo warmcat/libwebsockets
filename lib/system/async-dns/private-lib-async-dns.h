@@ -135,15 +135,17 @@ typedef struct lws_adns_cache {
  * secret an off-path spoofer has to guess along with the tid (RFC 5452 9.2),
  * and the socket closes when the last query using it is done.
  *
- * Each query gets a socket of its own while fewer than lws_adns_socks_max()
- * are open, which is sized from the fds table, so we can't be made to use up
- * the fds.  Past that, a query shares the least used socket to its
- * nameserver that has taken fewer than LWS_ADNS_SOCK_MAX_USES queries in its
- * life, so ports keep turning over under load; when every socket has, the
- * least used one regardless, since a query is never failed for want of a
- * socket we already have.  A nameserver with no socket at all may always
- * have one, so there are never more than lws_adns_socks_max() plus one per
- * nameserver.
+ * Each pt has sockets of its own, which only its own queries use, so a
+ * socket's wsi is only ever touched by the thread that services it (see
+ * Threads below).  Each query gets a socket of its own while fewer than
+ * lws_adns_socks_max() are open on its pt, which is sized from the pt's fds
+ * table, so we can't be made to use up the fds.  Past that, a query shares
+ * the least used socket on its pt to its nameserver that has taken fewer than
+ * LWS_ADNS_SOCK_MAX_USES queries in its life, so ports keep turning over
+ * under load; when every socket has, the least used one regardless, since a
+ * query is never failed for want of a socket we already have.  A nameserver
+ * with no socket on the pt at all may always have one, so there are never
+ * more than lws_adns_socks_max() plus one per nameserver on a pt.
  *
  * An answer is only taken on the socket its query asked from: it must match
  * the port, the tid and the question.
@@ -158,6 +160,7 @@ typedef struct lws_adns_sock {
 	lws_async_dns_server_t	*dsrv;	/* NULL once it can't be used */
 	uint16_t		users;	/* queries using it now */
 	uint16_t		uses;	/* queries that ever used it */
+	uint8_t			tsi;	/* the pt of wsi, and of its queries */
 	uint8_t			adopting:1; /* in lws_create_adopt_udp() */
 	uint8_t			closed_adopting:1;
 } lws_adns_sock_t;
@@ -182,11 +185,17 @@ typedef int (*lws_async_dns_find_t)(const char *name, void *opaque,
  *
  * Each query belongs to the service thread q->tsi it was asked for, the
  * requester wsi's own thread for a connection's lookup: its suls are on that
- * thread's pt, and only requesters on that thread ride on it.  Its sockets
- * may be on any pt, so its answer may be taken on another thread, as may a
- * DNSSEC zone it waits on settle there.  Either way it finishes through
- * lws_adns_q_finish(), which hands it to its own thread to tell the
- * requesters, so they are only ever called back on the thread they live on.
+ * thread's pt, and only requesters on that thread ride on it.  So are its
+ * sockets: they are opened, written, read and retired on that thread, so no
+ * thread touches a wsi another thread services.  A query asked for from
+ * another thread opens them from its first sul, lws_adns_q_start_cb().  Its
+ * answers are taken on its own thread, but a DNSSEC zone it waits on may
+ * settle on another, and a nameserver may be removed on any: either way it
+ * finishes through lws_adns_q_finish(), which hands it to its own thread to
+ * tell the requesters, so they are only ever called back on the thread they
+ * live on.  Removing a nameserver retires its sockets on every pt from
+ * whichever thread removes it: that only needs the context lock and
+ * lws_set_timeout(), which may be used on another pt's wsi.
  *
  * A thread touching a sul that may be on another pt's list does it with that
  * pt's lock: lws_sul_schedule() takes it, lws_sul_cancel_tsi() for cancels.
@@ -356,6 +365,9 @@ lws_adns_q_sul_cancel(lws_adns_q_t *q, lws_sorted_usec_list_t *sul);
 void
 lws_adns_sul_schedule(struct lws_context *cx, int tsi,
 		      lws_sorted_usec_list_t *sul, sul_cb_t cb, lws_usec_t us);
+
+int
+lws_adns_tsi_foreign(struct lws_context *cx, int tsi);
 
 void
 sul_cb_expire(struct lws_sorted_usec_list *sul);

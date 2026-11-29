@@ -8,14 +8,16 @@
  *
  * Async DNS with more than one service thread (LWS_MAX_SMP > 1).
  *
- * The resolver's state is shared by the whole context, and its sockets to
- * the nameserver land on whichever service thread is least busy, so a
- * lookup asked on one thread is usually answered on another.  A lookup
- * belongs to the thread it was asked on, though: its timers are on that
- * thread's pt, and its requesters live there.  Before G-526, the thread the
- * answer arrived on called the requesters back itself and freed the lookup,
- * unlinking its timers from the other pt's list without that pt's lock while
- * the other thread was using the list.
+ * The resolver's state is shared by the whole context, but a lookup belongs
+ * to the thread it was asked for: its timers are on that thread's pt, its
+ * requesters live there, and so do its sockets to the nameserver.  Before
+ * G-526, the thread the answer arrived on called the requesters back itself
+ * and freed the lookup, unlinking its timers from the other pt's list without
+ * that pt's lock while the other thread was using the list.  Before #3698 the
+ * sockets were shared by every thread's lookups, on whichever pt was least
+ * busy, so a lookup's thread asked for writeables on, wrote to and closed
+ * wsi another thread was servicing, racing its unlocked changes to them, as
+ * ThreadSanitizer saw.
  *
  * Every wsi, client or accepted, is tagged into a lifecycle group list of the
  * context's when it is created and untagged from it when it is freed.  Before
@@ -28,7 +30,11 @@
  *
  *  - standalone lookups of names of its own,
  *
- *  - lookups of names both threads ask about at the same moment, and
+ *  - lookups of names both threads ask about at the same moment,
+ *
+ *  - standalone lookups asked for the other thread, as a plugin asking for
+ *    pt 0 from another pt's callback does, which the other thread must open
+ *    its sockets for and answer, and
  *
  *  - raw client connections to names of its own, which resolve to our own
  *    raw listener on 127.0.0.1,
@@ -73,13 +79,12 @@
  * --stall has the last service thread, half way through the rounds, block
  * for STALL_US once it has asked its round, as a thread does that gets no
  * cpu for a while on a loaded machine.  A lookup gives up if it can't write
- * its question within a second of asking, but its socket is often on the
- * other thread's pt, and on its own a starved thread services its timers
- * before poll() says the socket is writeable.  Before the resolver looked at
- * the socket first, the lookups the stalled thread asked, and those the
- * other thread asked meanwhile on sockets on the stalled pt, failed then,
- * with nothing wrong with the nameserver, as they did on an overloaded
- * riscv64 builder.  ctest runs it this way too.
+ * its question within a second of asking, but a starved thread services its
+ * timers before poll() says the socket is writeable.  Before the resolver
+ * looked at the socket first, the lookups the stalled thread asked, and
+ * those asked for it meanwhile, failed then, with nothing wrong with the
+ * nameserver, as they did on an overloaded riscv64 builder.  ctest runs it
+ * this way too.
  */
 
 #include <libwebsockets.h>
@@ -100,6 +105,7 @@
 #define ROUND_US		(20 * LWS_US_PER_MS)
 #define PER_ROUND_OWN		12	/* standalone lookups of our own names */
 #define PER_ROUND_SHARED	4	/* names both threads ask about */
+#define PER_ROUND_FOR_OTHER	2	/* ... asked for the other thread */
 #define PER_ROUND_CONNS		4	/* raw client connections */
 #define PER_ROUND_CHAINS	4	/* ... chains of them to 127.0.0.1 */
 #define CHAIN_LEN		8	/* connections in a chain */
@@ -309,11 +315,6 @@ sul_round_cb(lws_sorted_usec_list_t *sul)
 	char name[64];
 	int n;
 
-	if (!s->self_set) {
-		s->self = pthread_self();
-		s->self_set = 1;
-	}
-
 	for (n = 0; n < PER_ROUND_OWN; n++) {
 		lws_snprintf(name, sizeof(name), "t%d-r%d-%d." TEST_DOMAIN,
 			     s->tsi, s->round, n);
@@ -328,6 +329,15 @@ sul_round_cb(lws_sorted_usec_list_t *sul)
 		lws_snprintf(name, sizeof(name), "shared-r%d-%d." TEST_DOMAIN,
 			     s->round, n);
 		ask(s->tsi, name, 0);
+	}
+
+	/* the other thread's, so they call back there: with one, our own */
+	for (n = 0; n < PER_ROUND_FOR_OTHER; n++) {
+		int other = (s->tsi + 1) % threads;
+
+		lws_snprintf(name, sizeof(name), "t%d-for-t%d-r%d-%d."
+			     TEST_DOMAIN, s->tsi, other, s->round, n);
+		ask(other, name, 0);
 	}
 
 	for (n = 0; n < PER_ROUND_CONNS; n++) {
@@ -514,6 +524,10 @@ service_thread(void *d)
 {
 	struct svc *s = (struct svc *)d;
 
+	/* before we service anything that may call back on us */
+	s->self = pthread_self();
+	s->self_set = 1;
+
 	while (!interrupted && lws_service_tsi(context, 0, s->tsi) >= 0)
 		;
 
@@ -648,7 +662,8 @@ main(int argc, const char **argv)
 		  threads, asked, answered, failed, wrong_ads, conns_asked,
 		  conns_done, conns_failed, accepted, wrong_thread, released);
 
-	if (asked == threads * ROUNDS * (PER_ROUND_OWN + 1 + PER_ROUND_SHARED) &&
+	if (asked == threads * ROUNDS * (PER_ROUND_OWN + 1 + PER_ROUND_SHARED +
+					 PER_ROUND_FOR_OTHER) &&
 	    answered == asked && !failed && !wrong_ads &&
 	    released == threads * ROUNDS &&
 	    conns_asked == threads * CONNS_PER_THREAD &&
