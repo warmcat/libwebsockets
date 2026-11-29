@@ -957,8 +957,14 @@ payload_ff_l:
 			ssi->sss_protocol_version = par->protocol_version;
 			ssi->client_pid = par->client_pid;
 
-			if (lws_ss_create(context, 0, ssi, parconn, pss,
-					  NULL, NULL)) {
+			/*
+			 * On the service thread of the client's connection,
+			 * which we are parsing on, so the onward stream's
+			 * connection and timers are on the same thread
+			 */
+			n = lws_pthread_self_to_tsi(context);
+			if (lws_ss_create(context, n < 0 ? 0 : n, ssi, parconn,
+					  pss, NULL, NULL)) {
 				/*
 				 * We're unable to create the onward secure
 				 * stream he asked for... schedule a chance to

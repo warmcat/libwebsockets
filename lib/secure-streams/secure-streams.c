@@ -2205,18 +2205,22 @@ lws_ss_destroy(lws_ss_handle_t **ppss)
 	 * them writes into us when it closes.  They were accepted for us, so
 	 * their connections close too, and those take the accepted streams
 	 * with them when they go.
+	 *
+	 * The accepted streams are on the pts of their connections, which
+	 * may not be ours, and add and remove themselves on the list from
+	 * there, so it is guarded by the context lock.
 	 */
 	do {
 		lws_ss_handle_t *hh = NULL;
 		struct lws_dll2 *d;
 
-		lws_pt_lock(pt, __func__);
+		lws_context_lock(h->context, __func__); /* ---------- cx { */
 		d = lws_dll2_get_head(&h->src_list);
 		if (d) {
 			hh = lws_container_of(d, lws_ss_handle_t, cli_list);
 			lws_dll2_remove(d);
 		}
-		lws_pt_unlock(pt);
+		lws_context_unlock(h->context); /* ------------------ } cx */
 
 		if (!hh)
 			break;
@@ -2224,6 +2228,11 @@ lws_ss_destroy(lws_ss_handle_t **ppss)
 		if (hh->wsi)
 			lws_set_timeout(hh->wsi, 1, LWS_TO_KILL_ASYNC);
 	} while (1);
+
+	/* an accepted stream leaves its server's list, see above */
+	lws_context_lock(h->context, __func__); /* ------------------ cx { */
+	lws_dll2_remove(&h->cli_list);
+	lws_context_unlock(h->context); /* -------------------------- } cx */
 #endif
 
 	lws_pt_lock(pt, __func__);
@@ -2235,7 +2244,6 @@ lws_ss_destroy(lws_ss_handle_t **ppss)
 		lws_vfs_file_close(&h->fop_fd);
 #endif
 #if defined(LWS_WITH_SERVER)
-	lws_dll2_remove(&h->cli_list);
 	lws_dll2_remove(&h->sink_bind);
 	lws_sul_cancel(&h->sul_txreq);
 	hlb = h->sink_local_bind;
@@ -2864,8 +2872,6 @@ lws_ss_dump_extant(struct lws_context *cx, int tsi)
 int
 lws_ss_server_accept_bind(struct lws *new_wsi)
 {
-	struct lws_context_per_thread *pt =
-			&new_wsi->a.context->pt[(int)new_wsi->tsi];
 	lws_ss_handle_t *h;
 	void *pv, **ppv;
 
@@ -2920,9 +2926,9 @@ lws_ss_server_accept_bind(struct lws *new_wsi)
 	 * add us to the list of clients that came in from the server
 	 */
 
-	lws_pt_lock(pt, __func__);
+	lws_context_lock(new_wsi->a.context, __func__); /* ---------- cx { */
 	lws_dll2_add_tail(&h->cli_list, &new_wsi->a.vhost->ss_handle->src_list);
-	lws_pt_unlock(pt);
+	lws_context_unlock(new_wsi->a.context); /* ------------------ } cx */
 
 	/*
 	 * Let's give it appropriate state notifications
