@@ -155,11 +155,11 @@ static struct lws_vhost *vh;
 static lws_sorted_usec_list_t sul_deadline;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int threads, ns_fd = -1, raw_port, stall;
-static volatile int interrupted, ns_stop;
+static volatile int interrupted;
 
 /* guarded by lock */
-static int asked, answered, wrong_thread, wrong_ads, failed, conns_asked,
-	   conns_done, conns_failed, accepted, holding, released;
+static int ns_stop, asked, answered, wrong_thread, wrong_ads, failed,
+	   conns_asked, conns_done, conns_failed, accepted, holding, released;
 
 static void
 count(int *what, int n)
@@ -441,7 +441,15 @@ ns_thread(void *d)
 	pfd.fd = ns_fd;
 	pfd.events = POLLIN;
 
-	while (!ns_stop) {
+	for (;;) {
+		int stop;
+
+		pthread_mutex_lock(&lock);
+		stop = ns_stop;
+		pthread_mutex_unlock(&lock);
+		if (stop)
+			break;
+
 		if (poll(&pfd, 1, 50) <= 0)
 			continue;
 
@@ -674,7 +682,9 @@ bail_cx:
 	lws_context_destroy(context);
 
 bail_ns:
+	pthread_mutex_lock(&lock);
 	ns_stop = 1;
+	pthread_mutex_unlock(&lock);
 	pthread_join(ns_pthread, &retval);
 	close(ns_fd);
 

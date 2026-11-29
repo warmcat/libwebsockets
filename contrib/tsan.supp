@@ -1,0 +1,29 @@
+# ThreadSanitizer suppressions for lws built with LWS_MAX_SMP > 1, eg
+#
+#   TSAN_OPTIONS=suppressions=/abs/path/to/contrib/tsan.supp
+#
+# lws holds the locks of two service threads' pts at once only while it also
+# holds the context lock (see the lock order comment in
+# lib/core/private-lib-core.h).  The usual case is a sul callback, which runs
+# under the context lock and its own pt's lock, scheduling or cancelling a sul
+# on another pt's list.  So those pt locks can't deadlock against each other,
+# but TSan's lock order graph doesn't know about the context lock that gates
+# them, and reports a cycle between two pt locks.
+#
+# SMD's lock_peers is the same: delivery holds the context lock and
+# lock_peers while its callbacks take pt locks, and code holding the context
+# lock and a pt lock may send, register or unregister.
+#
+# Debug builds check both gates as the locks are taken, and assert if one is
+# missing (lws_pt_lock_checked(), lws_lock_order_check_gated()), so run TSan
+# on a CMAKE_BUILD_TYPE=DEBUG build.  Only cycles through the sul and SMD apis
+# are suppressed: a cycle between a pt lock and some other mutex taken
+# elsewhere is still reported.
+
+deadlock:lws_sul_schedule
+deadlock:lws_sul_schedule_wakesuspend
+deadlock:lws_sul_cancel
+deadlock:lws_smd_msg_distribute
+deadlock:_lws_smd_msg_send
+deadlock:lws_smd_register
+deadlock:lws_smd_unregister
