@@ -28,6 +28,28 @@
 #include "private-lib-core.h"
 
 /*
+ * The big lookup scheme's table, indexed by fd, is the context's, and with
+ * LWS_MAX_SMP > 1 each pt enters and clears its own wsi's fds in it under only
+ * its own pt lock.  An fd is only one thread's at a time: a thread clears its
+ * entry before it closes the fd, and the fd can only be another thread's, to
+ * enter, once the kernel gave it out again after that.  The kernel orders
+ * those, not a lock, so the entries are read and written whole, as relaxed
+ * atomics where the compiler has them, which also tells a thread sanitizer
+ * they are meant.
+ */
+#if (defined(__GNUC__) || defined(__clang__))
+#define lookup_get(_cx, _fd) __atomic_load_n(&(_cx)->lws_lookup[(_fd) - \
+			lws_plat_socket_offset()], __ATOMIC_RELAXED)
+#define lookup_set(_cx, _fd, _w) __atomic_store_n(&(_cx)->lws_lookup[(_fd) - \
+			lws_plat_socket_offset()], (_w), __ATOMIC_RELAXED)
+#else
+#define lookup_get(_cx, _fd) ((_cx)->lws_lookup[(_fd) - \
+			lws_plat_socket_offset()])
+#define lookup_set(_cx, _fd, _w) ((_cx)->lws_lookup[(_fd) - \
+			lws_plat_socket_offset()] = (_w))
+#endif
+
+/*
  * The small lookup scheme's slots: all of them, or with tsi >= 0, only
  * service thread tsi's
  */
@@ -63,7 +85,7 @@ wsi_from_fd_tsi(const struct lws_context *context, int tsi, int fd)
 	struct lws_fd_slot *s, *done;
 
 	if (!context->max_fds_unrelated_to_ulimit)
-		return context->lws_lookup[fd - lws_plat_socket_offset()];
+		return lookup_get(context, fd);
 
 	if (fd < 0)
 		return NULL;
@@ -150,7 +172,7 @@ sanity_assert_no_sockfd_traces(const struct lws_context *context,
 		if (!context->lws_lookup)
 			return 0;
 
-		w = context->lws_lookup[sfd - lws_plat_socket_offset()];
+		w = lookup_get(context, sfd);
 		if (!w)
 			return 0;
 
@@ -201,11 +223,9 @@ insert_wsi(const struct lws_context *context, struct lws *wsi)
 		return 0;
 
 	if (!context->max_fds_unrelated_to_ulimit) {
-		assert(context->lws_lookup[wsi->io->desc.sockfd -
-		                           lws_plat_socket_offset()] == 0);
+		assert(!lookup_get(context, wsi->io->desc.sockfd));
 
-		context->lws_lookup[wsi->io->desc.sockfd - \
-				  lws_plat_socket_offset()] = wsi;
+		lookup_set(context, wsi->io->desc.sockfd, wsi);
 
 		return 0;
 	}
@@ -245,7 +265,7 @@ delete_from_fd_tsi(const struct lws_context *context, int tsi, int fd)
 	if (!context->max_fds_unrelated_to_ulimit) {
 		if (context->lws_lookup) {
 			assert((int)context->max_fds > fd - lws_plat_socket_offset());
-			context->lws_lookup[fd - lws_plat_socket_offset()] = NULL;
+			lookup_set(context, fd, (struct lws *)NULL);
 		}
 
 		return;

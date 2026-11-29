@@ -1080,11 +1080,23 @@ lws_same_vh_protocol_insert(struct lws *wsi, int n)
 	lws_context_unlock(wsi->a.context);
 }
 
+/*
+ * The vhost's lists of its wsi on each protocol have wsi of every pt on them,
+ * so they change under the vhost lock.  It comes after the pt lock, so this
+ * may be called holding a pt lock, eg, as a wsi leaves its pt's fds.
+ */
+
 void
 __lws_same_vh_protocol_remove(struct lws *wsi)
 {
-	if (wsi->a.vhost && wsi->a.vhost->same_vh_protocol_owner)
-		lws_dll2_remove(&wsi->same_vh_protocol);
+	struct lws_vhost *vh = wsi->a.vhost;
+
+	if (!vh || !vh->same_vh_protocol_owner)
+		return;
+
+	lws_vhost_lock(vh); /* --------------------------------------- vh { */
+	lws_dll2_remove(&wsi->same_vh_protocol);
+	lws_vhost_unlock(vh); /* ------------------------------------- } vh */
 }
 
 void
