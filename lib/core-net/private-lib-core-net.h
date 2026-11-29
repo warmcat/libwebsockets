@@ -2014,13 +2014,16 @@ void
 lws_validity_confirmed(struct lws *wsi);
 int
 lws_rxflow_cache(struct lws *wsi, unsigned char *buf, size_t n, size_t len);
+int
+lws_get_idlest_tsi(struct lws_context *context, int prefer);
 struct lws * LWS_WARN_UNUSED_RESULT
 lws_create_new_server_wsi(struct lws_vhost *vhost, int fixed_tsi,
 				int group, const char *desc);
 #if defined(LWS_WITH_UDP)
 /*
- * lws_create_adopt_udp() with the service thread chosen: tsi -1 is the least
- * busy one, as lws_create_adopt_udp() does, unless parent_wsi gives its own
+ * lws_create_adopt_udp() with the service thread chosen: tsi -1 is the
+ * calling service thread, or from elsewhere the least busy one, as
+ * lws_create_adopt_udp() does, unless parent_wsi gives its own
  */
 struct lws *
 lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,

@@ -68,6 +68,76 @@ lws_accept_pause_cb(lws_sorted_usec_list_t *sul)
 	lws_pt_unlock(pt);
 }
 
+#if LWS_MAX_SMP > 1
+/*
+ * An accepted connection goes on the least busy pt.  When that isn't the
+ * listener's, the listener hands the fd to that pt's thread, which adopts it:
+ * a wsi is set up, like it is serviced, by its own thread, without locks.
+ * The handoff is about the vhost, so it is dropped, closing the fd, if the
+ * vhost starts to be destroyed before the adoption.
+ */
+
+struct lws_accept_handoff {
+	struct lws_vhost	*vh;
+	lws_sockfd_type		fd;
+	int			opts;
+};
+
+static void
+lws_accept_handoff_cb(struct lws_context_per_thread *pt, struct lws *wsi,
+		      void *buf, size_t len)
+{
+	struct lws_accept_handoff *ah = (struct lws_accept_handoff *)buf;
+	lws_sock_file_fd_type fd;
+
+	(void)pt;
+	(void)wsi;
+	(void)len;
+
+	/* we are on the pt's thread now, so the new wsi is made on it */
+	fd.sockfd = ah->fd;
+	if (!lws_adopt_descriptor_vhost(ah->vh, (lws_adoption_type)ah->opts, fd,
+					ah->vh->listen_accept_protocol, NULL))
+		/* it closed the fd */
+		lwsl_vhost_info(ah->vh, "adopt failed");
+}
+
+static void
+lws_accept_handoff_drop(struct lws_context_per_thread *pt, struct lws *wsi,
+			void *buf, size_t len)
+{
+	struct lws_accept_handoff *ah = (struct lws_accept_handoff *)buf;
+
+	(void)pt;
+	(void)wsi;
+	(void)len;
+
+	compatible_close(ah->fd);
+}
+
+/* 1 if another pt's thread is going to adopt it, else 0 to adopt it here */
+
+static int
+lws_accept_handoff(struct lws *wsi, lws_sockfd_type accept_fd, int opts)
+{
+	struct lws_context *cx = wsi->a.context;
+	struct lws_accept_handoff ah;
+	int tsi;
+
+	/* on a tie, ours: then each pt's listener keeps what it accepts */
+	tsi = lws_get_idlest_tsi(cx, wsi->tsi);
+	if (tsi < 0 || tsi == wsi->tsi)
+		return 0;
+
+	ah.vh	= wsi->a.vhost;
+	ah.fd	= accept_fd;
+	ah.opts	= opts;
+
+	return !lws_pt_handoff(&cx->pt[tsi], NULL, ah.vh, lws_accept_handoff_cb,
+			       lws_accept_handoff_drop, &ah, sizeof(ah));
+}
+#endif
+
 static lws_handling_result_t
 rops_handle_POLLIN_listen(struct lws_context_per_thread *pt, struct lws *wsi,
 			  struct lws_pollfd *pollfd)
@@ -259,6 +329,11 @@ rops_handle_POLLIN_listen(struct lws_context_per_thread *pt, struct lws *wsi,
 
 #if defined(LWS_WITH_LATENCY)
 		lws_usec_t _adopt_start = lws_now_usecs();
+#endif
+
+#if LWS_MAX_SMP > 1
+		if (lws_accept_handoff(wsi, filt.accept_fd, opts))
+			continue;
 #endif
 
 		fd.sockfd = filt.accept_fd;

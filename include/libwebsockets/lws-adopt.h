@@ -144,6 +144,12 @@ struct lws_udp {
 *
 * parent may be NULL, if given it should be an existing wsi that will become the
 * parent of the new wsi created by this call.
+*
+* With LWS_MAX_SMP > 1, a child is serviced by its parent's service thread.
+* Without a parent, the new wsi is serviced by the calling service thread if
+* it has room, or else the least busy one; called from a thread that isn't
+* an lws service thread, by the least busy one.  lws_get_tsi() on the new wsi
+* tells which.
 */
 LWS_VISIBLE LWS_EXTERN struct lws *
 lws_adopt_descriptor_vhost(struct lws_vhost *vh, lws_adoption_type type,
@@ -257,6 +263,12 @@ typedef struct lws_adopt_desc {
 *
 * parent may be NULL, if given it should be an existing wsi that will become the
 * parent of the new wsi created by this call.
+*
+* With LWS_MAX_SMP > 1, a child is serviced by its parent's service thread.
+* Without a parent, the new wsi is serviced by the calling service thread if
+* it has room, or else the least busy one; called from a thread that isn't
+* an lws service thread, by the least busy one.  lws_get_tsi() on the new wsi
+* tells which.
 */
 LWS_VISIBLE LWS_EXTERN struct lws *
 lws_adopt_descriptor_vhost_via_info(const lws_adopt_desc_t *info);

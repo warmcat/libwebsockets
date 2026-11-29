@@ -293,7 +293,7 @@ __lws_accept_listener_arm(struct lws *wsi)
 /*
  * Listeners are paused while no pt has room for another connection, since an
  * accept is adopted onto the idlest pt (lws_get_idlest_tsi()), whichever pt
- * the listener itself is on.
+ * the listener itself is on, by that pt's own thread (lws_accept_handoff()).
  *
  * Only a listener's own pt changes its poll entry.  A pt's table filling up,
  * or making room again, changes the answer for every pt's listeners, but it

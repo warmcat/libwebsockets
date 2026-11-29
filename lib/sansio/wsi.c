@@ -3048,19 +3048,30 @@ lws_rxflow_cache(struct lws *wsi, unsigned char *buf, size_t n, size_t len)
 	return ret;
 }
 
-static int
-lws_get_idlest_tsi(struct lws_context *context)
+/*
+ * The pt with the fewest fds that has room for another, preferring prefer
+ * (if not -1) among the least busy, or -1 if none has room.  Each pt's count
+ * is read under its lock, since its own thread changes it: we take them one
+ * at a time, so this may be called holding the context lock, or, holding it,
+ * a pt lock too
+ */
+
+int
+lws_get_idlest_tsi(struct lws_context *context, int prefer)
 {
-	unsigned int lowest = ~0u;
+	unsigned int lowest = ~0u, c;
 	int n = 0, hit = -1;
 
 	for (; n < context->count_threads; n++) {
-		lwsl_cx_debug(context, "%d %d\n", context->pt[n].fds_count,
+		lws_pt_lock(&context->pt[n], __func__);
+		c = context->pt[n].fds_count;
+		lws_pt_unlock(&context->pt[n]);
+
+		lwsl_cx_debug(context, "%u %u\n", c,
 				context->fd_limit_per_thread - 1);
-		if ((unsigned int)context->pt[n].fds_count !=
-		    context->fd_limit_per_thread - 1 &&
-		    (unsigned int)context->pt[n].fds_count < lowest) {
-			lowest = context->pt[n].fds_count;
+		if (c != context->fd_limit_per_thread - 1 &&
+		    (c < lowest || (c == lowest && n == prefer))) {
+			lowest = c;
 			hit = n;
 		}
 	}
@@ -3075,8 +3086,22 @@ lws_create_new_server_wsi(struct lws_vhost *vhost, int fixed_tsi, int group,
 	struct lws *new_wsi;
 	int n = fixed_tsi;
 
+	/*
+	 * A wsi is set up, like it is serviced, by its own thread, without
+	 * locks: made on a service thread, it is that thread's, if it has
+	 * room.  Only from elsewhere, eg, the main thread before or while the
+	 * service threads run, does it go on the least busy one (an accept
+	 * goes there by its listener handing the fd to that pt's thread,
+	 * lws_accept_handoff()).
+	 */
+	if (n < 0) {
+		n = lws_pthread_self_to_tsi(vhost->context);
+		if (n >= 0 && vhost->context->pt[n].fds_count ==
+				vhost->context->fd_limit_per_thread - 1)
+			n = -1;
+	}
 	if (n < 0)
-		n = lws_get_idlest_tsi(vhost->context);
+		n = lws_get_idlest_tsi(vhost->context, -1);
 
 	if (n < 0) {
 		lwsl_vhost_err(vhost, "no space for new conn");

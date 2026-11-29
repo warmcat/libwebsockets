@@ -1010,7 +1010,14 @@ There is still a single listen socket on one port, no matter how many
 service threads.
 
 When a connection is made, it is accepted by the service thread with the least
-connections active to perform load balancing.
+connections active to perform load balancing: if that isn't the thread servicing
+the listen socket, the accepted fd is handed to that thread, which adopts it, so
+its ADOPT / ESTABLISHED callbacks come on the thread that services it from then
+on.  A client connection is serviced by the service thread that asked for it.
+A descriptor adopted without a parent from a service thread's callback stays on
+that thread, if it has room, and otherwise goes on the least busy one; adopted
+from another thread, it goes on the least busy one.  Either way your callbacks about a wsi always come on the thread servicing
+it, and `lws_get_tsi(wsi)` says which one that is.
 
 The user code is responsible for spawning n threads running the service loop
 associated to a specific tsi (Thread Service Index, 0 .. n - 1).  See
