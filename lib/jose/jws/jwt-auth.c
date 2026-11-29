@@ -31,7 +31,8 @@ struct lws_jwt_auth {
 	struct lws_context *cx;
 	struct lws *wsi;
 	struct lws_jwk *jwk;
-	lws_sorted_usec_list_t sul;
+	lws_sorted_usec_list_t sul;	/* on the service thread of wsi, tsi */
+	int tsi;
 	lws_jwt_auth_cb_t cb;
 	void *user;
 
@@ -90,7 +91,7 @@ lws_jwt_auth_sul_cb(lws_sorted_usec_list_t *sul)
 
 		/* Reschedule for the actual expiration */
 		lws_usec_t us = lws_jwt_auth_secs_to_us(ja->exp - now);
-		lws_sul_schedule(ja->cx, 0, &ja->sul, lws_jwt_auth_sul_cb, us);
+		lws_sul_schedule(ja->cx, ja->tsi, &ja->sul, lws_jwt_auth_sul_cb, us);
 	}
 }
 
@@ -103,7 +104,7 @@ lws_jwt_auth_schedule(struct lws_jwt_auth *ja)
 	lws_sul_cancel(&ja->sul);
 
 	if (now >= ja->exp) {
-		lws_sul_schedule(ja->cx, 0, &ja->sul, lws_jwt_auth_sul_cb, 1);
+		lws_sul_schedule(ja->cx, ja->tsi, &ja->sul, lws_jwt_auth_sul_cb, 1);
 		return;
 	}
 
@@ -121,10 +122,10 @@ lws_jwt_auth_schedule(struct lws_jwt_auth *ja)
 
 	if (now >= reauth_point) {
 		us = lws_jwt_auth_secs_to_us(ja->exp - now);
-		lws_sul_schedule(ja->cx, 0, &ja->sul, lws_jwt_auth_sul_cb, us);
+		lws_sul_schedule(ja->cx, ja->tsi, &ja->sul, lws_jwt_auth_sul_cb, us);
 	} else {
 		us = lws_jwt_auth_secs_to_us(reauth_point - now);
-		lws_sul_schedule(ja->cx, 0, &ja->sul, lws_jwt_auth_sul_cb, us);
+		lws_sul_schedule(ja->cx, ja->tsi, &ja->sul, lws_jwt_auth_sul_cb, us);
 	}
 }
 
@@ -583,6 +584,7 @@ lws_jwt_auth_create_via_info(struct lws *wsi,
 
 		cand->cx = lws_get_context(wsi);
 		cand->wsi = wsi;
+		cand->tsi = lws_get_tsi(wsi);
 		cand->jwk = i->jwk;
 		cand->cb = i->cb;
 		cand->user = i->user;

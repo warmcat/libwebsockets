@@ -59,7 +59,8 @@ struct lws_jwt_auth_info {
 	 * than one kind of token is only safe when every kind has its own
 	 * purpose and every check asks for the one it wants. */
 	lws_jwt_auth_cb_t	cb;
-	/**< NULL, or the reauth / expiry callback */
+	/**< NULL, or the reauth / expiry callback, called on the service
+	 * thread of the wsi the helper was created for */
 	void			*user;
 	/**< opaque pointer passed to cb */
 };
