@@ -164,6 +164,19 @@ __lws_sul_insert_pt(struct lws_context_per_thread *pt, int idx,
 	if (cx->io_ops && cx->io_ops->deadline &&
 	    lws_dll2_get_head(&pt->pt_sul_owner[idx].owner) == &sul->list)
 		cx->io_ops->deadline(cx, (int)pt->tid, sul->us);
+
+#if LWS_MAX_SMP > 1
+	/*
+	 * Scheduled on to another thread's pt as its earliest deadline: that
+	 * thread may be asleep until its old earliest one, so wake it to wait
+	 * for this one instead.  Its own thread (or the one thread there is)
+	 * will look at its deadlines before it next sleeps anyway.
+	 */
+	if (cx->count_threads > 1 && pt->pipe_wsi &&
+	    lws_dll2_get_head(&pt->pt_sul_owner[idx].owner) == &sul->list &&
+	    lws_pthread_self_to_tsi(cx) != (int)pt->tid)
+		lws_plat_pipe_signal(cx, (int)pt->tid);
+#endif
 }
 
 void

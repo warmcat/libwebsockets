@@ -116,9 +116,10 @@ enum pending_timeout {
  * with LWS_TO_KILL_ASYNC: the wsi's thread is woken to act on it.  The caller
  * must know wsi can't be freed meanwhile, eg, it holds the context lock, and
  * hears of wsi's close under it.  LWS_TO_KILL_SYNC closes wsi on the calling
- * thread, so it may only be used on the wsi's own one.  With LWS_MAX_SMP 1
- * there are no locks: other threads must hand the work to the service
- * thread, eg, with lws_cancel_service().
+ * thread, so from another thread it acts as LWS_TO_KILL_ASYNC.  With
+ * LWS_MAX_SMP 1 there are no locks: other threads must hand the work to the
+ * service thread, eg, with lws_cancel_service().  To do anything else to
+ * another thread's wsi, see lws_wsi_handoff().
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs);
@@ -251,8 +252,8 @@ lws_sul_cancel(lws_sorted_usec_list_t *sul);
  * The same as lws_sul_cancel(), which finds and locks the service thread the
  * sul is on itself; \p ctx and \p tsi are no longer needed.  lws_sul_schedule()
  * likewise takes the lock of the pt it schedules on, so scheduling onto
- * another service thread's pt is safe, although that thread only sees the new
- * deadline when it next wakes.
+ * another service thread's pt is safe, and wakes that thread if it is now
+ * the earliest deadline there.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_sul_cancel_tsi(struct lws_context *ctx, int tsi,

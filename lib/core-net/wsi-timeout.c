@@ -256,28 +256,6 @@ __lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	wsi->pending_timeout = (char)reason;
 }
 
-/*
- * The timeout is armed on the wsi's own pt.  When we are another of the
- * context's service threads, eg, a listener's, accepting onto the idlest pt,
- * or one retiring a resolver socket another pt services, that pt only sees
- * the new deadline when it next wakes: wake it now, or a LWS_TO_KILL_ASYNC
- * waits on whatever it was blocked on.
- */
-
-static void
-lws_set_timeout_wake_owner(struct lws *wsi)
-{
-#if LWS_MAX_SMP > 1
-	struct lws_context *cx = wsi->a.context;
-
-	if (lws_pthread_self_to_tsi(cx) != wsi->tsi &&
-	    cx->pt[(int)wsi->tsi].pipe_wsi)
-		lws_plat_pipe_signal(cx, wsi->tsi);
-#else
-	(void)wsi;
-#endif
-}
-
 void
 lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 {
@@ -291,6 +269,18 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 	 * timeout as well as its own one, see the api docs
 	 */
 	lws_pt_lock(pt, __func__);
+
+#if LWS_MAX_SMP > 1
+	/*
+	 * A sync kill closes the wsi on the calling thread, so only its own
+	 * thread may: from another, it is a kill on its own thread at once.
+	 * The timeout is armed on the wsi's pt, and wakes it if that thread
+	 * is asleep (__lws_sul_insert_pt()).
+	 */
+	if (secs == LWS_TO_KILL_SYNC &&
+	    lws_pthread_self_to_tsi(pt->context) != wsi->tsi)
+		secs = LWS_TO_KILL_ASYNC;
+#endif
 
 	/* a decided close stands, see __lws_set_timeout() */
 	if (wsi->close_decided && secs != LWS_TO_KILL_SYNC) {
@@ -341,7 +331,6 @@ lws_set_timeout(struct lws *wsi, enum pending_timeout reason, int secs)
 		wsi->close_decided = 1;
 
 	lws_pt_unlock(pt);
-	lws_set_timeout_wake_owner(wsi);
 	lws_context_unlock(pt->context);
 
 	return;
@@ -386,7 +375,6 @@ lws_set_timeout_us(struct lws *wsi, enum pending_timeout reason, lws_usec_t us)
 
 	wsi->pending_timeout = (char)reason;
 	lws_pt_unlock(pt);
-	lws_set_timeout_wake_owner(wsi);
 
 	return;
 

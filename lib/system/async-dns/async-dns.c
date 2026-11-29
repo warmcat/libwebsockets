@@ -464,28 +464,15 @@ lws_adns_tsi_foreign(struct lws_context *cx, int tsi)
 }
 
 /*
- * Schedule a sul on pt tsi.  If that is another thread's, it only sees the
- * new deadline when it next wakes, so wake it now.
+ * q's suls are on its own pt: when that is another thread's, scheduling wakes
+ * it if it must (__lws_sul_insert_pt())
  */
-
-void
-lws_adns_sul_schedule(struct lws_context *cx, int tsi,
-		      lws_sorted_usec_list_t *sul, sul_cb_t cb, lws_usec_t us)
-{
-	lws_sul_schedule(cx, tsi, sul, cb, us);
-#if LWS_MAX_SMP > 1
-	if (lws_adns_tsi_foreign(cx, tsi) && cx->pt[tsi].pipe_wsi)
-		lws_plat_pipe_signal(cx, tsi);
-#endif
-}
-
-/* q's suls are on its own pt */
 
 static void
 lws_adns_q_sul_schedule(lws_adns_q_t *q, lws_sorted_usec_list_t *sul,
 			sul_cb_t cb, lws_usec_t us)
 {
-	lws_adns_sul_schedule(q->context, q->tsi, sul, cb, us);
+	lws_sul_schedule(q->context, q->tsi, sul, cb, us);
 }
 
 static void

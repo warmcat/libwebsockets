@@ -423,7 +423,7 @@ __lws_async_dns_query_direct(struct lws_context *cx,
 	ad->wsi->io->udp->sa46 = ad->server;
 
 	if (lws_adns_tsi_foreign(cx, 0))
-		lws_adns_sul_schedule(cx, 0, &ad->sul, direct_sul_cb, 0);
+		lws_sul_schedule(cx, 0, &ad->sul, direct_sul_cb, 0);
 	else
 		direct_sul_cb(&ad->sul);
 

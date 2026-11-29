@@ -1058,8 +1058,8 @@ static void
 lws_dnssec_zone_kick(lws_dnssec_zone_t *z)
 {
 	if (z->state == LDZ_IDLE)
-		lws_adns_sul_schedule(z->dns->cx, 0, &z->sul,
-				      lws_dnssec_zone_sul_cb, 1);
+		lws_sul_schedule(z->dns->cx, 0, &z->sul,
+				 lws_dnssec_zone_sul_cb, 1);
 }
 
 static void
@@ -1126,8 +1126,7 @@ lws_dnssec_zone_fetch_cb(struct lws *wsi, const char *name,
 							   LWS_ADNS_RECORD_DNSKEY,
 				&z->mat);
 
-	lws_adns_sul_schedule(z->dns->cx, 0, &z->sul, lws_dnssec_zone_sul_cb,
-			      1);
+	lws_sul_schedule(z->dns->cx, 0, &z->sul, lws_dnssec_zone_sul_cb, 1);
 
 	return wsi ? wsi : LADNS_NO_WSI_BUT_OK;
 }
@@ -1157,8 +1156,8 @@ lws_dnssec_zone_fetch(lws_dnssec_zone_t *z, uint16_t type)
 		 * It's over already, and if the callback got called, it
 		 * scheduled us: this is only for the case it didn't
 		 */
-		lws_adns_sul_schedule(z->dns->cx, 0, &z->sul,
-				      lws_dnssec_zone_sul_cb, 1);
+		lws_sul_schedule(z->dns->cx, 0, &z->sul,
+				 lws_dnssec_zone_sul_cb, 1);
 }
 
 /* the zone that signed our DS RRset has been authenticated, or failed to be */
@@ -1183,8 +1182,7 @@ lws_dnssec_zone_parent_settled(lws_dnssec_zone_waiter_t *w,
 		lwsl_notice("%s: DS RRset of '%s' not signed by a key of '%s'\n",
 			    __func__, z->name, *p->name ? p->name : ".");
 
-	lws_adns_sul_schedule(z->dns->cx, 0, &z->sul, lws_dnssec_zone_sul_cb,
-			      1);
+	lws_sul_schedule(z->dns->cx, 0, &z->sul, lws_dnssec_zone_sul_cb, 1);
 }
 
 /*

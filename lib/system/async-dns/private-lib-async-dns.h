@@ -362,10 +362,6 @@ lws_adns_q_finish(lws_adns_q_t *q, lws_adns_cache_t *c);
 void
 lws_adns_q_sul_cancel(lws_adns_q_t *q, lws_sorted_usec_list_t *sul);
 
-void
-lws_adns_sul_schedule(struct lws_context *cx, int tsi,
-		      lws_sorted_usec_list_t *sul, sul_cb_t cb, lws_usec_t us);
-
 int
 lws_adns_tsi_foreign(struct lws_context *cx, int tsi);
 
