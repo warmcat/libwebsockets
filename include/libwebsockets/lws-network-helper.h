@@ -27,6 +27,17 @@
  *
  * These wrap miscellaneous useful network-related functions
  */
+/**
+ * lws_routing_table_get() - the context's routing table, unlocked
+ *
+ * \param cx: the lws context
+ *
+ * Returns the list of lws_route_t the context keeps.  It is changed by the
+ * context's netlink connection, on a service thread, so with more than one
+ * service thread it may change while another walks it: use
+ * lws_routing_table_foreach() to look at it.  This is for a context with one
+ * service thread, called on it, or for tests to set up the table.
+ */
 LWS_VISIBLE LWS_EXTERN struct lws_dll2_owner *
 lws_routing_table_get(struct lws_context *cx);
 
@@ -93,6 +104,25 @@ typedef struct lws_route {
 	uint8_t			source_ads:1;
 	uint8_t			has_source:1; /* lws_dns_sort_t: src is set */
 } lws_route_t;
+
+typedef int (*lws_routing_table_foreach_cb_t)(const lws_route_t *rou,
+					      void *user);
+
+/**
+ * lws_routing_table_foreach() - call back with each route the context knows
+ *
+ * \param cx: the lws context
+ * \param user: passed to cb
+ * \param cb: called with each route, returns nonzero to stop
+ *
+ * May be called from any thread.  The table is locked while cb is called, so
+ * the routes stay as they are until it returns: cb must copy out what it wants
+ * of them, and not block or call back into lws.  Returns 1 if cb stopped the
+ * walk, else 0.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_routing_table_foreach(struct lws_context *cx, void *user,
+			  lws_routing_table_foreach_cb_t cb);
 
 /*
  * We reuse the route object as the dns sort granule, so there's only one

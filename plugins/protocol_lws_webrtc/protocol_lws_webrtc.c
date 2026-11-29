@@ -161,7 +161,8 @@ webrtc_media_create(void)
 
 /*
  * Is the peer host behind this new server session within the session caps?
- * Returns 0 if it may have one more, else 1.
+ * Returns 0 if it may have one more, else 1.  Called holding vhd->lock, with
+ * the list add that follows, so sessions on other threads can't both pass.
  */
 static int
 webrtc_session_admit(struct vhd_webrtc *vhd, struct lws *wsi, const char *peer)
@@ -196,6 +197,31 @@ webrtc_session_admit(struct vhd_webrtc *vhd, struct lws *wsi, const char *peer)
 	return 0;
 }
 
+/*
+ * Set, or with sa46 NULL forget, the address the session's media goes to and
+ * is recognized by, see protocol_lws_webrtc.h about the locks
+ */
+static void
+webrtc_peer_set(struct pss_webrtc *pss, const lws_sockaddr46 *sa46)
+{
+	struct lws_webrtc_peer_media *media = pss->media;
+
+	if (!media)
+		return;
+
+	if (pss->vhd)
+		pthread_mutex_lock(&pss->vhd->lock); /* ++++++++++++++ vhd */
+	pthread_mutex_lock(&media->lock_tx);
+	if (sa46) {
+		media->peer_sa46 = *sa46;
+		media->has_peer_sa46 = 1;
+	} else
+		media->has_peer_sa46 = 0;
+	pthread_mutex_unlock(&media->lock_tx);
+	if (pss->vhd)
+		pthread_mutex_unlock(&pss->vhd->lock); /* ------------ vhd */
+}
+
 static uint16_t
 webrtc_pvo_cap(const char *name, const char *value, uint16_t def)
 {
@@ -209,16 +235,26 @@ webrtc_pvo_cap(const char *name, const char *value, uint16_t def)
 	return def;
 }
 
+/*
+ * The sessions may be on other threads: cb is called holding vhd->lock, which
+ * keeps each listed, and may only use the ops that are safe from any thread
+ */
 static int
 lws_webrtc_foreach_session(struct vhd_webrtc *vhd, lws_webrtc_session_iter_cb cb, void *user)
 {
+	int r = 0;
+
+	pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++++++ vhd */
 	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&vhd->sessions)) {
 		struct pss_webrtc *s = lws_container_of(d, struct pss_webrtc, list);
-		if (cb(s, user))
-			return 1;
+		if (cb(s, user)) {
+			r = 1;
+			break;
+		}
 	} lws_end_foreach_dll(d);
+	pthread_mutex_unlock(&vhd->lock); /* --------------------------- vhd */
 
-	return 0;
+	return r;
 }
 
 static void *
@@ -258,18 +294,23 @@ void
 lws_webrtc_media_ref(struct lws_webrtc_peer_media *media)
 {
 	if (!media) return;
-	/* In a real multi-threaded system this should be atomic, but for now we'll do:
-	 * Since `refcount` updates happen on the LWS event loop primarily, it's safe. */
+	/* the session's and the application's may be on different threads */
+	pthread_mutex_lock(&media->lock_tx);
 	media->refcount++;
+	pthread_mutex_unlock(&media->lock_tx);
 }
 
 void
 lws_webrtc_media_unref(struct lws_webrtc_peer_media **pmedia)
 {
 	struct lws_webrtc_peer_media *media = *pmedia;
+	int n;
+
 	if (!media) return;
-	media->refcount--;
-	if (media->refcount == 0) {
+	pthread_mutex_lock(&media->lock_tx);
+	n = --media->refcount;
+	pthread_mutex_unlock(&media->lock_tx);
+	if (!n) {
 #if defined(LWS_HAVE_PTHREAD_H)
 		if (media->txpacer)
 			lws_txp_destroy(&media->txpacer);
@@ -756,13 +797,37 @@ lws_webrtc_send_audio(struct lws_webrtc_peer_media *media, const uint8_t *buf, s
 	return 0;
 }
 
+/* on the session's own thread, with lws' copy of the text */
+
+static void
+webrtc_send_text_handoff_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct pss_webrtc *pss = (struct pss_webrtc *)lws_wsi_user(wsi);
+
+	if (!pss || !buf || !len)
+		return;
+
+	if (lws_buflist_append_segment(&pss->buflist, (const uint8_t *)buf,
+				       len) < 0) {
+		lwsl_wsi_err(wsi, "OOM queueing text");
+		return;
+	}
+
+	lws_callback_on_writable(wsi);
+}
+
+/*
+ * The session's ws connection may be on another thread from the caller, so
+ * the text is queued on it by its own thread.  The caller must know the
+ * session is not closed meanwhile, eg, by calling from foreach_session(), or
+ * from a callback about the session's own connection.
+ */
 static int
 lws_webrtc_send_text(struct pss_webrtc *pss, const char *buf, size_t len)
 {
-	if (lws_buflist_append_segment(&pss->buflist, (const uint8_t *)buf, len) < 0)
+	if (!pss->wsi_ws ||
+	    lws_wsi_handoff(pss->wsi_ws, webrtc_send_text_handoff_cb, buf, len))
 		return -1;
-
-	lws_callback_on_writable(pss->wsi_ws);
 
 	return (int)len;
 }
@@ -1021,6 +1086,7 @@ lws_webrtc_stun_req_pack(struct pss_webrtc *pss, uint8_t *buf, size_t len, uint8
 	static int
 handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *cand)
 {
+	lws_sockaddr46 sa46;
 	char ip_str[64];
 	int port = 0;
 	struct lws_tokenize ts;
@@ -1080,11 +1146,14 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 			return 0;
 		}
 
-		if (lws_sa46_parse_numeric_address(ip_str, &pss->media->peer_sa46) < 0)
+		if (!pss->media)
 			return -1;
 
-		if (pss->media->peer_sa46.sa4.sin_family == AF_INET) {
-			uint32_t a4 = ntohl(pss->media->peer_sa46.sa4.sin_addr.s_addr);
+		if (lws_sa46_parse_numeric_address(ip_str, &sa46) < 0)
+			return -1;
+
+		if (sa46.sa4.sin_family == AF_INET) {
+			uint32_t a4 = ntohl(sa46.sa4.sin_addr.s_addr);
 			if (a4 == 0 || (a4 >> 24) == 127 || (a4 >> 28) >= 14 ||
                             (a4 >> 24) == 10 || /* 10.0.0.0/8 */
                             (a4 >> 20) == 2753 || /* 172.16.0.0/12 */
@@ -1094,7 +1163,7 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 				return 0;
 			}
 		} else {
-			const uint8_t *a6 = pss->media->peer_sa46.sa6.sin6_addr.s6_addr;
+			const uint8_t *a6 = sa46.sa6.sin6_addr.s6_addr;
 			static const uint8_t in6addr_any[16] = {0};
 			static const uint8_t in6addr_loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
 			
@@ -1117,8 +1186,8 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 				return 0;
 			}
 		}
-		sa46_sockport(&pss->media->peer_sa46, htons((uint16_t)port));
-		pss->media->has_peer_sa46 = 1;
+		sa46_sockport(&sa46, htons((uint16_t)port));
+		webrtc_peer_set(pss, &sa46);
 
 		/* Send STUN Binding Request to punch hole (spec compliant) */
 		uint8_t stun[2048];
@@ -1136,7 +1205,7 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 			int fd = (int)(lws_intptr_t)lws_get_socket_fd(pss->media->wsi_udp);
 			if (fd >= 0) {
 				if (sendto((lws_sockfd_type)(lws_intptr_t)fd, (const char *)stun, (size_t)n, 0,
-						(const struct sockaddr *)&pss->media->peer_sa46, pss->media->peer_sa46.sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(pss->media->peer_sa46.sa6) : (socklen_t)sizeof(pss->media->peer_sa46.sa4)) < 0) {
+						(const struct sockaddr *)&sa46, sa46.sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(sa46.sa6) : (socklen_t)sizeof(sa46.sa4)) < 0) {
 					webrtc_pss_err(pss, "STUN Binding sendto failed: errno %d\n", errno);
 				}
 			}
@@ -1431,6 +1500,38 @@ handle_answer(struct lws *wsi, struct pss_webrtc *pss, struct vhd_webrtc *vhd, c
 	return 0;
 }
 
+#if defined(LWS_WITH_NETLINK)
+struct webrtc_cands {
+	char		*buf;
+	size_t		len;
+	int		idx;
+	uint16_t	udp_port;
+};
+
+/* a host candidate for each local IPv4 address in the routing table */
+
+static int
+webrtc_cands_route_cb(const lws_route_t *rou, void *user)
+{
+	struct webrtc_cands *wc = (struct webrtc_cands *)user;
+	size_t used = strlen(wc->buf);
+	char ads[64];
+
+	if (rou->src.sa4.sin_family != AF_INET || !rou->source_ads)
+		return 0;
+
+	lws_sa46_write_numeric_address((lws_sockaddr46 *)&rou->src, ads,
+				       sizeof(ads));
+	if (strcmp(ads, "127.0.0.1") && !strstr(wc->buf, ads))
+		lws_snprintf(wc->buf + used, wc->len - used,
+			     "a=candidate:%d 1 udp %u %s %u typ host "
+			     "generation 0\\r\\n", wc->idx++, 2130706431u, ads,
+			     wc->udp_port);
+
+	return 0;
+}
+#endif
+
 static int
 handle_offer(struct lws *wsi, struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *in, size_t len)
 {
@@ -1723,21 +1824,13 @@ handle_offer(struct lws *wsi, struct pss_webrtc *pss, struct vhd_webrtc *vhd, co
 	size_t n_sdp;
 
 #if defined(LWS_WITH_NETLINK)
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			lws_dll2_get_head(lws_routing_table_get(vhd->context))) {
-		lws_route_t *rou = lws_container_of(d, lws_route_t, list);
-		char ads[64];
+	{
+		struct webrtc_cands wc = { candidates, sizeof(candidates),
+					   c_idx, vhd->udp_port };
 
-		if (rou->src.sa4.sin_family == AF_INET && rou->source_ads) {
-			lws_sa46_write_numeric_address(&rou->src, ads, sizeof(ads));
-			if (strcmp(ads, "127.0.0.1") && !(char *)strstr(candidates, ads)) {
-				lws_snprintf(candidates + strlen(candidates),
-						sizeof(candidates) - strlen(candidates),
-						"a=candidate:%d 1 udp %u %s %u typ host generation 0\\r\\n",
-						c_idx++, 2130706431u, ads, vhd->udp_port);
-			}
-		}
-	} lws_end_foreach_dll(d);
+		lws_routing_table_foreach(vhd->context, &wc, webrtc_cands_route_cb);
+		c_idx = wc.idx;
+	}
 #endif
 
 	if (vhd->external_ip[0] && !(char *)strstr(candidates, vhd->external_ip)) {
@@ -1931,6 +2024,10 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
 	switch (reason) {
 		case LWS_CALLBACK_PROTOCOL_INIT:
+			if (!vhd->lock_inited) {
+				pthread_mutex_init(&vhd->lock, NULL);
+				vhd->lock_inited = 1;
+			}
 			if (lws_cmdline_option_cx(lws_get_context(wsi), "--lws-stub"))
 				return 0;
 			/* VHD is managed by the application extension now */
@@ -2038,10 +2135,17 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 		case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
 			{
 				char peer[LWS_HOST_KEY_LEN];
+				int refuse;
 
-				/* refuse the upgrade itself past the caps */
+				/*
+				 * Refuse the upgrade itself past the caps.  It
+				 * is counted again when it is established.
+				 */
 				lws_get_peer_host_key(wsi, peer, sizeof(peer));
-				if (webrtc_session_admit(vhd, wsi, peer))
+				pthread_mutex_lock(&vhd->lock); /* ++++++ vhd */
+				refuse = webrtc_session_admit(vhd, wsi, peer);
+				pthread_mutex_unlock(&vhd->lock); /* ---- vhd */
+				if (refuse)
 					return 1;
 			}
 			break;
@@ -2050,28 +2154,12 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 		case LWS_CALLBACK_ESTABLISHED:
 			pss->wsi_ws = wsi;
 
-			if (reason == LWS_CALLBACK_ESTABLISHED) {
-				char peer[LWS_HOST_KEY_LEN];
-
-				/*
-				 * Again here, since the filter is only for
-				 * the upgrade: anything that came between them
-				 * is counted now
-				 */
-				lws_get_peer_host_key(wsi, peer, sizeof(peer));
-				if (webrtc_session_admit(vhd, wsi, peer))
-					return -1;
-				lws_strncpy(pss->peer, peer, sizeof(pss->peer));
-			}
-
 			if (!pss->media) {
 				pss->media = webrtc_media_create();
 				if (!pss->media)
 					return -1;
 			}
 			pss->media->wsi_udp = vhd->wsi_udp; /* Critical: Session needs UDP handle */
-			lws_dll2_clear(&pss->list);
-			lws_dll2_add_tail(&pss->list, &vhd->sessions);
 			pss->media->ssrc_video = (uint32_t)lws_now_usecs();
 			pss->media->ssrc_audio = pss->media->ssrc_video ^ 0xFFFFFFFF;
 			pss->last_tu_id = -1;
@@ -2098,6 +2186,33 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 					pp += lws_snprintf(pp, (size_t)(pss->ice_pwd + sizeof(pss->ice_pwd) - pp),
 							"%02X", rand[n]);
 			}
+
+			/*
+			 * Listed last, with its ufrag, which the UDP side may
+			 * look at from now on, from another thread
+			 */
+			pthread_mutex_lock(&vhd->lock); /* ++++++++++++++ vhd */
+			if (reason == LWS_CALLBACK_ESTABLISHED) {
+				char peer[LWS_HOST_KEY_LEN];
+
+				/*
+				 * Again here, since the filter is only for
+				 * the upgrade: anything that came between them
+				 * is counted now
+				 */
+				lws_get_peer_host_key(wsi, peer, sizeof(peer));
+				if (webrtc_session_admit(vhd, wsi, peer)) {
+					pthread_mutex_unlock(&vhd->lock);
+					lws_webrtc_media_unref(&pss->media);
+					return -1;
+				}
+				lws_strncpy(pss->peer, peer, sizeof(pss->peer));
+			}
+			pss->vhd = vhd;
+			lws_dll2_clear(&pss->list);
+			lws_dll2_add_tail(&pss->list, &vhd->sessions);
+			pthread_mutex_unlock(&vhd->lock); /* ------------ vhd */
+
 			return 0;
 
 		case LWS_CALLBACK_CLIENT_RECEIVE:
@@ -2222,8 +2337,14 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 				free(pss->connection_log);
 				pss->connection_log = NULL;
 			}
+			/*
+			 * Once it's not listed, the UDP side can't find it, nor
+			 * hand it anything more
+			 */
+			pthread_mutex_lock(&vhd->lock); /* ++++++++++++++ vhd */
 			if (!lws_dll2_is_detached(&pss->list))
 				lws_dll2_remove(&pss->list);
+			pthread_mutex_unlock(&vhd->lock); /* ------------ vhd */
 			if (pss->handshake_started) {
 				lws_gendtls_destroy(&pss->dtls_ctx);
 				pss->handshake_started = 0;
@@ -2243,8 +2364,10 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 			 * this point.
 			 */
 			if (pss->media) {
+				pthread_mutex_lock(&pss->media->lock_tx);
 				pss->media->wsi_udp = NULL;
 				pss->media->has_peer_sa46 = 0;
+				pthread_mutex_unlock(&pss->media->lock_tx);
 				lws_webrtc_media_unref(&pss->media);
 			}
 			break;
@@ -2252,6 +2375,10 @@ lws_shared_webrtc_callback(struct lws *wsi, enum lws_callback_reasons reason,
 		case LWS_CALLBACK_PROTOCOL_DESTROY:
 			if (vhd) {
 				free(vhd->cert_mem); free(vhd->key_mem);
+				if (vhd->lock_inited) {
+					pthread_mutex_destroy(&vhd->lock);
+					vhd->lock_inited = 0;
+				}
 			}
 			break;
 
@@ -2382,7 +2509,7 @@ webrtc_dtls_end(struct pss_webrtc *pss)
 
 	if (pss->media) {
 		pss->media->handshake_done = 0;
-		pss->media->has_peer_sa46 = 0;
+		webrtc_peer_set(pss, NULL);
 	}
 
 	if (pss->wsi_ws)
@@ -2408,19 +2535,84 @@ webrtc_dtls_fail(struct pss_webrtc *pss, const char *reason)
 		lws_wsi_close(pss->wsi_ws, LWS_TO_KILL_ASYNC);
 }
 
-/* Helper: Handle STUN packets */
-	static int
-webrtc_handle_stun(struct lws *wsi, struct vhd_webrtc *vhd, struct pss_webrtc **ppss,
-		const struct sockaddr_in *sin, uint8_t *in, size_t len)
+/*
+ * Which listed session a STUN Binding Request is for, by the ufrag of ours in
+ * its USERNAME, for when its address isn't known yet (NAT).  Called on the
+ * UDP side holding vhd->lock.
+ *
+ * The ufrag is public (it is in the SDP and in cleartext in every check the
+ * real peer sends), so a match here only selects which credential to validate
+ * against.  It must NOT move the session's peer address: doing that before
+ * MESSAGE-INTEGRITY passed let any off-path sender who knows the ufrag steer
+ * the whole outbound media flow at a victim.  The address is committed by
+ * webrtc_handle_stun(), only once lws_stun_validate_and_reply() succeeded.
+ */
+static struct pss_webrtc *
+webrtc_stun_find_by_ufrag(struct vhd_webrtc *vhd, const uint8_t *p, size_t len)
 {
-	struct pss_webrtc *pss = *ppss;
+	size_t i = 20, slen;
+	char username[128], *colon;
+
+	if (len < 20 || (uint16_t)((p[0] << 8) | p[1]) != LWS_STUNREQ_BINDING)
+		return NULL;
+
+	/*
+	 * C-089: bound the walk by the declared STUN message length, not
+	 * by whatever the datagram happened to carry after it.
+	 */
+	slen = 20 + (size_t)((p[2] << 8) | p[3]);
+	if (slen > len)
+		slen = len;
+
+	/* Parse attributes to find USERNAME */
+	while (i + 4 <= slen) {
+		uint16_t attr_type = (uint16_t)((p[i] << 8) | p[i + 1]);
+		uint16_t attr_len = (uint16_t)((p[i + 2] << 8) | p[i + 3]);
+
+		if (attr_type == LWS_STUN_ATTR_USERNAME) {
+			if (i + 4 + attr_len > slen ||
+			    attr_len >= sizeof(username))
+				return NULL;
+
+			memcpy(username, p + i + 4, attr_len);
+			username[attr_len] = '\0';
+
+			/* Format is DestUfrag:SrcUfrag, ours first */
+			colon = strchr(username, ':');
+			if (!colon)
+				return NULL;
+			*colon = '\0';
+
+			lws_start_foreach_dll(struct lws_dll2 *, d,
+					lws_dll2_get_head(&vhd->sessions)) {
+				struct pss_webrtc *ps = lws_container_of(d,
+						struct pss_webrtc, list);
+
+				if (!strcmp(ps->ice_ufrag, username))
+					return ps;
+			} lws_end_foreach_dll(d);
+
+			return NULL;
+		}
+		i += 4 + attr_len;
+		i = (i + 3) & ~3u; /* Align to 4 bytes */
+	}
+
+	return NULL;
+}
+
+/* Helper: Handle STUN packets, on the session's own thread */
+	static int
+webrtc_handle_stun(struct vhd_webrtc *vhd, struct pss_webrtc *pss,
+		   const lws_sockaddr46 *sa46, const struct sockaddr_in *sin,
+		   uint8_t *in, size_t len)
+{
 	uint8_t *p = (uint8_t *)in;
 	uint16_t type;
 	char ads[64];
-	const struct lws_udp *udp_desc = lws_get_udp(wsi);
 
 	/* the demux only checked len > 0; a STUN header is 20 bytes */
-	if (len < 20)
+	if (len < 20 || !pss)
 		return 0;
 
 	type = (uint16_t)((p[0] << 8) | p[1]);
@@ -2435,106 +2627,23 @@ webrtc_handle_stun(struct lws *wsi, struct vhd_webrtc *vhd, struct pss_webrtc **
 	if (type != LWS_STUNREQ_BINDING)
 		return 0;
 
-	/* If we don't know the PSS yet (NAT), try to find it via USERNAME */
-#if (_LWS_ENABLED_LOGS & LLL_DEBUG)
-	int found_username = 0;
-#endif
-	if (!pss) {
-		/*
-		 * C-089: bound the walk by the declared STUN message length, not
-		 * by whatever the datagram happened to carry after it.
-		 */
-		size_t i = 20, slen = 20 + (size_t)((p[2] << 8) | p[3]);
-
-		if (slen > len)
-			slen = len;
-
-		/* Parse attributes to find USERNAME */
-		while (i + 4 <= slen) {
-			uint16_t attr_type = (uint16_t)((p[i] << 8) | p[i + 1]);
-			uint16_t attr_len = (uint16_t)((p[i + 2] << 8) | p[i + 3]);
-
-			if (attr_type == LWS_STUN_ATTR_USERNAME) { /* USERNAME */
-#if (_LWS_ENABLED_LOGS & LLL_DEBUG)
-				found_username = 1;
-#endif
-				if (i + 4 + attr_len > slen)
-					break;
-
-				char username[128];
-				if (attr_len >= sizeof(username))
-					break;
-
-				memcpy(username, p + i + 4, attr_len);
-				username[attr_len] = '\0';
-
-				/* Format is DestUfrag:SrcUfrag */
-				char *colon = (char *)strchr(username, ':');
-				if (colon) {
-					*colon = '\0';
-					const char *u_dest = username; // Server Ufrag (Ours)
-					const char *u_src = colon + 1; // Client Ufrag (Theirs)
-
-					lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&vhd->sessions)) {
-						struct pss_webrtc *s = lws_container_of(d, struct pss_webrtc, list);
-						/*
-						 * Match the first part against our ufrag.
-						 * The ufrag is public (it is in the SDP and in
-						 * cleartext in every check the real peer sends),
-						 * so a match here only selects which credential
-						 * to validate against.  It must NOT move the
-						 * session's peer address: doing that before
-						 * MESSAGE-INTEGRITY passed let any off-path
-						 * sender who knows the ufrag steer the whole
-						 * outbound media flow at a victim.  The address
-						 * is committed below, only once
-						 * lws_stun_validate_and_reply() succeeded.
-						 */
-						if (!strcmp(s->ice_ufrag, u_dest)) {
-							pss = s;
-							webrtc_pss_log(pss, "Mapped ICE identity to Peer IP '%s:%s'\n", u_dest, u_src);
-							*ppss = s;
-							break;
-						}
-					} lws_end_foreach_dll(d);
-				}
-				break; /* Found USERNAME or malformed */
-			}
-			i += 4 + attr_len;
-			i = (i + 3) & ~3u; /* Align to 4 bytes */
-		}
-
-		if (!pss) {
-			/*
-			 * Unauthenticated senders reach here.  Log it once at
-			 * debug: fanning it out over every live session cost
-			 * O(datagrams * sessions) log lines and 64KB-bounded
-			 * memmoves into each session's log, on attacker demand.
-			 */
-			lwsl_debug("%s: unmappable STUN packet (found_username=%d)\n",
-				   __func__, found_username);
-			return 0;
-		}
-	}
-
 	// lwsl_notice("%s: Incoming STUN Request from %s:%u session %p\n", __func__, ads, ntohs(sin->sin_port), pss);
 	uint8_t out[512];
-	int n_stun = lws_stun_validate_and_reply(wsi, (uint8_t *)in, len, out, sizeof(out), pss->ice_pwd, pss->ice_ufrag, sin);
+	int n_stun = lws_stun_validate_and_reply(vhd->wsi_udp, (uint8_t *)in, len, out, sizeof(out), pss->ice_pwd, pss->ice_ufrag, sin);
 	if (n_stun > 0) {
-		if (udp_desc) {
+		{
 			if (pss->media) {
-				pss->media->peer_sa46 = udp_desc->sa46;
-				pss->media->has_peer_sa46 = 1;
+				webrtc_peer_set(pss, sa46);
 				pss->media->peer_stun_received = 1;
 			}
 
-			int fd = (int)(lws_intptr_t)lws_get_socket_fd(wsi);
+			int fd = (int)(lws_intptr_t)lws_get_socket_fd(vhd->wsi_udp);
 			if (fd >= 0) {
-				socklen_t slen = udp_desc->sa46.sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(udp_desc->sa46.sa6) : (socklen_t)sizeof(udp_desc->sa46.sa4);
+				socklen_t slen = sa46->sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(sa46->sa6) : (socklen_t)sizeof(sa46->sa4);
 				lwsl_debug(">>> STUN RESPONSE (%d bytes) TO %s:%u <<<\n", n_stun, ads, ntohs(sin->sin_port));
 				lwsl_hexdump_debug(out, (size_t)n_stun);
 				webrtc_pss_log(pss, "Sent STUN Response (%d bytes) successfully.\n", n_stun);
-				ssize_t sent = sendto((lws_sockfd_type)(lws_intptr_t)fd, (const char *)out, (size_t)n_stun, 0, (const struct sockaddr *)&udp_desc->sa46, slen);
+				ssize_t sent = sendto((lws_sockfd_type)(lws_intptr_t)fd, (const char *)out, (size_t)n_stun, 0, (const struct sockaddr *)sa46, slen);
 				if (sent < 0) {
 					webrtc_pss_err(pss, "STUN sendto failed: errno %d\n", errno);
 				} else if (sent != n_stun) {
@@ -2728,10 +2837,10 @@ webrtc_handle_dtls(struct pss_webrtc *pss, uint8_t *in, size_t len)
 
 /* Helper: Handle RTP/RTCP packets */
 	static int
-webrtc_handle_rtp_rtcp(struct lws *wsi, struct vhd_webrtc *vhd, struct pss_webrtc *pss,
+webrtc_handle_rtp_rtcp(struct vhd_webrtc *vhd, struct pss_webrtc *pss,
 		const struct sockaddr_in *sin, uint8_t *in, size_t len)
 {
-	(void)wsi; (void)sin;
+	(void)sin;
 	uint8_t *p = (uint8_t *)in;
 
 	if (!pss || !pss->media || !pss->media->handshake_done) return 0;
@@ -2882,6 +2991,133 @@ webrtc_handle_rtp_rtcp(struct lws *wsi, struct vhd_webrtc *vhd, struct pss_webrt
 	return 0;
 }
 
+/*
+ * One datagram, for a session, on the session's own thread: STUN, DTLS or
+ * RTP / RTCP by its first byte
+ */
+static void
+webrtc_rx_dgram(struct vhd_webrtc *vhd, struct pss_webrtc *pss,
+		const lws_sockaddr46 *sa46, uint8_t *in, size_t len)
+{
+	struct sockaddr_in pure_sin;
+	uint8_t b0;
+
+	if (!len)
+		return;
+
+	/* Create pure IPv4 mapping for logic checks */
+	memset(&pure_sin, 0, sizeof(pure_sin));
+	pure_sin.sin_family = AF_INET;
+
+	if (sa46->sa4.sin_family == AF_INET) {
+		pure_sin.sin_addr.s_addr = sa46->sa4.sin_addr.s_addr;
+		pure_sin.sin_port = sa46->sa4.sin_port;
+	} else {
+		/* AF_INET6 IPv4-mapped address */
+		memcpy(&pure_sin.sin_addr.s_addr, &sa46->sa6.sin6_addr.s6_addr[12], 4);
+		pure_sin.sin_port = sa46->sa6.sin6_port;
+	}
+
+	b0 = in[0];
+
+	/* STUN: 0x00 or 0x01 */
+	if (b0 == 0 || b0 == 1)
+		webrtc_handle_stun(vhd, pss, sa46, &pure_sin, in, len);
+	/* DTLS: 20-63 */
+	else if (b0 >= 20 && b0 <= 63)
+		webrtc_handle_dtls(pss, in, len);
+	/* RTP/RTCP: 128-191 */
+	else if (b0 >= 128 && b0 <= 191)
+		webrtc_handle_rtp_rtcp(vhd, pss, &pure_sin, in, len);
+}
+
+/* what the UDP side hands a session's thread: the datagram and its source */
+
+struct webrtc_dgram {
+	lws_sockaddr46		sa46;
+	uint8_t			data[2048]; /* the udp protocol's rx_buffer_size */
+};
+
+static void
+webrtc_rx_handoff_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct pss_webrtc *pss = (struct pss_webrtc *)lws_wsi_user(wsi);
+	struct webrtc_dgram *dg = (struct webrtc_dgram *)buf;
+	size_t hl = offsetof(struct webrtc_dgram, data);
+	int ok;
+
+	if (!pss || !pss->vhd || !dg || len <= hl)
+		return;
+
+	/*
+	 * It was matched to us when it arrived.  Anything but a STUN request,
+	 * which carries its own credential, is only for us if it is still
+	 * from where our media goes: eg, the handshake may have ended since.
+	 */
+	if (dg->data[0] > 1) {
+		pthread_mutex_lock(&pss->vhd->lock); /* ++++++++++++++++ vhd */
+		ok = pss->media && pss->media->has_peer_sa46 &&
+		     webrtc_sa46_port(&pss->media->peer_sa46) ==
+					webrtc_sa46_port(&dg->sa46) &&
+		     !lws_sa46_compare_ads(&pss->media->peer_sa46, &dg->sa46);
+		pthread_mutex_unlock(&pss->vhd->lock); /* -------------- vhd */
+		if (!ok)
+			return;
+	}
+
+	webrtc_rx_dgram(pss->vhd, pss, &dg->sa46, dg->data, len - hl);
+}
+
+/*
+ * On the UDP socket's thread: find the session the datagram is for, by its
+ * source address, or for a STUN request from a source we don't know yet, by
+ * the ufrag it names.  If the session is on our thread, act on it now: only
+ * our thread could close it meanwhile.  Otherwise hand it to the session's
+ * thread, while it is listed so it can't be closed during the handoff.
+ */
+static void
+webrtc_rx_demux(struct lws *wsi_udp, struct vhd_webrtc *vhd,
+		const lws_sockaddr46 *sa46, uint8_t *in, size_t len)
+{
+	size_t hl = offsetof(struct webrtc_dgram, data);
+	struct pss_webrtc *pss;
+	struct webrtc_dgram dg;
+
+	if (!len || len > sizeof(dg.data))
+		return;
+
+	pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++++++ vhd */
+
+	pss = webrtc_find_session(vhd, sa46);
+	if (!pss && (in[0] == 0 || in[0] == 1))
+		pss = webrtc_stun_find_by_ufrag(vhd, in, len);
+
+	if (!pss || !pss->wsi_ws) {
+		pthread_mutex_unlock(&vhd->lock);
+		/*
+		 * Unauthenticated senders reach here.  Log it once at debug:
+		 * fanning it out over every live session cost
+		 * O(datagrams * sessions) log lines on attacker demand.
+		 */
+		lwsl_debug("%s: datagram for no session\n", __func__);
+		return;
+	}
+
+	if (lws_get_tsi(pss->wsi_ws) == lws_get_tsi(wsi_udp)) {
+		pthread_mutex_unlock(&vhd->lock); /* ------------------- vhd */
+		webrtc_rx_dgram(vhd, pss, sa46, in, len);
+		return;
+	}
+
+	dg.sa46 = *sa46;
+	memcpy(dg.data, in, len);
+	if (lws_wsi_handoff(pss->wsi_ws, webrtc_rx_handoff_cb, &dg, hl + len))
+		lwsl_debug("%s: unable to hand on datagram\n", __func__);
+
+	pthread_mutex_unlock(&vhd->lock); /* --------------------------- vhd */
+}
+
+
 	int
 lws_shared_webrtc_udp_callback(struct lws *wsi, enum lws_callback_reasons reason,
 		void *user, void *in, size_t len, struct vhd_webrtc_udp *vhd_u)
@@ -2891,7 +3127,6 @@ lws_shared_webrtc_udp_callback(struct lws *wsi, enum lws_callback_reasons reason
 	 * main "lws-webrtc" protocol VHD.
 	 */
 	struct vhd_webrtc *vhd = vhd_u ? vhd_u->vhd : NULL;
-	struct pss_webrtc *pss = NULL;
 	const struct lws_udp *udp_desc = lws_get_udp(wsi);
 
 
@@ -2938,47 +3173,7 @@ lws_shared_webrtc_udp_callback(struct lws *wsi, enum lws_callback_reasons reason
 			 */
 			lwsl_debug("%s: UDP packet received on port %u (len %zu)\n", __func__, vhd->udp_port, len);
 
-			/* Create pure IPv4 mapping for logic checks */
-			struct sockaddr_in pure_sin;
-			memset(&pure_sin, 0, sizeof(pure_sin));
-			pure_sin.sin_family = AF_INET;
-
-			if (udp_desc->sa46.sa4.sin_family == AF_INET) {
-				pure_sin.sin_addr.s_addr = udp_desc->sa46.sa4.sin_addr.s_addr;
-				pure_sin.sin_port = udp_desc->sa46.sa4.sin_port;
-			} else {
-				/* AF_INET6 IPv4-mapped address */
-				memcpy(&pure_sin.sin_addr.s_addr, &udp_desc->sa46.sa6.sin6_addr.s6_addr[12], 4);
-				pure_sin.sin_port = udp_desc->sa46.sa6.sin6_port;
-			}
-
-			const struct sockaddr_in *sin = &pure_sin;
-
-			/*
-			 * Find session by address: on the full sa46, since the
-			 * flattened pure_sin above discards 96 bits of a v6 peer
-			 * (it exists only because the STUN validator's API takes
-			 * a struct sockaddr_in).
-			 */
-			pss = webrtc_find_session(vhd, &udp_desc->sa46);
-
-			if (len > 0) {
-				uint8_t *p = (uint8_t *)in;
-				uint8_t b0 = p[0];
-
-				/* STUN: 0x00 or 0x01 */
-				if (b0 == 0 || b0 == 1) {
-					webrtc_handle_stun(wsi, vhd, &pss, sin, (uint8_t *)in, len);
-				}
-				/* DTLS: 20-63 */
-				else if (b0 >= 20 && b0 <= 63) {
-					webrtc_handle_dtls(pss, (uint8_t *)in, len);
-				}
-				/* RTP/RTCP: 128-191 */
-				else if (b0 >= 128 && b0 <= 191) {
-					webrtc_handle_rtp_rtcp(wsi, vhd, pss, sin, (uint8_t *)in, len);
-				}
-			}
+			webrtc_rx_demux(wsi, vhd, &udp_desc->sa46, (uint8_t *)in, len);
 			break;
 		default: break;
 	}

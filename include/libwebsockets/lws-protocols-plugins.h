@@ -448,6 +448,17 @@ enum lws_webrtc_codec {
 
 #define LWS_WEBRTC_OPS_ABI_VERSION 9
 
+/*
+ * Threads: with LWS_MAX_SMP > 1, each session's ws connection may be on a
+ * different service thread.  What is about one session, on_media() and the
+ * callbacks about its connection, comes on that connection's thread, so the
+ * per-session getters and send_pli() are for there.  send_text() may be called
+ * from any thread, and foreach_session() calls back holding a lock that keeps
+ * each session listed: in either, the session must be known not to close.
+ * The senders of media take the media's own lock and may be used from any
+ * thread holding a media reference.
+ */
+
 struct lws_webrtc_ops {
 	uint32_t abi_version;
 

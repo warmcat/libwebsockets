@@ -24,8 +24,9 @@
  * We mainly focus on the routing table / gateways because those are the
  * elements that decide if we can get on to the internet or not.
  *
- * Everything here is _ because the caller needs to hold the pt lock in order
- * to access the pt routing table safely
+ * Everything here is _ because the caller needs to hold the context lock in
+ * order to access the context's routing table safely: netlink changes it
+ * holding that, and lws_routing_table_foreach() walks it holding it.
  */
 
 #include <private-lib-core.h>
@@ -634,5 +635,26 @@ struct lws_dll2_owner *
 lws_routing_table_get(struct lws_context *cx)
 {
 return &cx->routing_table;
+}
+
+/* netlink changes the table holding the context lock */
+
+int
+lws_routing_table_foreach(struct lws_context *cx, void *user,
+			  lws_routing_table_foreach_cb_t cb)
+{
+	int r = 0;
+
+	lws_context_lock(cx, __func__); /* ------------------------- cx { */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cx->routing_table)) {
+		if (cb(lws_container_of(d, lws_route_t, list), user)) {
+			r = 1;
+			break;
+		}
+	} lws_end_foreach_dll(d);
+	lws_context_unlock(cx); /* --------------------------------- } cx */
+
+	return r;
 }
 #endif

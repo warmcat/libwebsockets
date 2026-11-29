@@ -37,11 +37,31 @@
  */
 #define LWS_WEBRTC_CONN_LOG_MAX			(8 * 1024)
 
+/*
+ * Threads (LWS_MAX_SMP > 1)
+ *
+ * Each session's ws connection may be on a different service thread, and the
+ * UDP socket every session's media arrives on is on one of them.  A session's
+ * state belongs to its ws connection's thread: the UDP side only finds which
+ * session a datagram is for, under vhd->lock, and hands the datagram to that
+ * session's thread to act on (lws_wsi_handoff()), so DTLS, SRTP and on_media()
+ * for a session all happen on its own thread.
+ *
+ * vhd->lock covers vhd->sessions and what the UDP side matches a datagram
+ * against: a listed session's ice_ufrag, which doesn't change while it is
+ * listed, and its media's peer address.  The media's peer address and wsi_udp
+ * are also read by its senders, which may be on any thread, under its lock_tx,
+ * so they change only holding both, vhd->lock first.
+ */
+
 struct vhd_webrtc {
 	struct lws_context      *context;
 	struct lws_vhost        *vhost;
-	struct lws_dll2_owner   sessions;
+	struct lws_dll2_owner   sessions; /* vhd->lock */
 	struct lws              *wsi_udp;
+
+	pthread_mutex_t         lock; /* see above */
+	uint8_t                 lock_inited;
 
 	uint8_t                 *cert_mem;
 	size_t                  cert_len;
@@ -73,9 +93,10 @@ struct lws_webrtc_telemetry {
 };
 
 struct lws_webrtc_peer_media {
-	volatile int            refcount;
+	int                     refcount; /* lock_tx */
 	pthread_mutex_t         lock_tx;
 
+	/* these three change under the vhd->lock and lock_tx, see above */
 	struct lws              *wsi_udp;
 	lws_sockaddr46          peer_sa46;
 	int                     has_peer_sa46;
@@ -129,8 +150,9 @@ struct lws_webrtc_peer_media {
 };
 
 struct pss_webrtc {
-	struct lws_dll2         list;
+	struct lws_dll2         list; /* in vhd->sessions, vhd->lock */
 	struct lws              *wsi_ws;
+	struct vhd_webrtc       *vhd; /* set when listed */
 	struct lws_gendtls_ctx  dtls_ctx;
 
 	struct lws_webrtc_peer_media *media;

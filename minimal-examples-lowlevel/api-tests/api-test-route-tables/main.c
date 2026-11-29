@@ -21,7 +21,8 @@
  *
  * Once netlink has given the context the host's routes, for each case this
  * empties the context's table, gives it the case's route messages the way the
- * kernel would send them, and checks which routes it holds after each one.
+ * kernel would send them, and checks which routes it holds after each one,
+ * looking at them with lws_routing_table_foreach(), which any thread may use.
  *
  * Linux only: netlink is where the routing table comes from.
  */
@@ -357,30 +358,55 @@ route_msg(const rt_step_t *st)
 	return lws_netlink_inject(context, msg, h->nlmsg_len);
 }
 
-static lws_route_t *
+struct route_find {
+	const rt_step_t		*st;
+	lws_sockaddr46		dst, gw;
+	const lws_route_t	*found;
+};
+
+static int
+route_find_cb(const lws_route_t *r, void *user)
+{
+	struct route_find *rf = (struct route_find *)user;
+	const rt_step_t *st = rf->st;
+
+	if (r->table == st->table && r->dest_len == st->dst_len &&
+	    !lws_sa46_compare_ads(&r->dest, &rf->dst) &&
+	    !r->gateway.sa4.sin_family == !st->gw &&
+	    (!st->gw || !lws_sa46_compare_ads(&r->gateway, &rf->gw)) &&
+	    r->if_idx == (st->oif ? st->oif : RT_IF) &&
+	    r->priority == st->priority) {
+		rf->found = r;
+		return 1; /* stop */
+	}
+
+	return 0;
+}
+
+/*
+ * On the context's only service thread, so the route found stays as it is
+ * after the walk returns
+ */
+
+static const lws_route_t *
 route_find(const rt_step_t *st)
 {
-	lws_sockaddr46 dst, gw;
+	struct route_find rf;
+	int stopped;
 
-	memset(&gw, 0, sizeof(gw));
-	if (lws_sa46_parse_numeric_address(st->dst, &dst) ||
-	    (st->gw && lws_sa46_parse_numeric_address(st->gw, &gw)))
+	memset(&rf, 0, sizeof(rf));
+	rf.st = st;
+	if (lws_sa46_parse_numeric_address(st->dst, &rf.dst) ||
+	    (st->gw && lws_sa46_parse_numeric_address(st->gw, &rf.gw)))
 		return NULL;
 
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			lws_dll2_get_head(lws_routing_table_get(context))) {
-		lws_route_t *r = lws_container_of(d, lws_route_t, list);
+	stopped = lws_routing_table_foreach(context, &rf, route_find_cb);
+	if (stopped != !!rf.found) {
+		lwsl_err("%s: walk returned %d\n", __func__, stopped);
+		return NULL;
+	}
 
-		if (r->table == st->table && r->dest_len == st->dst_len &&
-		    !lws_sa46_compare_ads(&r->dest, &dst) &&
-		    !r->gateway.sa4.sin_family == !st->gw &&
-		    (!st->gw || !lws_sa46_compare_ads(&r->gateway, &gw)) &&
-		    r->if_idx == (st->oif ? st->oif : RT_IF) &&
-		    r->priority == st->priority)
-			return r;
-	} lws_end_foreach_dll(d);
-
-	return NULL;
+	return rf.found;
 }
 
 static int
@@ -388,7 +414,7 @@ try_case(const rt_case_t *c)
 {
 	lws_route_uidx_t noted[RT_SLOTS];
 	const rt_step_t *st;
-	lws_route_t *r;
+	const lws_route_t *r;
 	int n = 0;
 
 	routes_clear(lws_routing_table_get(context));
