@@ -183,7 +183,11 @@ want to use libwebsockets.
 
 However integration to multithreaded apps is possible if you follow some guidelines.
 
-1) Aside from two APIs, directly calling lws apis from other threads is not allowed.
+1) Aside from `lws_cancel_service()` and `lws_wsi_handoff()`, directly calling
+lws apis from other threads is not allowed.  That includes other lws service
+threads when `LWS_MAX_SMP` > 1: a wsi belongs to the thread servicing it, which
+changes it without locks, so code running on one service thread may not use
+apis on a wsi serviced by another.
 
 2) If you want to keep a list of live wsi, you need to use lifecycle callbacks on
 the protocol in the service thread to manage the list, with your own locking.
@@ -216,8 +220,7 @@ loop wait (sleeping in `poll()` or `epoll()` or whatever).  The rules above
 mean directly sending data on the connection from another thread is out of the
 question.
 
-The only lws api that's safe to call from other thread contexts is `lws_cancel_service()`.
-This will take a platform-specific action to wake the lws event loop thread wait,
+`lws_cancel_service()` will take a platform-specific action to wake the lws event loop thread wait,
 either put a byte into a pipe2() the event loop is waiting on, or send a packet on
 a UDP socket pair that the event loop waits on.  When the wake is handled by the
 lws event loop thread, it will broadcast a `LWS_CALLBACK_EVENT_WAIT_CANCELLED`
@@ -227,6 +230,18 @@ usually lock a shared data region, and if you see you need to write, call
 
 There's no restriction on multiple threads calling `lws_cancel_service()`, it's
 unconditionally safe due to how it is implemented underneath.
+
+When the work is about one wsi, `lws_wsi_handoff()` is more direct: it copies
+a buffer you give it and wakes the thread servicing the wsi, which calls your
+callback with the wsi and the copy, in the order they were handed off.  It is
+safe from any thread, including another lws service thread, and it doesn't
+call back from inside the call.  If the wsi starts to close before the
+callback could be called, it isn't called at all.  You must make sure the wsi
+can't be freed while you call `lws_wsi_handoff()`, the same way as for the
+list in 2): hold your mutex, which your CLOSED callback takes to remove the wsi
+from your list.  Unlike most lws apis, `lws_wsi_handoff()` is fine to call
+holding that mutex.  Inside the callback, you are on the wsi's own thread and
+can use any api on it, eg, `lws_callback_on_writable()`.
 
 5) The obverse of this truism about the receiver being the boss is the case where
 we are receiving.  If we get into a situation we actually can't usefully

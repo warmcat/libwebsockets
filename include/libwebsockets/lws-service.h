@@ -106,6 +106,56 @@ LWS_VISIBLE LWS_EXTERN void
 lws_cancel_service(struct lws_context *context);
 
 /**
+ * lws_wsi_handoff_cb_t - called on a wsi's own service thread for it
+ *
+ * \param wsi:	the connection lws_wsi_handoff() was asked about
+ * \param buf:	lws' copy of what was given to lws_wsi_handoff(), or NULL
+ * \param len:	the length of the copy at buf
+ *
+ * It is called like any other callback about wsi, from the thread servicing
+ * it, so it may use any lws api on wsi, eg, lws_callback_on_writable(),
+ * lws_rx_flow_control() or lws_set_timeout(), or close it.  The copy at buf
+ * is freed when it returns.
+ */
+typedef void (*lws_wsi_handoff_cb_t)(struct lws *wsi, void *buf, size_t len);
+
+/**
+ * lws_wsi_handoff() - have the thread servicing wsi call back about it
+ *
+ * \param wsi:	the connection, which may be serviced by another thread
+ * \param cb:	called on wsi's own service thread with wsi and the copy
+ * \param buf:	NULL, or what to copy for cb, eg, a small struct
+ * \param len:	the length of buf, or 0
+ *
+ * Most lws apis may only be used on a wsi from the thread servicing it: eg,
+ * with LWS_MAX_SMP > 1, connections are spread over service threads, so a
+ * callback about a wsi on one thread may not call lws_callback_on_writable()
+ * on its partner, which another thread may be servicing.  Instead it hands
+ * the work to that thread with lws_wsi_handoff(), which may be called from
+ * any thread, service thread or not, in any build.
+ *
+ * lws copies buf, and has wsi's service thread call cb(wsi, copy, len) soon,
+ * waking it if it is waiting.  Handoffs for the same wsi are called back in
+ * the order they were made.  cb is never called from inside this call, even
+ * when we are on wsi's own thread.  If wsi starts to close first, cb is not
+ * called at all, so cb never sees a closing or freed wsi.
+ *
+ * The caller must know wsi is not freed during the call.  The usual way is
+ * a list of wsi protected by a mutex: the wsi is added to it in, eg,
+ * LWS_CALLBACK_ESTABLISHED and removed in LWS_CALLBACK_CLOSED, both under
+ * the mutex, and the other thread calls lws_wsi_handoff() holding it.  That
+ * is safe, since lws_wsi_handoff() takes no lock that lws holds while
+ * calling back.  A pointer in buf to something of your own must still be
+ * valid when cb is called.
+ *
+ * Returns 0 if cb will be called (unless wsi starts to close first), or
+ * nonzero if it will not, eg, out of memory, or the context is going down.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_wsi_handoff(struct lws *wsi, lws_wsi_handoff_cb_t cb, const void *buf,
+		size_t len);
+
+/**
  * lws_service_wake_fd() - the fd that wakes a service thread
  * \param context:	Websocket context
  * \param tsi:		thread service index

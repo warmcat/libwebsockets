@@ -106,6 +106,9 @@ rops_handle_POLLIN_pipe(struct lws_context_per_thread *pt, struct lws *wsi,
 	lws_accept_modulation_recheck(pt);
 #endif
 
+	/* work other threads handed to us, eg, lws_wsi_handoff() */
+	lws_pt_handoff_service(pt);
+
 #if defined(LWS_WITH_ASYNC_QUEUE)
 	{
 		struct lws_dll2_owner handled;

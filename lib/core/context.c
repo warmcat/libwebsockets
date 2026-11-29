@@ -1751,6 +1751,7 @@ lws_create_context(const struct lws_context_creation_info *info)
 		lws_dll2_owner_clear(&context->pt[n].http.ah_owner);
 #endif
 		lws_pt_mutex_init(&context->pt[n]);
+		lws_pt_handoff_init(&context->pt[n]);
 
 #if defined(LWS_WITH_CGI)
 		if (lws_rops_fidx(&role_ops_cgi, LWS_ROPS_pt_init_destroy))
@@ -2639,6 +2640,9 @@ lws_pt_destroy(struct lws_context_per_thread *pt)
 		lws_free((void *)ftp);
 	}
 
+	/* nothing more will be done on this pt */
+	lws_pt_handoff_destroy(pt);
+
 	lws_pt_lock(pt, __func__);
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
@@ -3340,6 +3344,11 @@ next_l:
 			lws_pt_mutex_destroy(&context->pt[n]);
 
 		lws_mutex_refcount_destroy(&context->mr);
+#endif
+#if defined(LWS_WITH_NETWORK)
+		/* likewise the handoff locks, which the wsi frees above take */
+		for (n = 0; n < context->count_threads; n++)
+			lws_pt_handoff_lock_destroy(&context->pt[n]);
 #endif
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
 		lws_fi_random_destroy(context);

@@ -467,6 +467,8 @@ struct lws_context_per_thread {
 #endif
 	struct lws_dll2_owner dll_buflist_owner;  /* guys with pending rxflow */
 	lws_dll2_owner_t      attach_owner;	/* pending lws_attach */
+	lws_dll2_owner_t      handoff_owner;	/* work for our thread to do */
+	lws_mutex_t	      handoff_lock;	/* leaf lock of handoff_owner */
 
 #if defined(LWS_WITH_SECURE_STREAMS)
 	lws_dll2_owner_t ss_owner;
@@ -667,6 +669,32 @@ lws_pt_now_wall(const struct lws_context_per_thread *pt)
 }
 
 #define lws_wsi_pt(_wsi)	(&(_wsi)->a.context->pt[(int)(_wsi)->tsi])
+
+/*
+ * Work for a pt's own thread to do, queued from any thread (handoff.c).  cb
+ * is called on the pt's thread under the context lock, or drop instead if
+ * the wsi or vhost it is about goes first.  handoff_lock is a leaf.
+ */
+typedef void (*lws_pt_handoff_cb_t)(struct lws_context_per_thread *pt,
+				    struct lws *wsi, void *buf, size_t len);
+
+int
+lws_pt_handoff(struct lws_context_per_thread *pt, struct lws *wsi,
+	       struct lws_vhost *vh, lws_pt_handoff_cb_t cb,
+	       lws_pt_handoff_cb_t drop, const void *buf, size_t len);
+void
+lws_pt_handoff_purge(struct lws_context_per_thread *pt, struct lws *wsi,
+		     struct lws_vhost *vh);
+void
+lws_pt_handoff_purge_vhost(struct lws_vhost *vh);
+void
+lws_pt_handoff_service(struct lws_context_per_thread *pt);
+void
+lws_pt_handoff_init(struct lws_context_per_thread *pt);
+void
+lws_pt_handoff_destroy(struct lws_context_per_thread *pt);
+void
+lws_pt_handoff_lock_destroy(struct lws_context_per_thread *pt);
 #define lws_cx_now(_cx, _tsi)	lws_pt_now(&(_cx)->pt[_tsi])
 #define lws_wsi_now(_wsi)	lws_pt_now(lws_wsi_pt(_wsi))
 #define lws_wsi_now_wall(_wsi)	lws_pt_now_wall(lws_wsi_pt(_wsi))

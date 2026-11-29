@@ -355,6 +355,9 @@ __lws_free_wsi(struct lws *wsi)
 	/* just in case */
 	lws_dll2_remove(&wsi->pre_natal);
 
+	/* nothing handed to its thread for it may outlive it */
+	lws_pt_handoff_purge(lws_wsi_pt(wsi), wsi, NULL);
+
 #if defined(LWS_WITH_RANGES) && defined(LWS_WITH_SERVER)
 	/* a range response that never reached its completion */
 	lws_ranges_destroy(&wsi->http.range);

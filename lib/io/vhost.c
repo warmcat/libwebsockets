@@ -1033,6 +1033,9 @@ lws_vhost_destroy1(struct lws_vhost *vh)
 
 	vh->being_destroyed = 1;
 	vh->count_bound_wsi++; /* protect from opportunistic destroy */
+
+	/* eg, accepts handed to another pt to adopt there, not adopted yet */
+	lws_pt_handoff_purge_vhost(vh);
 	lws_dll2_add_tail(&vh->vh_being_destroyed_list,
 			  &context->owner_vh_being_destroyed);
 

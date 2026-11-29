@@ -2859,6 +2859,9 @@ lws_callback_as_writeable(struct lws *wsi)
 void
 __lws_wsi_remove_from_sul(struct lws *wsi)
 {
+	/* work handed to us for the wsi is not done once it starts to close */
+	lws_pt_handoff_purge(lws_wsi_pt(wsi), wsi, NULL);
+
 	/* a decided close is carried out by sul_timeout: it goes with it */
 	wsi->close_decided = 0;
 	lws_sul_cancel(&wsi->sul_timeout);
