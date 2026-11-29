@@ -26,8 +26,18 @@
 
 #if defined(LWS_PLAT_ALLOC_SIZE)
 
-/* the heap is processwide */
+/*
+ * The heap is processwide, and lws allocates from any thread or task that
+ * uses it, so what is allocated is counted with atomics.  The platforms that
+ * can size an allocation, unix and FreeRTOS, build with gcc or clang.
+ */
 static size_t allocated, heap_limit;
+
+#define lws_allocated_add(n) \
+	(void)__atomic_add_fetch(&allocated, (n), __ATOMIC_RELAXED)
+#define lws_allocated_sub(n) \
+	(void)__atomic_sub_fetch(&allocated, (n), __ATOMIC_RELAXED)
+#define lws_allocated_get() __atomic_load_n(&allocated, __ATOMIC_RELAXED)
 #endif
 
 #if defined(LWS_WITH_ALLOC_SITES)
@@ -511,7 +521,7 @@ _realloc(void *ptr, size_t size, const char *reason)
 
 #if defined(LWS_PLAT_ALLOC_SIZE)
 		if (ptr)
-			allocated -= lws_plat_alloc_size(ptr);
+			lws_allocated_sub(lws_plat_alloc_size(ptr));
 #endif
 
 		/*
@@ -523,7 +533,7 @@ _realloc(void *ptr, size_t size, const char *reason)
 
 		for (;;) {
 #if defined(LWS_PLAT_ALLOC_SIZE)
-			if (heap_limit && allocated + size > heap_limit)
+			if (heap_limit && lws_allocated_get() + size > heap_limit)
 				v = NULL;
 			else
 #endif
@@ -551,7 +561,7 @@ _realloc(void *ptr, size_t size, const char *reason)
 #if defined(LWS_PLAT_ALLOC_SIZE)
 				/* the old block is still ours */
 				if (ptr)
-					allocated += lws_plat_alloc_size(ptr);
+					lws_allocated_add(lws_plat_alloc_size(ptr));
 #endif
 #if defined(LWS_WITH_ALLOC_METADATA_LWS)
 				/* ... and still live: list it again */
@@ -574,7 +584,7 @@ _realloc(void *ptr, size_t size, const char *reason)
 		}
 
 #if defined(LWS_PLAT_ALLOC_SIZE)
-		allocated += lws_plat_alloc_size(v);
+		lws_allocated_add(lws_plat_alloc_size(v));
 #endif
 
 #if defined(LWS_WITH_ALLOC_METADATA_LWS)
@@ -611,7 +621,7 @@ _realloc(void *ptr, size_t size, const char *reason)
 #endif
 
 #if defined(LWS_PLAT_ALLOC_SIZE)
-		allocated -= lws_plat_alloc_size(ptr);
+		lws_allocated_sub(lws_plat_alloc_size(ptr));
 #endif
 		free(ptr);
 #if defined(LWS_PLAT_FREERTOS)
@@ -664,7 +674,7 @@ void lws_set_allocator(void *(*cb)(void *ptr, size_t size, const char *reason))
 size_t lws_get_allocated_heap(void)
 {
 #if defined(LWS_PLAT_ALLOC_SIZE)
-	return allocated;
+	return lws_allocated_get();
 #else
 	return 0;
 #endif
