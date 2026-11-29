@@ -65,15 +65,44 @@ struct lws_login_feed {
 	size_t			n_grants;
 	size_t			n_devices;
 
-	lws_usec_t		down_since;	/* 0 while the link is up */
+	lws_usec_t		down_since;	/* 0 while the link is up;
+						 * vhd->lock */
 	unsigned int		grace_secs;
 	char			fail_closed;
+};
+
+/*
+ * A key tokens are verified with.  The auth feed may replace the current one
+ * while requests on other service threads are verifying with it, so each
+ * user holds a reference, and the last one frees it.  A token helper made
+ * with it points to it, so whatever keeps a helper to update keeps a
+ * reference to its key too.
+ */
+struct lws_login_key {
+	struct lws_jwk		jwk;
+	int			refs; /* vhd->lock */
 };
 
 struct vhd_login {
 	struct lws_context      *context;
 	struct lws_vhost        *vhost;
 	struct lws_dll2_owner   wl;
+
+	/*
+	 * With LWS_MAX_SMP > 1, requests are on every service thread, while
+	 * the auth feed and its snapshot are on the thread its connection
+	 * was made on.  Under lock: which renewals are in flight, and which
+	 * browser leg each is for, the current key and its references, and
+	 * the feed's snapshot and whether it is down, which every thread
+	 * judges tokens by.  A renewal is otherwise only touched on its
+	 * browser leg's thread, which its side channel and its sul are on.
+	 *
+	 * A renewal's sul expires holding its pt lock, so this lock is taken
+	 * after that, and nothing that takes a pt lock, eg, cancelling a sul
+	 * or closing a wsi, is done holding it.
+	 */
+	lws_pthread_mutex(lock)
+	struct lws_login_key	*key; /* lock; NULL until we know one */
 
 	/* PVO settings */
 	const char              *cookie_name;
@@ -106,9 +135,8 @@ struct vhd_login {
 							 * never overrides a real
 							 * TLS link */
 
-	struct lws_jwk          jwk;
 	char			jwk_pinned; /* by jwt-jwk, not the feed */
-	lws_dll2_owner_t        pending_refresh_list;
+	lws_dll2_owner_t        pending_refresh_list; /* lock */
 	/*
 	 * Bounds on the renewals in flight on pending_refresh_list (each an
 	 * outbound connection to the auth server and ~11KB of state), in all
@@ -128,6 +156,7 @@ lws_login_feed_callback(struct lws_login_feed *f, struct lws *wsi,
 
 struct pss_login {
 	struct lws_jwt_auth     *ja;
+	struct lws_login_key	*ja_key; /* ja was made with it */
 	uint8_t                 whitelist_failed;
 	char                    *silent_update_jwt;
 	struct lws_spa          *spa;
@@ -136,6 +165,78 @@ struct pss_login {
 					       * FINAL write can be identified
 					       * correctly (see WRITEABLE) */
 };
+
+/* a reference to the current key, or NULL if there is none yet */
+
+static struct lws_login_key *
+lws_login_key_get(struct vhd_login *vhd)
+{
+	struct lws_login_key *k;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	k = vhd->key;
+	if (k)
+		k->refs++;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	return k;
+}
+
+static void
+lws_login_key_put(struct vhd_login *vhd, struct lws_login_key **pk)
+{
+	struct lws_login_key *k = *pk;
+	int last;
+
+	if (!k)
+		return;
+	*pk = NULL;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	last = !--k->refs;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	if (!last)
+		return;
+
+	lws_jwk_destroy(&k->jwk);
+	free(k);
+}
+
+/* k becomes the current key: users of the one it replaces keep it a while */
+
+static void
+lws_login_key_set(struct vhd_login *vhd, struct lws_login_key *k)
+{
+	struct lws_login_key *old;
+
+	k->refs = 1; /* the vhd's */
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	old = vhd->key;
+	vhd->key = k;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	lws_login_key_put(vhd, &old);
+}
+
+/* lws_jwt_signed_validate() with the current key: without one, nothing is */
+
+static int
+lws_login_jwt_validate(struct vhd_login *vhd, const char *alg_list,
+		       const char *com, size_t len, char *temp, int tl,
+		       char *out, size_t *out_len)
+{
+	struct lws_login_key *k = lws_login_key_get(vhd);
+	int r = -1;
+
+	if (k)
+		r = lws_jwt_signed_validate(vhd->context, &k->jwk, alg_list,
+					    com, len, temp, tl, out, out_len);
+	lws_login_key_put(vhd, &k);
+
+	return r;
+}
 
 /*
  * Renewal completion mode.  Both the background BFF (POST .lws-login-refresh from
@@ -181,7 +282,7 @@ struct pending_login_refresh {
 	lws_sorted_usec_list_t  sul;
 	struct vhd_login        *vhd;
 
-	struct lws              *wsi_server;
+	struct lws              *wsi_server; /* written under vhd->lock */
 	struct lws              *wsi_client;
 
 	/* the source host this renewal is accounted to */
@@ -280,6 +381,7 @@ struct pending_login_refresh {
 	 * back only renews again, round and round until the browser gives up.
 	 */
 	struct lws_jwt_auth     *ja_probe;
+	struct lws_login_key	*ja_probe_key; /* ja_probe was made with it */
 	char                    service_name[128];
 	int                     mode; /* LWS_LOGIN_REFRESH_* */
 };
@@ -559,26 +661,40 @@ pending_login_release(struct pending_login_refresh *ps)
 	}
 
 	lws_jwt_auth_destroy(&ps->ja_probe);
+	lws_login_key_put(ps->vhd, &ps->ja_probe_key);
 	lws_sul_cancel(&ps->sul);
+
+	lws_pthread_mutex_lock(&ps->vhd->lock); /* +++++++++++++++++++++ vhd */
 	lws_dll2_remove(&ps->list);
+	lws_pthread_mutex_unlock(&ps->vhd->lock); /* ------------------- vhd */
+
 	free(ps);
 }
 
-/* the renewal a browser request is parked on, if any */
+/*
+ * The renewal a browser request is parked on, if any.  On wsi's own thread,
+ * so it is ours to use after the lock is dropped.
+ */
 
 static struct pending_login_refresh *
 lws_login_pending_find(struct vhd_login *vhd, struct lws *wsi)
 {
+	struct pending_login_refresh *found = NULL;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&vhd->pending_refresh_list)) {
 		struct pending_login_refresh *ps = lws_container_of(d,
 					struct pending_login_refresh, list);
 
-		if (ps->wsi_server == wsi)
-			return ps;
+		if (ps->wsi_server == wsi) {
+			found = ps;
+			break;
+		}
 	} lws_end_foreach_dll(d);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 
-	return NULL;
+	return found;
 }
 
 /*
@@ -597,13 +713,15 @@ lws_login_pending_drop(struct vhd_login *vhd, struct lws *wsi)
 		return;
 
 	lwsl_wsi_info(wsi, "browser leg closed, abandoning its renewal");
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
 	ps->wsi_server = NULL;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 	pending_login_release(ps);
 }
 
 /*
  * May one more renewal from host_key start?  The list is bounded by
- * renewals_max, so walking it is bounded too.
+ * renewals_max, so walking it is bounded too.  Call holding vhd->lock.
  */
 
 static int
@@ -862,6 +980,8 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 	struct pending_login_refresh *ps;
 	struct lws_client_connect_info i;
 	char ip[64], host_key[LWS_HOST_KEY_LEN];
+	uint32_t in_flight;
+	int refuse;
 #if (_LWS_ENABLED_LOGS & LLL_NOTICE)
 	char desc[LWS_PEER_DESC_LEN];
 #endif
@@ -889,19 +1009,13 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 	/*
 	 * Each renewal costs an outbound connection and ps until it ends,
 	 * and anybody can present an auth_refresh_session value of the right
-	 * shape: bound how many may be in flight before costing anything
+	 * shape: bound how many may be in flight.  Requests on other threads
+	 * start them too, so it is admitted and listed in one step below,
+	 * before it costs a connection; one refused is freed at once.
 	 */
 	ip[0] = '\0';
 	lws_get_peer_simple(wsi, ip, sizeof(ip));
 	lws_get_peer_host_key(wsi, host_key, sizeof(host_key));
-	if (!lws_login_renewal_admit(vhd, host_key)) {
-		lwsl_wsi_notice(wsi, "renewal refused: %u in flight (max %u, "
-				"%u per host), host %s", (unsigned int)
-				vhd->pending_refresh_list.count,
-				vhd->renewals_max, vhd->renewals_max_per_host,
-				host_key);
-		return -1;
-	}
 
 	ps = malloc(sizeof(*ps));
 	if (!ps)
@@ -948,7 +1062,24 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 				       "csrf_token=%s", csrf);
 	ps->payload_pos = 0;
 
-	lws_dll2_add_tail(&ps->list, &vhd->pending_refresh_list);
+	/* other threads' renewals count too: admitted and listed in one go */
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	refuse = !lws_login_renewal_admit(vhd, host_key);
+	if (!refuse)
+		lws_dll2_add_tail(&ps->list, &vhd->pending_refresh_list);
+	in_flight = vhd->pending_refresh_list.count;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	if (refuse) {
+		lwsl_wsi_notice(wsi, "renewal refused: %u in flight (max %u, "
+				"%u per host), host %s", (unsigned int)in_flight,
+				vhd->renewals_max, vhd->renewals_max_per_host,
+				host_key);
+		free(ps);
+
+		return -1;
+	}
+
 	/*
 	 * The side channel is made on this, the browser leg's, service thread
 	 * and the sul closes it, so it must fire here too
@@ -1088,7 +1219,7 @@ lws_login_token_max_age(struct lws *wsi, struct vhd_login *vhd,
 	size_t out_len = sizeof(out), alen;
 	const char *v;
 
-	if (lws_jwt_signed_validate(lws_get_context(wsi), &vhd->jwk,
+	if (lws_login_jwt_validate(vhd,
 			"ES256,ES384,ES512,RS256,RS384,RS512,HS256", token,
 			strlen(token), temp, sizeof(temp), out, &out_len))
 		return (unsigned long long)vhd->jwt_validity_secs;
@@ -1232,7 +1363,7 @@ enum enum_param_names {
  * the CLOSED reasons.
  */
 static void
-lws_login_pss_reset(struct pss_login *pss)
+lws_login_pss_reset(struct vhd_login *vhd, struct pss_login *pss)
 {
 	if (!pss)
 		return;
@@ -1244,6 +1375,7 @@ lws_login_pss_reset(struct pss_login *pss)
 
 	if (pss->ja)
 		lws_jwt_auth_destroy(&pss->ja);
+	lws_login_key_put(vhd, &pss->ja_key);
 
 	if (pss->silent_update_jwt) {
 		free(pss->silent_update_jwt);
@@ -1714,24 +1846,92 @@ lws_login_jwt_auth_cb(struct lws_jwt_auth *ja, int state, void *user)
 }
 
 /*
+ * The key from the jwt-jwk pvo, a file or the JWK itself, is the only one
+ * tokens are verified with: the auth feed can't change it by telling us
+ * another.
+ */
+static int
+lws_login_key_pin(struct vhd_login *vhd, const char *cp)
+{
+	struct lws_login_key *k = calloc(1, sizeof(*k));
+
+	if (!k)
+		return 1;
+
+	if ((cp[0] == '{' || lws_jwk_load(&k->jwk, cp, NULL, NULL)) &&
+	    lws_jwk_import(&k->jwk, NULL, NULL, cp, strlen(cp))) {
+		lwsl_err("%s: failed to load/import JWK\n", __func__);
+		goto bail;
+	}
+
+	/*
+	 * We only ever verify tokens, never sign them, so a private part in
+	 * the key we were given is only a liability: whoever can read it can
+	 * mint any session for every vhost the auth server serves.  Keep just
+	 * the public half.
+	 */
+	if (k->jwk.private_key) {
+		lwsl_vhost_warn(vhd->vhost, "jwt-jwk carries the auth server's "
+				"private key, discarding it: configure only "
+				"the public key");
+		if (lws_login_jwk_drop_private(&k->jwk)) {
+			lwsl_err("%s: unable to reduce jwt-jwk to its public "
+				 "key\n", __func__);
+			goto bail;
+		}
+	}
+
+	lws_login_key_set(vhd, k);
+	vhd->jwk_pinned = 1;
+
+	return 0;
+
+bail:
+	lws_jwk_destroy(&k->jwk);
+	free(k);
+
+	return 1;
+}
+
+/*
  * The session token on wsi, if any verified: it must be one of the auth
  * server's session or device tokens, signed with the "sso" purpose, so that
  * nothing else signed with the same jwk can stand in for one (G-188).
+ *
+ * The helper points to the key it was made with: if it is to be updated
+ * with lws_jwt_auth_update() later, keep is where the reference to that key
+ * is kept, replacing any it held.  Otherwise keep is NULL, and the helper
+ * must not be updated.
  */
 static struct lws_jwt_auth *
 lws_login_ja_create(struct lws *wsi, struct vhd_login *vhd,
-		    lws_jwt_auth_cb_t cb)
+		    lws_jwt_auth_cb_t cb, struct lws_login_key **keep)
 {
+	struct lws_login_key *k = lws_login_key_get(vhd);
 	struct lws_jwt_auth_info ai;
+	struct lws_jwt_auth *ja;
+
+	if (!k)
+		return NULL; /* no key yet: no token verifies */
 
 	memset(&ai, 0, sizeof(ai));
-	ai.jwk		= &vhd->jwk;
+	ai.jwk		= &k->jwk;
 	ai.cookie_name	= vhd->cookie_name;
 	ai.purpose	= LWS_JWT_AUTH_PURPOSE_SSO;
 	ai.cb		= cb;
 	ai.user		= wsi;
 
-	return lws_jwt_auth_create_via_info(wsi, &ai, NULL);
+	ja = lws_jwt_auth_create_via_info(wsi, &ai, NULL);
+	if (ja && keep) {
+		lws_login_key_put(vhd, keep);
+		*keep = k;
+
+		return ja;
+	}
+
+	lws_login_key_put(vhd, &k);
+
+	return ja;
 }
 
 /*
@@ -1816,8 +2016,10 @@ lws_login_feed_lost(struct lws_login_feed *f, const char *why)
 	if (lws_context_is_being_destroyed(f->vhd->context))
 		return;
 
+	lws_pthread_mutex_lock(&f->vhd->lock); /* ++++++++++++++++++++++ vhd */
 	if (!f->down_since)
 		f->down_since = lws_now_usecs();
+	lws_pthread_mutex_unlock(&f->vhd->lock); /* -------------------- vhd */
 
 	lwsl_vhost_warn(f->vhd->vhost, "auth feed from %s: %s, %s", f->vhd->auth_api_url, why,
 			f->snap ? "judging tokens by the last snapshot until "
@@ -1936,7 +2138,9 @@ lws_login_feed_adopt(struct lws_login_feed *f)
 {
 	struct vhd_login *vhd = f->vhd;
 	lws_auth_feed_t *s = (lws_auth_feed_t *)f->args.dest;
+	struct lws_login_key *k = NULL;
 	lws_auth_feed_device_t **devices;
+	struct lwsac *old;
 	lws_auth_feed_grant_t **grants;
 	lws_auth_feed_user_t **users;
 	size_t nu, ng, nd;
@@ -1958,23 +2162,29 @@ lws_login_feed_adopt(struct lws_login_feed *f)
 	 * auth server can't change it by telling us another
 	 */
 	if (!vhd->jwk_pinned && s->jwk) {
-		struct lws_jwk jwk;
-
-		memset(&jwk, 0, sizeof(jwk));
-		if (lws_jwk_import(&jwk, NULL, NULL, s->jwk, strlen(s->jwk)) ||
-		    (jwk.private_key && lws_login_jwk_drop_private(&jwk))) {
-			lws_jwk_destroy(&jwk);
+		k = calloc(1, sizeof(*k));
+		if (!k)
+			return 1;
+		if (lws_jwk_import(&k->jwk, NULL, NULL, s->jwk,
+				   strlen(s->jwk)) ||
+		    (k->jwk.private_key &&
+		     lws_login_jwk_drop_private(&k->jwk))) {
+			lws_jwk_destroy(&k->jwk);
+			free(k);
 			lwsl_vhost_err(vhd->vhost, "auth feed snapshot has an "
 				       "unusable jwk");
 			return 1;
 		}
-		lws_jwk_destroy(&vhd->jwk);
-		vhd->jwk = jwk;
+		lws_login_key_set(vhd, k);
 	}
 
-	lwsac_free(&f->ac);
+	/*
+	 * Other threads judge tokens by the snapshot holding the lock, so
+	 * the old one is theirs no longer once it is replaced under it
+	 */
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	old		= f->ac;
 	f->ac		= f->args.ac;
-	f->args.ac	= NULL;
 	f->snap		= s;
 	f->users	= users;
 	f->grants	= grants;
@@ -1982,6 +2192,10 @@ lws_login_feed_adopt(struct lws_login_feed *f)
 	f->n_users	= nu;
 	f->n_grants	= ng;
 	f->n_devices	= nd;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	f->args.ac	= NULL;
+	lwsac_free(&old);
 
 	lwsl_vhost_notice(vhd->vhost, "auth feed snapshot: %u accounts, %u "
 			  "grants, %u devices", (unsigned int)nu,
@@ -2067,7 +2281,9 @@ lws_login_feed_callback(struct lws_login_feed *f, struct lws *wsi,
 		lwsl_vhost_notice(f->vhd->vhost, "auth feed from %s connected",
 				  f->vhd->auth_api_url);
 		f->retry_count	= 0;
+		lws_pthread_mutex_lock(&f->vhd->lock); /* ++++++++++++++ vhd */
 		f->down_since	= 0;
+		lws_pthread_mutex_unlock(&f->vhd->lock); /* ------------ vhd */
 		break;
 
 	case LWS_CALLBACK_CLIENT_RECEIVE:
@@ -2097,10 +2313,11 @@ lws_login_feed_callback(struct lws_login_feed *f, struct lws *wsi,
  * The snapshot we may judge tokens by, or NULL.  With auth-feed-fail-closed,
  * one older than auth-feed-grace-secs, ie, with the link down for longer
  * than that, doesn't count; otherwise the last one does however old, since
- * it still knows every revocation up to when the link went down.
+ * it still knows every revocation up to when the link went down.  Call
+ * holding vhd->lock, which the snapshot is only good for the while of.
  */
 static const lws_auth_feed_t *
-lws_login_feed_current(struct vhd_login *vhd)
+__lws_login_feed_current(struct vhd_login *vhd)
 {
 	struct lws_login_feed *f = &vhd->feed;
 
@@ -2191,15 +2408,15 @@ lws_login_feed_device(struct lws_login_feed *f, const char *did)
  *
  * With no auth-feed-secret, there is no feed and only the signature and exp
  * vouch for the token.  With one but no snapshot to judge by (see
- * lws_login_feed_current()), the same goes, unless auth-feed-fail-closed
+ * __lws_login_feed_current()), the same goes, unless auth-feed-fail-closed
  * says to refuse every token instead.
  *
  * lws_login_jwt_stale_why() returns why the token is stale, or NULL if it is
- * still good; lws_login_jwt_stale() returns 1 (and destroys *pja, NULLing it)
+ * still good, judging it holding vhd->lock; lws_login_jwt_stale() returns 1 (and destroys *pja, NULLing it)
  * when the token is stale.
  */
 static const char *
-lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
+__lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 {
 	struct lws_login_feed *f = &vhd->feed;
 	const lws_auth_feed_device_t *dev;
@@ -2213,7 +2430,7 @@ lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 	if (!f->secret[0])
 		return NULL;
 
-	if (!lws_login_feed_current(vhd))
+	if (!__lws_login_feed_current(vhd))
 		return f->fail_closed ? "no current auth feed snapshot, and "
 					"auth-feed-fail-closed" : NULL;
 
@@ -2244,6 +2461,20 @@ lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 		return "grants changed";
 
 	return NULL;
+}
+
+/* the snapshot is judged by holding vhd->lock, the reason is a constant */
+
+static const char *
+lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
+{
+	const char *why;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	why = __lws_login_jwt_stale_why(vhd, ja);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	return why;
 }
 
 static int
@@ -2361,9 +2592,9 @@ lws_login_target_sane(const char *t)
  * nothing is.
  */
 static int
-auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
+__auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
 {
-	const lws_auth_feed_t *snap = lws_login_feed_current(vhd);
+	const lws_auth_feed_t *snap = __lws_login_feed_current(vhd);
 	int valid = 0;
 
 	if (!redirect_uri || !redirect_uri[0] || !snap)
@@ -2397,6 +2628,18 @@ auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
 		if (valid)
 			break;
 	} lws_end_foreach_dll(d);
+
+	return valid;
+}
+
+static int
+auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
+{
+	int valid;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	valid = __auth_verify_redirect_uri(vhd, redirect_uri);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 
 	return valid;
 }
@@ -2522,7 +2765,7 @@ lws_login_diag_jar(struct lws *wsi, struct vhd_login *vhd)
 			return;
 		}
 
-		if (lws_jwt_signed_validate(lws_get_context(wsi), &vhd->jwk,
+		if (lws_login_jwt_validate(vhd,
 			"ES256,ES384,ES512,RS256,RS384,RS512,HS256", jwt,
 			jwt_len, temp, sizeof(temp), out, &out_len)) {
 			lwsl_wsi_notice(wsi, "status probe: '%s' cookie #%d "
@@ -2712,6 +2955,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 
 		vhd->context = lws_get_context(wsi);
 		vhd->vhost = lws_get_vhost(wsi);
+		lws_pthread_mutex_init(&vhd->lock);
 
 		vhd->cookie_name = "auth_session";
 		vhd->service_name = "default-service";
@@ -2832,35 +3076,13 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 		 * whatever the auth feed says it is
 		 */
 		if (!lws_pvo_get_str(in, "jwt-jwk", &cp)) {
-			if (cp[0] == '{' || lws_jwk_load(&vhd->jwk, cp, NULL, NULL)) {
-				if (lws_jwk_import(&vhd->jwk, NULL, NULL, cp, strlen(cp))) {
-					lwsl_err("%s: failed to load/import JWK\n", __func__);
-					return -1;
-				}
-			}
-			vhd->jwk_pinned = 1;
+			if (lws_login_key_pin(vhd, cp))
+				return -1;
 		} else if (!vhd->feed.secret[0]) {
 			lwsl_err("%s: needs jwt-jwk, or auth-feed-secret to "
 				 "learn the key from the auth server\n",
 				 __func__);
 			return -1;
-		}
-
-		/*
-		 * We only ever verify tokens, never sign them, so a private
-		 * part in the key we were given is only a liability: whoever
-		 * can read it can mint any session for every vhost the auth
-		 * server serves.  Keep just the public half.
-		 */
-		if (vhd->jwk.private_key) {
-			lwsl_vhost_warn(vhd->vhost, "jwt-jwk carries the auth "
-					"server's private key, discarding it: "
-					"configure only the public key");
-			if (lws_login_jwk_drop_private(&vhd->jwk)) {
-				lwsl_err("%s: unable to reduce jwt-jwk to its "
-					 "public key\n", __func__);
-				return -1;
-			}
 		}
 
 		vhd->cookie_domain[0] = '\0';
@@ -2943,7 +3165,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 				lws_dll2_remove(d);
 				free(w);
 			} lws_end_foreach_dll_safe(d, d1);
-			lws_jwk_destroy(&vhd->jwk);
+			lws_login_key_put(vhd, &vhd->key);
 
 			lws_sul_cancel(&vhd->feed.sul);
 			if (vhd->feed.wsi) {
@@ -2958,6 +3180,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 			lwsac_free(&vhd->feed.ac);
 			lws_explicit_bzero(vhd->feed.secret,
 					   sizeof(vhd->feed.secret));
+			lws_pthread_mutex_destroy(&vhd->lock);
 		}
 		break;
 
@@ -2997,7 +3220,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!service_name)
 			service_name = "";
 
-		ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb);
+		ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb, NULL);
 		if (ja && (lws_login_jwt_expired(wsi, &ja) ||
 			   lws_login_jwt_stale(wsi, vhd, &ja)))
 			return 1; /* not a live session: unauthenticated */
@@ -3102,7 +3325,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 			}
 		}
 
-		ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb);
+		ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb, NULL);
 		/* an authentic but expired cookie is not a live session: this
 		 * is the gate that grants access, it must decide it here just
 		 * as the LWS_CALLBACK_HTTP path does */
@@ -3248,7 +3471,8 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 			return 0; /* Fall through to LWS_CALLBACK_HTTP_BODY */
 
 		if (!pss->ja)
-			pss->ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb);
+			pss->ja = lws_login_ja_create(wsi, vhd,
+					lws_login_jwt_auth_cb, &pss->ja_key);
 
 		if (pss->ja)
 			lws_login_jwt_expired(wsi, &pss->ja);
@@ -3719,10 +3943,15 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 
 								if (ps) {
 									/* what the gate saw, see ja_probe */
-									ps->ja_probe = pss->ja ? pss->ja :
-										lws_login_ja_create(wsi,
-											vhd, NULL);
-									pss->ja = NULL;
+									if (pss->ja) {
+										ps->ja_probe = pss->ja;
+										ps->ja_probe_key = pss->ja_key;
+										pss->ja = NULL;
+										pss->ja_key = NULL;
+									} else
+										ps->ja_probe = lws_login_ja_create(
+											wsi, vhd, NULL,
+											&ps->ja_probe_key);
 									lws_strncpy(ps->service_name,
 										    service_name,
 										    sizeof(ps->service_name));
@@ -3900,7 +4129,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 					size_t out_len = sizeof(out);
 
 					/* Ensure signature is authentic using broad algorithms. */
-					if (!lws_jwt_signed_validate(vhd->context, &vhd->jwk, "ES256,ES384,ES512,RS256,RS384,RS512",
+					if (!lws_login_jwt_validate(vhd, "ES256,ES384,ES512,RS256,RS384,RS512",
 								    token, strlen(token), temp, sizeof(temp), out, &out_len)) {
 						pss->silent_update_jwt = strdup(token);
 					}
@@ -4333,12 +4562,12 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 		 * Mirrors lib/sansio/http/server/interceptor.c.
 		 */
 		case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
-			lws_login_pss_reset(pss);
+			lws_login_pss_reset(vhd, pss);
 			break;
 
 		case LWS_CALLBACK_CLOSED_HTTP:
 		case LWS_CALLBACK_CLOSED:
-			lws_login_pss_reset(pss);
+			lws_login_pss_reset(vhd, pss);
 			if (vhd)
 				lws_login_pending_drop(vhd, wsi);
 			break;
