@@ -549,6 +549,9 @@ lws_spawn_piped_destroy(struct lws_spawn_piped **_lsp)
 	if (lsp->destroying)
 		return;
 
+	/* its stdwsi and timers are on info.tsi */
+	lws_service_assert_loop_thread(lsp->info.vh->context, lsp->info.tsi);
+
 	lsp->destroying = 1;
 
 	lws_dll2_remove(&lsp->dll);

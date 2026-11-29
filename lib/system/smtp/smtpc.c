@@ -671,6 +671,9 @@ lws_smtpc_destroy(struct lws_smtpc **ps)
 	if (!s || s->destroying || s->destroy_pending)
 		return;
 
+	/* its timer and connection are on tsi 0 */
+	lws_service_assert_loop_thread(s->cx, 0);
+
 	if (s->own) {
 		lwsl_cx_warn(s->cx, "a vhost's own client goes with the vhost");
 
@@ -778,6 +781,9 @@ lws_smtpc_queue(struct lws_smtpc *s, const lws_smtp_email_t *email,
 
 	if (!s || !smtpc_live(s) || lws_smtp_email_check(email))
 		return -1;
+
+	/* the queue is tsi 0's, with the client's timer and connection */
+	lws_service_assert_loop_thread(s->cx, 0);
 
 	if (lws_dll2_count(&s->queue) >= s->i.max_queue) {
 		lwsl_vhost_warn(s->vh, "mail queue full (%u)",

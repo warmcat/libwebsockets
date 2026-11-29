@@ -2137,6 +2137,14 @@ lws_spawn_piped_kill_child_process(struct lws_spawn_piped *lsp);
  * still there a few seconds later, so he cannot linger as a zombie or keep
  * running untracked.  (On Windows the child's job object is closed, which
  * ends him and his tree.)
+ *
+ * The spawn's stdwsi and timers are on the service thread info.tsi, and with
+ * LWS_MAX_SMP > 1, this must be called there, eg, from a callback of a wsi on
+ * that thread, or before or after the service threads run: their callbacks
+ * may be using the spawn on that thread meanwhile.  From another thread, get
+ * there first with lws_wsi_handoff() or a timer on info.tsi.  A vhost's
+ * PROTOCOL_DESTROY is fine, since nothing of the vhost's is left to call back
+ * by then.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_spawn_piped_destroy(struct lws_spawn_piped **lsp);

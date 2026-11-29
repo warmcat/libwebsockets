@@ -1295,6 +1295,9 @@ lws_log_ship_destroy(struct lws_log_ship **pls)
 	if (!ls)
 		return;
 
+	/* its timers and connection are on tsi 0 */
+	lws_service_assert_loop_thread(ls->cx, 0);
+
 	lws_sul_cancel(&ls->sul_pump);
 	lws_sul_cancel(&ls->sul_connect);
 	lws_sul_cancel(&ls->sul_until);

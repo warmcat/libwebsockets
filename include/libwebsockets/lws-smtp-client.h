@@ -53,7 +53,12 @@
  *    relay is back, or until a retry policy with a finite conceal_count is
  *    exhausted, when they are given up
  *
- * All of this is on the lws service thread: call the apis from there.
+ * All of this is on the lws service thread: call the apis from there.  With
+ * LWS_MAX_SMP > 1 that is the first service thread, tsi 0, where the client's
+ * timer and its connection are, eg, from an SMD callback or a timer on tsi 0.
+ * Its connection's callbacks may be using the client there meanwhile, so
+ * another thread must get there first, eg, with lws_wsi_handoff() or a timer
+ * on tsi 0.  The mail done callbacks are called there too.
  */
 ///@{
 

@@ -192,6 +192,12 @@ lws_log_ship_set_tagger(lws_log_ship_tagger_t tagger);
  *
  * Lines not yet stored by the ingestor are lost.  A raised log level goes back
  * to what it was.
+ *
+ * Lines may be logged on any thread, but the shipper's connection and timers
+ * are on the first service thread, tsi 0.  With LWS_MAX_SMP > 1, call this
+ * there, eg, from an SMD callback or a timer on tsi 0, or before or after the
+ * service threads run, since its connection's callbacks may be using it
+ * meanwhile.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_log_ship_destroy(struct lws_log_ship **pls);

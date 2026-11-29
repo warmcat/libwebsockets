@@ -41,6 +41,18 @@
 void
 lws_service_assert_loop_thread(struct lws_context *cx, int tsi)
 {
+#if LWS_MAX_SMP > 1
+	int self = lws_pthread_self_to_tsi(cx);
+
+	/*
+	 * On another of the context's service threads, while that one may be
+	 * servicing what this is about.  Off the service threads, eg, before
+	 * they start or after they stop, we can't tell.
+	 */
+	if (cx->count_threads > 1 && self >= 0 && self != tsi)
+		lwsl_cx_err(cx, "called on tsi %d, for tsi %d's", self, tsi);
+#endif
+
 	if (!cx->event_loop_ops->foreign_thread)
 		/* we can't judge it */
 		return;
