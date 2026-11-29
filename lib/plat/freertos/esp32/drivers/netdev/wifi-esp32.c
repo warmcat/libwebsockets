@@ -344,7 +344,8 @@ lws_esp32_route_set(struct lws_context *ctx, int if_idx,
 	int flags = LRR_MATCH_DST | LRR_IGNORE_PRI;
 	lws_route_t robj, *rou;
 
-	lws_pt_lock(pt, __func__);
+	/* the table is the context's, see route.c */
+	lws_context_lock(ctx, __func__); /* ------------------------- cx { */
 
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&ctx->routing_table)) {
@@ -356,7 +357,7 @@ lws_esp32_route_set(struct lws_context *ctx, int if_idx,
 		    (gw->sa4.sin_family ?
 			!lws_sa46_compare_ads(&rou->gateway, gw) :
 			!rou->gateway.sa4.sin_family)) {
-			lws_pt_unlock(pt);
+			lws_context_unlock(ctx); /* ----------------- } cx */
 
 			return 0;
 		}
@@ -374,7 +375,7 @@ lws_esp32_route_set(struct lws_context *ctx, int if_idx,
 
 	rou = lws_zalloc(sizeof(*rou), __func__);
 	if (!rou) {
-		lws_pt_unlock(pt);
+		lws_context_unlock(ctx); /* ------------------------- } cx */
 
 		return -1;
 	}
@@ -388,9 +389,10 @@ lws_esp32_route_set(struct lws_context *ctx, int if_idx,
 	rou->uidx = _lws_route_get_uidx(ctx);
 
 	lws_dll2_add_tail(&rou->list, &ctx->routing_table);
-	lws_pt_unlock(pt);
 
-	_lws_route_pt_close_unroutable(pt);
+	/* each pt's thread closes its own wsi that can't be routed now */
+	_lws_route_cull(ctx, 0);
+	lws_context_unlock(ctx); /* --------------------------------- } cx */
 
 	return 1;
 }
@@ -502,7 +504,7 @@ lws_esp32_sync_ip6(lws_netdev_instance_wifi_esp32_t *wnde32)
 
 	/* remove the routes for any addresses that went away */
 
-	lws_pt_lock(pt, __func__);
+	lws_context_lock(ctx, __func__); /* ------------------------- cx { */
 	do {
 		lws_route_t *stale = NULL;
 
@@ -530,7 +532,7 @@ lws_esp32_sync_ip6(lws_netdev_instance_wifi_esp32_t *wnde32)
 		robj.src = stale->src;
 		_lws_route_remove(pt, &robj, LRR_MATCH_SRC | LRR_IGNORE_PRI);
 	} while (1);
-	lws_pt_unlock(pt);
+	lws_context_unlock(ctx); /* --------------------------------- } cx */
 
 	/* add routes for any new ones and tell everyone about them */
 
@@ -653,9 +655,9 @@ lws_esp32_link_lost(lws_netdev_instance_wifi_esp32_t *wnde32, void *buf,
 	lws_sul_cancel(&wnde32->sul_link_stats);
 
 #if defined(LWS_WITH_ROUTING)
-	lws_pt_lock(pt, __func__);
+	lws_context_lock(ctx, __func__); /* ------------------------- cx { */
 	_lws_route_table_ifdown(pt, LWS_ESP32_IF_STA);
-	lws_pt_unlock(pt);
+	lws_context_unlock(ctx); /* --------------------------------- } cx */
 #endif
 }
 
@@ -1041,9 +1043,9 @@ lws_esp32_ap_route(lws_netdev_instance_wifi_esp32_t *wnde32, int up)
 	uint8_t len = 0;
 
 	if (!up) {
-		lws_pt_lock(pt, __func__);
+		lws_context_lock(ctx, __func__); /* ----------------- cx { */
 		_lws_route_table_ifdown(pt, LWS_ESP32_IF_AP);
-		lws_pt_unlock(pt);
+		lws_context_unlock(ctx); /* ------------------------- } cx */
 
 		return;
 	}
