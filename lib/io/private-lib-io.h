@@ -285,6 +285,9 @@ int
 _lws_route_pt_close_unroutable(struct lws_context_per_thread *pt);
 
 void
+_lws_route_cull(struct lws_context *cx, lws_route_uidx_t uidx);
+
+void
 _lws_routing_entry_dump(struct lws_context *cx, lws_route_t *rou);
 
 void

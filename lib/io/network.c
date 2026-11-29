@@ -1197,10 +1197,14 @@ lws_io_set_peer(struct lws *wsi, const lws_sockaddr46 *sa46)
 	{
 		struct lws_context_per_thread *pt =
 				&wsi->a.context->pt[(int)wsi->tsi];
-		lws_route_t *er = _lws_route_est_outgoing(pt, &wsi->io->pstack[0].sa46);
+		lws_route_t *er;
 
+		/* the table is the context's, see lws_sort_dns() */
+		lws_context_lock(wsi->a.context, __func__); /* ---- cx { */
+		er = _lws_route_est_outgoing(pt, &wsi->io->pstack[0].sa46);
 		if (er)
 			wsi->io->peer_route_uidx = er->uidx;
+		lws_context_unlock(wsi->a.context); /* ------------ } cx */
 	}
 #endif
 }

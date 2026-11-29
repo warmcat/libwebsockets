@@ -211,7 +211,7 @@ _lws_route_remove(struct lws_context_per_thread *pt, lws_route_t *robj, int flag
 			 * _lws_route_pt_close_route_users() takes as "nothing
 			 * to do"... so we must pass the matched route's uidx.
 			 */
-			_lws_route_pt_close_route_users(pt, rou->uidx);
+			_lws_route_cull(pt->context, rou->uidx);
 			lws_dll2_remove(&rou->list);
 			lws_free(rou);
 		}
@@ -251,7 +251,7 @@ _lws_route_table_ifdown(struct lws_context_per_thread *pt, int idx)
 			 * estimated to be routed via this must be closed
 			 * before we lose the uidx that identifies it
 			 */
-			_lws_route_pt_close_route_users(pt, rou->uidx);
+			_lws_route_cull(pt->context, rou->uidx);
 			lws_dll2_remove(&rou->list);
 			lws_free(rou);
 		}
@@ -562,6 +562,71 @@ _lws_route_pt_close_route_users(struct lws_context_per_thread *pt,
 	}
 
 	return 0;
+}
+
+/*
+ * Only a wsi's own thread may close it, and each pt's fds are only for its own
+ * thread to look through, so each pt culls its own wsi.
+ */
+
+static void
+_lws_route_cull_pt(struct lws_context_per_thread *pt, lws_route_uidx_t uidx)
+{
+	lws_pt_lock(pt, __func__); /* -------------------------------- pt { */
+	if (uidx)
+		_lws_route_pt_close_route_users(pt, uidx);
+	else
+		_lws_route_pt_close_unroutable(pt);
+	lws_pt_unlock(pt); /* ---------------------------------------- } pt */
+}
+
+#if LWS_MAX_SMP > 1
+/* on the pt's own thread, under the context lock */
+
+static void
+_lws_route_cull_handoff_cb(struct lws_context_per_thread *pt, struct lws *wsi,
+			   void *buf, size_t len)
+{
+	lws_route_uidx_t uidx;
+
+	(void)wsi;
+
+	if (len != sizeof(uidx))
+		return;
+
+	memcpy(&uidx, buf, sizeof(uidx));
+	_lws_route_cull_pt(pt, uidx);
+}
+#endif
+
+/*
+ * Close the wsi using the route uidx, or with uidx 0, every wsi that can't be
+ * routed any more, on every pt.  The table is the context's, so this is
+ * called holding the context lock, which the other pts' threads also hold
+ * when they do it, a little later.
+ */
+
+void
+_lws_route_cull(struct lws_context *cx, lws_route_uidx_t uidx)
+{
+	int n, me = lws_pthread_self_to_tsi(cx);
+
+	lws_context_assert_lock_held(cx);
+
+	for (n = 0; n < cx->count_threads; n++) {
+#if LWS_MAX_SMP > 1
+		if (n != me) {
+			if (lws_pt_handoff(&cx->pt[n], NULL, NULL,
+					   _lws_route_cull_handoff_cb, NULL,
+					   &uidx, sizeof(uidx)))
+				lwsl_cx_warn(cx, "unable to cull pt %d", n);
+			continue;
+		}
+#else
+		(void)me;
+#endif
+		_lws_route_cull_pt(&cx->pt[n], uidx);
+	}
 }
 
 #if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_ROUTING)

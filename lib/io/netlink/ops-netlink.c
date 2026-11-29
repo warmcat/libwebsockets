@@ -390,9 +390,9 @@ lws_netlink_rx(struct lws_context_per_thread *pt, struct nlmsghdr *h,
 				 */
 				lwsl_cx_netlink(cx, "NEWLINK: ifdown %d",
 						ifi->ifi_index);
-				lws_pt_lock(pt, __func__);
+				lws_context_lock(cx, __func__); /* cx { */
 				_lws_route_table_ifdown(pt, ifi->ifi_index);
-				lws_pt_unlock(pt);
+				lws_context_unlock(cx); /* ------- } cx */
 			}
 			continue; /* ie, not break, no second half */
 
@@ -530,9 +530,9 @@ lws_netlink_rx(struct lws_context_per_thread *pt, struct nlmsghdr *h,
 					break;
 				}
 			}
-			lws_pt_lock(pt, __func__);
-			_lws_route_pt_close_unroutable(pt);
-			lws_pt_unlock(pt);
+			lws_context_lock(cx, __func__); /* --------- cx { */
+			_lws_route_cull(cx, 0);
+			lws_context_unlock(cx); /* ----------------- } cx */
 			continue;
 
 		case NLMSG_DONE:
@@ -725,9 +725,9 @@ second_half:
 			 */
 			lwsl_cx_netlink(cx, "DELROUTE: table %u, if_idx %d",
 					(unsigned int)robj.table, robj.if_idx);
-			lws_pt_lock(pt, __func__);
+			lws_context_lock(cx, __func__); /* --------- cx { */
 			_lws_route_remove(pt, &robj, LRR_SAME_ROUTE);
-			lws_pt_unlock(pt);
+			lws_context_unlock(cx); /* ----------------- } cx */
 			goto inform_l;
 
 		case RTM_NEWROUTE:
@@ -773,12 +773,15 @@ second_half:
 			}
 			*rou = robj;
 
-			// 2. Remove duplicates and add route (both under a lock).
-			lws_pt_lock(pt, __func__);
+			/*
+			 * 2. Remove duplicates and add route, under the context
+			 * lock, since the table is the context's
+			 */
+			lws_context_lock(cx, __func__); /* --------- cx { */
 
 			if (_lws_route_find_same(pt, &robj)) {
 				/* nothing changed, leave its wsi alone */
-				lws_pt_unlock(pt);
+				lws_context_unlock(cx); /* --------- } cx */
 				lws_free(rou);
 				lwsl_cx_netlink(cx, "NEWROUTE: already have it");
 				break;
@@ -808,16 +811,16 @@ second_half:
 			/* add route to linked-list */
 			rou->uidx = _lws_route_get_uidx(cx);
 			lws_dll2_add_tail(&rou->list, &cx->routing_table);
-			lws_pt_unlock(pt);
 
 			lwsl_cx_netlink_debug(cx, "route list size %u",
 				(unsigned int)lws_dll2_count(&cx->routing_table));
 
 			/*
-			 * 3. Close anyything we cant reach anymore due to the removal.
-			 *    (don't need to or want to do this under lock)
+			 * 3. Close anything we can't reach any more due to the
+			 * removal
 			 */
-			_lws_route_pt_close_unroutable(pt);
+			_lws_route_cull(cx, 0);
+			lws_context_unlock(cx); /* ----------------- } cx */
 
 inform_l:
 #if defined(_DEBUG)
@@ -842,12 +845,12 @@ inform_l:
 #if defined(_DEBUG)
 			_lws_routing_entry_dump(cx, &robj);
 #endif
-			lws_pt_lock(pt, __func__);
+			lws_context_lock(cx, __func__); /* --------- cx { */
 			removed = lws_dll2_count(&cx->routing_table);
 			_lws_route_remove(pt, &robj, LRR_MATCH_SRC | LRR_IGNORE_PRI);
 			removed -= lws_dll2_count(&cx->routing_table);
-			lws_pt_unlock(pt);
-			_lws_route_pt_close_unroutable(pt);
+			_lws_route_cull(cx, 0);
+			lws_context_unlock(cx); /* ----------------- } cx */
 			if (removed > 0)
 				goto inform_l;
 			break;

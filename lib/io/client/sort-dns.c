@@ -594,8 +594,8 @@ lws_sort_dns_dump(struct lws *wsi)
 
 #endif
 
-int
-lws_sort_dns(struct lws *wsi, const struct addrinfo *result)
+static int
+_lws_sort_dns(struct lws *wsi, const struct addrinfo *result)
 {
 #if defined(LWS_WITH_ROUTING)
 	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
@@ -851,4 +851,20 @@ next:
 #endif
 
 	return !lws_dll2_count(&wsi->io->dns_sorted_list);
+}
+
+int
+lws_sort_dns(struct lws *wsi, const struct addrinfo *result)
+{
+	int n;
+
+	/*
+	 * The routing table is the context's, changed by netlink on pt 0 under
+	 * the context lock while we may be on another pt
+	 */
+	lws_context_lock(wsi->a.context, __func__); /* ------------ cx { */
+	n = _lws_sort_dns(wsi, result);
+	lws_context_unlock(wsi->a.context); /* -------------------- } cx */
+
+	return n;
 }
