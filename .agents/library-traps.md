@@ -43,16 +43,22 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    so a test of an early failure must not wait for CONNECTION_ERROR (a later
    one, eg an async NXDOMAIN, does get it).  To survey a class of unlocked list changes across
    the whole suite, log them with `dladdr` offsets and resolve with
-   `addr2line` (B109).  Hand work to another pt's thread with
-   `lws_pthread_self_to_tsi()` plus `lws_plat_pipe_signal()`;
-   api-test-async-dns-smp is the red/green
-   pattern.  For a deterministic red on an SMP timer bug, assert in the
+   `addr2line` (B109).  Hand work about a wsi to the thread servicing it
+   with `lws_wsi_handoff()` (public) or `lws_pt_handoff()` (internal, runs
+   under cx, has a drop cb for purged items, can be about a vhost instead):
+   `lib/core-net/handoff.c`, a per-pt list under a leaf `handoff_lock`,
+   woken by the pt's event pipe and drained in its POLLIN handler, purged
+   when the wsi starts to close, is freed, or its vhost starts to go.  The
+   caller still has to keep the wsi alive across the call (user mutex that
+   CLOSED takes; the leaf lock makes that legal).  api-test-wsi-handoff and
+   api-test-async-dns-smp are the red/green patterns.  For a deterministic red on an SMP timer bug, assert in the
    timer callback (debug only) that `lws_pthread_self_to_tsi(cx)` is the
    owning wsi's tsi: 3/3 aborts where ASan alone saw nothing (G-536).
    Vhost locks are not checked (G-543): a vhost lock then a pt lock is
    only safe because every such path holds the context lock first, and
-   nothing asserts that.  A sul scheduled onto pt 0 from another thread
-   does not wake pt 0, so it can fire late.
+   nothing asserts that.  Scheduling a sul onto another pt's list wakes
+   that pt if the sul became its earliest deadline
+   (`__lws_sul_insert_pt()`).
    A vhost's QUIC listeners are kept on one thread (G-544), and
    connection reuse only matches the asking thread (G-545).
    Lifecycle tags take the context lock since G-549 (142330c70).  Sul
@@ -61,14 +67,25 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    path hides the race.  The small fd lookup table (`fd_limit_per_thread`
    below the process limit) is per thread since G-635 (db0599864);
    api-test-async-dns-smp-fd-limit covers it (keep fd_limit x threads under
-   the process fd limit, or lws silently uses the fd-indexed table).  The
-   Windows fd hash table still has the same race (G-641).
+   the process fd limit, or lws silently uses the fd-indexed table).
+   `wsi_from_fd()` only searches the calling thread's slots there, since
+   it dereferences each wsi; code working on another pt's table (destroy,
+   route cull, dumps) uses `wsi_from_fd_tsi()` / `delete_from_fd_tsi()` with
+   that pt's tid, under its lock.  The Windows fd hash table still has the
+   same race (G-641).
+   An accepted fd goes on the idlest pt, but is adopted by that pt's own
+   thread: the listener hands it over (`lws_accept_handoff()` in
+   ops-listen.c), so ADOPT / ESTABLISHED run on the owner.  A no-parent
+   adopt with tsi -1 from a service thread stays on that thread if it has
+   room (`lws_create_new_server_wsi()`), and a client connect always goes
+   on the calling service thread, so a plugin's onward connections are on
+   its own pt by default.
    `lws_protocol_init()` is serialised under the context lock (G-542).
    `lws_client_connect_via_info()` asserts in SMP when called
    from a non-service thread.
    Even with SMP=1, two contexts serviced on two threads share the
-   process-wide `log_cx` refcount and the `alloc.c` `allocated` counter,
-   which are unlocked there (G-670).  Context destroy closes the pt event
+   process-wide `log_cx` refcount (unlocked there, G-670) and the
+   `alloc.c` `allocated` counter (relaxed atomics since #3698).  Context destroy closes the pt event
    pipes before PROTOCOL_DESTROY, so a producer thread joined in
    PROTOCOL_DESTROY can still call `lws_cancel_service()` on a closed (or
    reused) fd (G-674): stop producers before destroy.
@@ -78,15 +95,26 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    A thread-ownership fix needs an inventory of every public entry point,
    setters included.
    `lws_set_timeout()` / `_us()` may be used on another pt's wsi since
-   16208fae8 (all under the pt lock, `close_decided` a byte, owner woken);
-   most other wsi apis may not: a bitfield store from a foreign thread
-   races the owner's unlocked writes of the neighbouring bits (#3698).
-   Async-dns resolver sockets are per pt since 2e6c7c891, so a lookup only
-   touches its own pt's wsi.  A clang `-fsanitize=thread` DEBUG
-   `LWS_MAX_SMP=4` build of api-test-async-dns-smp shows these cross-pt
-   races, among ~40 pre-existing reports per run (alloc counter,
-   `lws_pt_now`, lock-debug reads, listener adoption onto another pt's fd
-   table): compare report families before and after, not totals.
+   16208fae8 (all under the pt lock, `close_decided` a byte, the sul insert
+   wakes the owner); from another thread `LWS_TO_KILL_SYNC` acts as
+   `LWS_TO_KILL_ASYNC`.  Most other wsi apis may not: a bitfield store from
+   a foreign thread races the owner's unlocked writes of the neighbouring
+   bits (#3698).  The same goes for the cx and pt: their flags written at
+   runtime are `uint8_t`, and only flags set while the context is created
+   stay bitfields; keep it that way when adding one.  A `pthread_t` read by
+   other threads (lock owner, `pt->self`) goes through `lws_pthread_t_get()`
+   / `_set()`.  Async-dns resolver sockets are per pt since 2e6c7c891, so a
+   lookup only touches its own pt's wsi.  TSan: clang `-fsanitize=thread`
+   DEBUG `LWS_MAX_SMP=4 LWS_WITH_SSL=0`, run with
+   `TSAN_OPTIONS=suppressions=contrib/tsan.supp` (absolute path); then
+   api-test-async-dns-smp (default, `--fd-limit-per-thread 256`, `--stall`)
+   and api-test-wsi-handoff report nothing.  The suppressions only cover
+   pt<->pt and SMD<->pt cycles that the context lock gates, which TSan
+   can't see; the debug lock checks assert that gate instead.
+   SMD's `lock_peers` / `lock_messages` come after cx: delivery holds cx
+   and `lock_peers` while its callbacks take pt locks, so code holding a
+   pt lock without cx must not send, register or unregister
+   (`lws_lock_order_check_gated()` asserts it in debug).
    `lws_set_timeout()` takes the context lock and `LWS_CALLBACK_CLOSED`
    runs with the cx and pt locks held: a protocol mutex that CLOSED takes
    must never be held while calling `lws_set_timeout()` (or any lws api),
