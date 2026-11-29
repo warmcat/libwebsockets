@@ -1151,6 +1151,9 @@ lws_create_context(const struct lws_context_creation_info *info)
 	 */
 	context->metrics_policies = info->metrics_policies;
 	context->metrics_prefix = info->metrics_prefix;
+#if defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+	lws_mutex_refcount_init(&context->mr_metrics);
+#endif
 
 	context->mt_service = lws_metric_create(context,
 					LWSMTFL_REPORT_DUTY_WALLCLOCK_US |
@@ -3358,6 +3361,9 @@ next_l:
 
 #if defined(LWS_WITH_SYS_METRICS) && defined(LWS_WITH_NETWORK)
 		lws_metrics_destroy(context);
+#if LWS_MAX_SMP > 1
+		lws_mutex_refcount_destroy(&context->mr_metrics);
+#endif
 #endif
 
 		free(context->external_baggage_free_on_destroy);

@@ -39,6 +39,17 @@
  * These are provided like this to maximize flexibility in being able to add
  * openmetrics serving, proxying, or client->proxy to existing lws code.
  *
+ * With LWS_MAX_SMP > 1, the scraper's connection at 2) and the client's at 3)
+ * that it is proxied to may be on different service threads, and only a
+ * connection's own thread may use lws apis on it.  The two halves' lists,
+ * their partner pointers, and what one half's connection reads or frees of
+ * the other's are under om_proxy_lock.  Whatever one wants done to the other
+ * (ask for writeable, start the response, close) is handed to its own thread
+ * with lws_wsi_handoff(), holding the lock, which keeps the other from being
+ * freed meanwhile, since its close takes the lock to leave the list.  No other
+ * lws api is called holding it: a connection's close holds lws locks while it
+ * waits for ours.
+ *
  * Openmetrics supports a "metric" at the top of its report that describes the
  * source aka "target metadata".
  *
@@ -120,8 +131,31 @@ struct pss {
 	size_t			tot;	/* content-length computation */
 	struct lws		*wsi;
 
+	uint8_t			trigger; /* under om_proxy_lock: the scraper side
+					  * wants us to ask the client to dump */
 	uint8_t			greet:1; /* set if client needs to send proxy path */
-	uint8_t			trigger:1; /* we want to ask the client to dump */
+};
+
+#if LWS_MAX_SMP > 1
+/* every proxy's halves: they are only ever briefly held */
+static pthread_mutex_t om_proxy_lock = PTHREAD_MUTEX_INITIALIZER;
+#define om_lock()	pthread_mutex_lock(&om_proxy_lock)
+#define om_unlock()	pthread_mutex_unlock(&om_proxy_lock)
+#else
+#define om_lock()
+#define om_unlock()
+#endif
+
+/* what one half of the proxy hands to the other's connection to do */
+enum om_op {
+	OM_OP_TRIGGER,	/* client side: ask the client for its dump */
+	OM_OP_ISSUE,	/* scraper side: the dump is here, send it */
+	OM_OP_CLOSE,	/* scraper side: the client went */
+};
+
+struct om_handoff {
+	size_t			tot;	/* OM_OP_ISSUE: content-length */
+	uint8_t			op;
 };
 
 #if defined(LWS_WITH_CLIENT)
@@ -669,6 +703,7 @@ callback_lws_openmetrics_export(struct lws *wsi,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
+/* call holding om_proxy_lock */
 static struct pss *
 omc_lws_om_get_other_side_pss_client(struct vhd *vhd, struct pss *pss)
 {
@@ -699,6 +734,105 @@ omc_lws_om_get_other_side_pss_client(struct vhd *vhd, struct pss *pss)
 	return NULL;
 }
 
+/*
+ * Both halves look for their partner vhd when they are instantiated, since
+ * either may be first, and forget it when they go
+ */
+static void
+omc_lws_om_bind(struct vhd *vhd, struct vhd *partner)
+{
+	om_lock(); /* +++++++++++++++++++++++++++++++++++++++++++++ om lock */
+	vhd->bind_partner_vhd = partner;
+	if (partner)
+		partner->bind_partner_vhd = vhd;
+	om_unlock(); /* --------------------------------------------- om lock */
+}
+
+static void
+omc_lws_om_unbind(struct vhd *vhd)
+{
+	om_lock(); /* +++++++++++++++++++++++++++++++++++++++++++++ om lock */
+	if (vhd->bind_partner_vhd) {
+		vhd->bind_partner_vhd->bind_partner_vhd = NULL;
+		vhd->bind_partner_vhd = NULL;
+	}
+	om_unlock(); /* --------------------------------------------- om lock */
+}
+
+/*
+ * On the connection's own thread: do what the other half's connection asked
+ * for.  It is only called while the connection is up.
+ */
+static void
+omc_lws_om_op_cb(struct lws *wsi, void *buf, size_t len)
+{
+	unsigned char hb[LWS_PRE + 512], *start = hb + LWS_PRE, *p = start,
+		      *end = hb + sizeof(hb) - 1;
+	struct vhd *vhd = (struct vhd *)lws_protocol_vh_priv_get(
+				lws_get_vhost(wsi), lws_get_protocol(wsi));
+	struct pss *pss = (struct pss *)lws_wsi_user(wsi), *partner_pss;
+	struct om_handoff h;
+	int have;
+
+	if (len != sizeof(h) || !pss)
+		return;
+	memcpy(&h, buf, sizeof(h));
+
+	switch (h.op) {
+	case OM_OP_TRIGGER:
+		/* it set our trigger, under the lock */
+		lws_callback_on_writable(wsi);
+		break;
+
+	case OM_OP_CLOSE:
+		lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+		break;
+
+	case OM_OP_ISSUE:
+		/* we walk the client's dump, if it is still there */
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+		partner_pss = omc_lws_om_get_other_side_pss_client(vhd, pss);
+		if (partner_pss && partner_pss->ac) {
+			pss->walk = partner_pss->ac;
+			pss->ac_head = partner_pss->ac;
+		}
+		have = !!pss->walk;
+		om_unlock(); /* ------------------------------------- om lock */
+
+		if (!have ||
+		    lws_add_http_common_headers(wsi, HTTP_STATUS_OK,
+						"application/openmetrics-text; "
+						"version=1.0.0; charset=utf-8",
+						h.tot, &p, end) ||
+		    lws_finalize_write_http_header(wsi, start, &p, end)) {
+			lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+			break;
+		}
+
+		lws_callback_on_writable(wsi);
+		break;
+	}
+}
+
+/* call holding om_proxy_lock, which keeps pss from being freed meanwhile */
+static int
+__omc_lws_om_hand(struct pss *pss, enum om_op op, size_t tot)
+{
+	struct om_handoff h;
+
+	memset(&h, 0, sizeof(h));
+	h.op = (uint8_t)op;
+	h.tot = tot;
+
+	if (!lws_wsi_handoff(pss->wsi, omc_lws_om_op_cb, &h, sizeof(h)))
+		return 0;
+
+	lwsl_warn("%s: unable to hand op %d to %s\n", __func__, (int)op,
+		  lws_wsi_tag(pss->wsi));
+
+	return 1;
+}
+
 /* 2) "lws-openmetrics-prox-agg": http server export via proxy to connected clients */
 
 static int
@@ -712,7 +846,9 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 				lws_get_vhost(wsi), lws_get_protocol(wsi));
 	struct lws_context *cx = lws_get_context(wsi);
 	struct pss *pss = (struct pss *)user, *partner_pss;
+	struct vhd *partner;
 	unsigned int m, wm;
+	int done;
 
 	switch (reason) {
 
@@ -755,14 +891,14 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 			 * what their partner vhd is
 			 */
 			lws_strncpy(vhd->sanity, "isagg", sizeof(vhd->sanity));
-			vhd->bind_partner_vhd = lws_vhd_find_by_pvo(cx,
+			partner = lws_vhd_find_by_pvo(cx,
 						"lws-openmetrics-prox-server",
 						"proxy-side-bind-name",
 						vhd->proxy_side_bind_name);
-			if (vhd->bind_partner_vhd) {
-				assert(!strcmp(vhd->bind_partner_vhd->sanity, "isws"));
+			if (partner) {
+				assert(!strcmp(partner->sanity, "isws"));
 				lwsl_notice("%s: proxy binding OK\n", __func__);
-				vhd->bind_partner_vhd->bind_partner_vhd = vhd;
+				omc_lws_om_bind(vhd, partner);
 			}
 		} else {
 			if (in)
@@ -781,10 +917,7 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 		 * half of the proxy outlives us it must not keep walking our
 		 * clients list
 		 */
-		if (vhd->bind_partner_vhd) {
-			vhd->bind_partner_vhd->bind_partner_vhd = NULL;
-			vhd->bind_partner_vhd = NULL;
-		}
+		omc_lws_om_unbind(vhd);
 		break;
 
 	case LWS_CALLBACK_HTTP:
@@ -794,34 +927,40 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 		 * we need to match what it wants to
 		 */
 
-		if (!vhd || !vhd->bind_partner_vhd || !in)
+		if (!vhd || !in)
 			return 0;
+
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+
+		if (!vhd->bind_partner_vhd || lws_dll2_owner(&pss->list)) {
+			if (lws_dll2_owner(&pss->list))
+				lwsl_warn("%s: double HTTP?\n", __func__);
+			goto agg_unlock;
+		}
 
 		lws_strnncpy(pss->proxy_path, (const char *)in, len,
 			     sizeof(pss->proxy_path));
-
-		if (lws_dll2_owner(&pss->list)) {
-			lwsl_warn("%s: double HTTP?\n", __func__);
-			return 0;
-		}
-
 		pss->wsi = wsi;
 
 		lws_start_foreach_dll(struct lws_dll2 *, d,
 				      lws_dll2_get_head(&vhd->bind_partner_vhd->clients)) {
 			struct pss *apss = lws_container_of(d, struct pss, list);
 
-			if (!strcmp((const char *)in, apss->proxy_path)) {
+			if (!strcmp(pss->proxy_path, apss->proxy_path)) {
+				/* he's on his own thread */
 				apss->trigger = 1;
-				lws_callback_on_writable(apss->wsi);
+				__omc_lws_om_hand(apss, OM_OP_TRIGGER, 0);
 
 				/* let's add him on the http server vhd list */
 
 				lws_dll2_add_tail(&pss->list, &vhd->clients);
-				return 0;
+				break;
 			}
 
 		} lws_end_foreach_dll(d);
+
+agg_unlock:
+		om_unlock(); /* ------------------------------------- om lock */
 
 		return 0;
 
@@ -829,22 +968,33 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 	case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
 		if (!pss)
 			break;
-		lwsac_free(&pss->ac);
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+		lws_dll2_remove(&pss->list);
 		pss->walk = NULL;
 		pss->ac_head = NULL;
-		lws_dll2_remove(&pss->list);
+		om_unlock(); /* ------------------------------------- om lock */
+		lwsac_free(&pss->ac);
 		break;
 
 	case LWS_CALLBACK_HTTP_WRITEABLE:
 
-		if (!pss->walk)
+		/*
+		 * We copy out of the client side's dump, which it frees under
+		 * the lock, and only write after we let go of it
+		 */
+
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+
+		if (!pss->walk) {
+			om_unlock(); /* ----------------------------- om lock */
 			return 0;
+		}
 
 		/* locate the wss side if it's still around */
 
 		partner_pss = omc_lws_om_get_other_side_pss_client(vhd, pss);
 		if (!partner_pss)
-			return -1;
+			goto agg_bail;
 
 		do {
 			/*
@@ -859,7 +1009,7 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 			/* coverity */
 			if (m > lwsac_get_tail_pos(pss->walk) -
 				lwsac_sizeof(pss->walk == pss->ac_head))
-				return -1;
+				goto agg_bail;
 
 			if (lws_ptr_diff_size_t(end, p) < m)
 				break;
@@ -872,28 +1022,41 @@ callback_lws_openmetrics_prox_agg(struct lws *wsi,
 
 		if (!lws_ptr_diff_size_t(p, start)) {
 			lwsl_err("%s: stuck\n", __func__);
-			return -1;
+			goto agg_bail;
 		}
 
-		wm = pss->walk ? LWS_WRITE_HTTP : LWS_WRITE_HTTP_FINAL;
-
-		if (lws_write(wsi, start, lws_ptr_diff_size_t(p, start),
-			      (enum lws_write_protocol)wm) < 0)
-			return 1;
-
-		if (!pss->walk) {
-			lwsl_info("%s: whole msg proxied to scraper\n", __func__);
+		done = !pss->walk;
+		if (done) {
+			/* we have it all: the client side's dump is done with */
 			lws_dll2_remove(&pss->list);
 			partner_pss->walk = NULL;
 			partner_pss->ac_head = NULL;
 			lwsac_free(&partner_pss->ac);
 			pss->ac_head = NULL;
+		}
+
+		om_unlock(); /* ------------------------------------- om lock */
+
+		wm = done ? LWS_WRITE_HTTP_FINAL : LWS_WRITE_HTTP;
+
+		if (lws_write(wsi, start, lws_ptr_diff_size_t(p, start),
+			      (enum lws_write_protocol)wm) < 0)
+			return 1;
+
+		if (done) {
+			lwsl_info("%s: whole msg proxied to scraper\n", __func__);
 //			if (lws_http_transaction_completed(wsi))
 			return -1;
-		} else
-			lws_callback_on_writable(wsi);
+		}
+
+		lws_callback_on_writable(wsi);
 
 		return 0;
+
+agg_bail:
+		om_unlock(); /* ------------------------------------- om lock */
+
+		return -1;
 
 	default:
 		break;
@@ -910,12 +1073,13 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 				     enum lws_callback_reasons reason,
 				     void *user, void *in, size_t len)
 {
-	unsigned char buf[1224], *start = buf + LWS_PRE, *p = start,
-		      *end = buf + sizeof(buf) - 1;
+	unsigned char buf[LWS_PRE + 8], *start = buf + LWS_PRE;
 	struct vhd *vhd = (struct vhd *)lws_protocol_vh_priv_get(
 				lws_get_vhost(wsi), lws_get_protocol(wsi));
 	struct lws_context *cx = lws_get_context(wsi);
 	struct pss *pss = (struct pss *)user, *partner_pss;
+	struct vhd *partner;
+	int trig;
 
 	switch (reason) {
 
@@ -960,14 +1124,14 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 			 * what their partner vhd is
 			 */
 			lws_strncpy(vhd->sanity, "isws", sizeof(vhd->sanity));
-			vhd->bind_partner_vhd = lws_vhd_find_by_pvo(cx,
+			partner = lws_vhd_find_by_pvo(cx,
 						"lws-openmetrics-prox-agg",
 						"proxy-side-bind-name",
 						vhd->proxy_side_bind_name);
-			if (vhd->bind_partner_vhd) {
-				assert(!strcmp(vhd->bind_partner_vhd->sanity, "isagg"));
+			if (partner) {
+				assert(!strcmp(partner->sanity, "isagg"));
 				lwsl_notice("%s: proxy binding OK\n", __func__);
-				vhd->bind_partner_vhd->bind_partner_vhd = vhd;
+				omc_lws_om_bind(vhd, partner);
 			}
 		} else {
 			if (in)
@@ -985,10 +1149,7 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 		 * half of the proxy outlives us it must not keep walking our
 		 * clients list
 		 */
-		if (vhd->bind_partner_vhd) {
-			vhd->bind_partner_vhd->bind_partner_vhd = NULL;
-			vhd->bind_partner_vhd = NULL;
-		}
+		omc_lws_om_unbind(vhd);
 		break;
 
 	case LWS_CALLBACK_ESTABLISHED:
@@ -1014,6 +1175,8 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 		if (!pss)
 			break;
 
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+
 		lws_dll2_remove(&pss->list);
 		if (vhd)
 			lwsl_warn("%s: client %s left (%u)\n", __func__,
@@ -1028,12 +1191,14 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 		if (partner_pss) {
 			partner_pss->walk = NULL;
 			partner_pss->ac_head = NULL;
-			lws_wsi_close(partner_pss->wsi, LWS_TO_KILL_ASYNC);
+			__omc_lws_om_hand(partner_pss, OM_OP_CLOSE, 0);
 		}
 
 		lwsac_free(&pss->ac);
 		pss->walk = NULL;
 		pss->ac_head = NULL;
+
+		om_unlock(); /* ------------------------------------- om lock */
 		break;
 
 	case LWS_CALLBACK_RECEIVE:
@@ -1060,12 +1225,14 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 			 * forge another device's metrics.
 			 */
 
+			om_lock(); /* +++++++++++++++++++++++++++++ om lock */
 			lws_start_foreach_dll(struct lws_dll2 *, d,
 					      lws_dll2_get_head(&vhd->clients)) {
 				struct pss *apss = lws_container_of(d,
 							struct pss, list);
 
 				if (!strcmp(pss->proxy_path, apss->proxy_path)) {
+					om_unlock(); /* ------------- om lock */
 					lwsl_warn("%s: greet '%s' already "
 						  "taken\n", __func__,
 						  pss->proxy_path);
@@ -1074,21 +1241,26 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 				}
 			} lws_end_foreach_dll(d);
 
-			lws_validity_confirmed(wsi);
-			lwsl_notice("%s: received greet '%s'\n", __func__,
-				    pss->proxy_path);
 			/*
 			 * we need to add his pss to our list of configured,
 			 * live, joined clients
 			 */
 			lws_dll2_add_tail(&pss->list, &vhd->clients);
+			om_unlock(); /* ----------------------------- om lock */
+
+			lws_validity_confirmed(wsi);
+			lwsl_notice("%s: received greet '%s'\n", __func__,
+				    pss->proxy_path);
 			return 0;
 		}
 
 		/*
 		 * He's sending us his results... let's collect chunks into the
-		 * pss lwsac before worrying about anything else
+		 * pss lwsac before worrying about anything else.  The scraper
+		 * side reads and frees it, under the lock.
 		 */
+
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
 
 		if (lws_is_first_fragment(wsi)) {
 			struct pss *ppss;
@@ -1133,6 +1305,7 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 
 			if (lwsac_total_alloc(pss->ac) + lwsac_sizeof(!pss->ac) +
 					LWS_PRE + 2 + len > OM_MAX_DUMP_SIZE) {
+				om_unlock(); /* --------------------- om lock */
 				lwsl_warn("%s: client '%s' exceeded dump cap\n",
 					  __func__, pss->proxy_path);
 
@@ -1142,14 +1315,13 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 			if (lws_metrics_om_ac_stash(pss, (const char *)in, len)) {
 				pss->walk = NULL;
 				pss->ac_head = NULL;
+				om_unlock(); /* --------------------- om lock */
 
 				return -1;
 			}
 		}
 
 		if (lws_is_final_fragment(wsi)) {
-			struct pss *partner_pss;
-
 			lwsl_info("%s: ws side received complete msg\n",
 					__func__);
 
@@ -1158,42 +1330,35 @@ callback_lws_openmetrics_prox_server(struct lws *wsi,
 			pss->ac_head = pss->ac;
 			partner_pss = omc_lws_om_get_other_side_pss_client(vhd, pss);
 			if (!partner_pss) {
+				om_unlock(); /* --------------------- om lock */
 				lwsl_notice("%s: no partner A\n", __func__);
 				return -1;
 			}
 
-			/* indicate to scraper side we want to issue now */
+			/*
+			 * indicate to scraper side we want to issue now: it
+			 * starts its response on its own thread
+			 */
 
-			p = start;
-			if (lws_add_http_common_headers(partner_pss->wsi, HTTP_STATUS_OK,
-							"application/openmetrics-text; "
-							"version=1.0.0; charset=utf-8",
-							pss->tot, &p, end) ||
-			    lws_finalize_write_http_header(partner_pss->wsi,
-							    start, &p, end))
+			if (__omc_lws_om_hand(partner_pss, OM_OP_ISSUE,
+					      pss->tot)) {
+				om_unlock(); /* --------------------- om lock */
 				return -1;
-
-			/* indicate to scraper side we want to issue now */
-
-			partner_pss->walk = pss->ac;
-			partner_pss->ac_head = pss->ac;
-			partner_pss->trigger = 1;
-			lws_callback_on_writable(partner_pss->wsi);
+			}
 		}
+
+		om_unlock(); /* ------------------------------------- om lock */
 
 		return 0;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
-		if (!pss->trigger)
-			return 0;
-
+		om_lock(); /* +++++++++++++++++++++++++++++++++++++ om lock */
+		trig = pss->trigger;
 		pss->trigger = 0;
+		om_unlock(); /* ------------------------------------- om lock */
 
-		partner_pss = omc_lws_om_get_other_side_pss_client(vhd, pss);
-		if (!partner_pss) {
-			lwsl_err("%s: no partner\n", __func__);
+		if (!trig)
 			return 0;
-		}
 
 		lwsl_info("%s: sending trigger to client\n", __func__);
 

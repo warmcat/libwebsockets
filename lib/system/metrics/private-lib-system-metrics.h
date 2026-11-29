@@ -85,11 +85,32 @@ typedef struct lws_metric {
 #define lws_metrics_hist_bump_priv_ss(_ss, _hist, _name) \
 		lws_metrics_hist_bump_(lws_metrics_priv_to_pub(_ss->context->_hist), _name)
 #define lws_metrics_priv_to_pub(_x) ((lws_metric_pub_t *)&(_x)[1])
+#define lws_metrics_pub_to_priv(_x) (&((lws_metric_t *)(_x))[-1])
 #else
 #define lws_metrics_hist_bump_priv(_mt, _name)
 #define lws_metrics_hist_bump_priv_wsi(_wsi, _hist, _name)
 #define lws_metrics_hist_bump_priv_ss(_ss, _hist, _name)
 #define lws_metrics_priv_to_pub(_x) ((lws_metric_pub_t *)NULL)
+#endif
+
+/*
+ * Every pt records into the same metrics, eg, a vhost's rx and tx, and a dump
+ * or a scrape reads and clears them on another thread.  The metrics' values,
+ * their histogram buckets, and the lists of metrics are under the context's
+ * metrics lock.  It is taken after any other lws lock, and nothing that takes
+ * another lws lock is called holding it, except the reports a dump makes
+ * (system_ops->metric_report()) and the callbacks of lws_metrics_foreach().
+ * Those must not take another lws lock; it is recursive, so they may use the
+ * metrics apis.
+ */
+#if defined(LWS_WITH_SYS_METRICS) && defined(LWS_WITH_NETWORK) && \
+    LWS_MAX_SMP > 1
+#define lws_metrics_lock(_cx) lws_mutex_refcount_lock(&(_cx)->mr_metrics, \
+						      __func__)
+#define lws_metrics_unlock(_cx) lws_mutex_refcount_unlock(&(_cx)->mr_metrics)
+#else
+#define lws_metrics_lock(_cx) (void)(_cx)
+#define lws_metrics_unlock(_cx) (void)(_cx)
 #endif
 
 #if defined(LWS_WITH_SECURE_STREAMS_PROXY_API)

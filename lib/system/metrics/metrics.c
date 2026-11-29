@@ -172,6 +172,7 @@ lws_metrics_periodic_cb(lws_sorted_usec_list_t *sul)
 	if (!ctx->system_ops || !ctx->system_ops->metric_report)
 		return;
 
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
 	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&dmp->owner)) {
 		lws_metric_t *mt = lws_container_of(d, lws_metric_t, list);
 		lws_metric_pub_t *pub = lws_metrics_priv_to_pub(mt);
@@ -179,6 +180,7 @@ lws_metrics_periodic_cb(lws_sorted_usec_list_t *sul)
 		lws_metrics_report_and_maybe_clear(ctx, pub);
 
 	} lws_end_foreach_dll(d);
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
 
 #if defined(LWS_WITH_SYS_SMD) && defined(LWS_WITH_SECURE_STREAMS)
 	(void)lws_smd_msg_printf(ctx, LWSSMDCL_METRICS,
@@ -203,34 +205,11 @@ lws_metrics_periodic_cb(lws_sorted_usec_list_t *sul)
  * bound to a reporting policy dynamically.
  */
 
-lws_metric_policy_dyn_t *
-lws_metrics_policy_dyn_create(struct lws_context *ctx,
+/* the dynamic part of a const policy, if it has one yet; metrics lock held */
+
+static lws_metric_policy_dyn_t *
+__lws_metrics_policy_find_dyn(struct lws_context *ctx,
 			      const lws_metric_policy_t *po)
-{
-	lws_metric_policy_dyn_t *dmet;
-
-	dmet = lws_zalloc(sizeof(*dmet), __func__);
-	if (!dmet)
-		return NULL;
-
-	dmet->policy = po;
-	lws_dll2_add_tail(&dmet->list, &ctx->owner_mtr_dynpol);
-
-	if (po->us_schedule)
-		lws_sul_schedule(ctx, 0, &dmet->sul,
-				 lws_metrics_periodic_cb,
-				 (lws_usec_t)po->us_schedule);
-
-	return dmet;
-}
-
-/*
- * Get a dynamic metrics policy from the const one, may return NULL if OOM
- */
-
-lws_metric_policy_dyn_t *
-lws_metrics_policy_get_dyn(struct lws_context *ctx,
-			   const lws_metric_policy_t *po)
 {
 	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&ctx->owner_mtr_dynpol)) {
 		lws_metric_policy_dyn_t *dm =
@@ -241,13 +220,58 @@ lws_metrics_policy_get_dyn(struct lws_context *ctx,
 
 	} lws_end_foreach_dll(d);
 
+	return NULL;
+}
+
+/*
+ * Get a dynamic metrics policy from the const one, may return NULL if OOM.
+ *
+ * Not to be called holding the metrics lock: scheduling the policy's reports
+ * takes the pt lock.
+ */
+
+lws_metric_policy_dyn_t *
+lws_metrics_policy_get_dyn(struct lws_context *ctx,
+			   const lws_metric_policy_t *po)
+{
+	lws_metric_policy_dyn_t *dm, *dmet;
+
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
+	dm = __lws_metrics_policy_find_dyn(ctx, po);
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
+	if (dm)
+		return dm;
+
 	/*
 	 * no dyn policy part for this const policy --> create one
 	 *
 	 * We want a dynamic part for listing metrics that bound to the policy
 	 */
 
-	return lws_metrics_policy_dyn_create(ctx, po);
+	dmet = lws_zalloc(sizeof(*dmet), __func__);
+	if (!dmet)
+		return NULL;
+
+	dmet->policy = po;
+
+	/* another thread may have created it meanwhile */
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
+	dm = __lws_metrics_policy_find_dyn(ctx, po);
+	if (!dm)
+		lws_dll2_add_tail(&dmet->list, &ctx->owner_mtr_dynpol);
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
+
+	if (dm) {
+		lws_free(dmet);
+		return dm;
+	}
+
+	if (po->us_schedule)
+		lws_sul_schedule(ctx, 0, &dmet->sul,
+				 lws_metrics_periodic_cb,
+				 (lws_usec_t)po->us_schedule);
+
+	return dmet;
 }
 
 static int
@@ -363,22 +387,18 @@ lws_metric_create(struct lws_context *ctx, uint8_t flags, const char *name)
 	 */
 
 	po = lws_metrics_find_policy(ctx, name);
-	if (po) {
-		dmp = lws_metrics_policy_get_dyn(ctx, po);
-		if (dmp) {
-			lwsl_notice("%s: metpol %s\n", __func__, name);
-			lws_dll2_add_tail(&mt->list, &dmp->owner);
-
-			return mt;
-		}
-	}
+	dmp = po ? lws_metrics_policy_get_dyn(ctx, po) : NULL;
+	if (dmp)
+		lwsl_notice("%s: metpol %s\n", __func__, name);
 
 	/*
 	 * If not, well, let's go on without and maybe later at runtime, he'll
 	 * get interested in us and apply a reporting policy
 	 */
 
-	lws_dll2_add_tail(&mt->list, &ctx->owner_mtr_no_pol);
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
+	lws_dll2_add_tail(&mt->list, dmp ? &dmp->owner : &ctx->owner_mtr_no_pol);
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
 
 	return mt;
 }
@@ -419,6 +439,8 @@ lws_metric_rebind_policies(struct lws_context *ctx)
 	const lws_metric_policy_t *po;
 	lws_metric_policy_dyn_t *dmp;
 
+again:
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&ctx->owner_mtr_no_pol)) {
 		lws_metric_t *mt = lws_container_of(d, lws_metric_t, list);
@@ -426,17 +448,27 @@ lws_metric_rebind_policies(struct lws_context *ctx)
 
 		po = lws_metrics_find_policy(ctx, pub->name);
 		if (po) {
-			dmp = lws_metrics_policy_get_dyn(ctx, po);
-			if (dmp) {
-				lwsl_info("%s: %s <- pol %s\n", __func__,
-						pub->name, po->name);
-				lws_dll2_remove(&mt->list);
-				lws_dll2_add_tail(&mt->list, &dmp->owner);
+			dmp = __lws_metrics_policy_find_dyn(ctx, po);
+			if (!dmp) {
+				/*
+				 * Its creation can't be under the lock, and
+				 * the list may change without it: look again
+				 * once it exists.  Each time creates one.
+				 */
+				lws_metrics_unlock(ctx); /* ---------- metrics */
+				if (!lws_metrics_policy_get_dyn(ctx, po))
+					return;
+				goto again;
 			}
+			lwsl_info("%s: %s <- pol %s\n", __func__,
+				  pub->name, po->name);
+			lws_dll2_remove(&mt->list);
+			lws_dll2_add_tail(&mt->list, &dmp->owner);
 		} else
 			lwsl_debug("%s: no pol for %s\n", __func__, pub->name);
 
 	} lws_end_foreach_dll_safe(d, d1);
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
 }
 
 int
@@ -450,13 +482,14 @@ lws_metric_destroy(lws_metric_t **pmt, int keep)
 
 	pub = lws_metrics_priv_to_pub(mt);
 
+	lws_metrics_lock(mt->ctx); /* ++++++++++++++++++++++++++++ metrics */
 	lws_dll2_remove(&mt->list);
-
-	if (keep) {
+	if (keep)
 		lws_dll2_add_tail(&mt->list, &mt->ctx->owner_mtr_no_pol);
+	lws_metrics_unlock(mt->ctx); /* ---------------------------- metrics */
 
+	if (keep)
 		return 0;
-	}
 
 	if (pub->flags & LWSMTFL_REPORT_HIST) {
 		lws_metric_bucket_t *b = pub->u.hist.head, *b1;
@@ -494,8 +527,10 @@ lws_metric_switch_policy(lws_metric_t *mt, const char *polname)
 	if (!dmp)
 		return 1;
 
+	lws_metrics_lock(mt->ctx); /* ++++++++++++++++++++++++++++ metrics */
 	lws_dll2_remove(&mt->list);
 	lws_dll2_add_tail(&mt->list, &dmp->owner);
+	lws_metrics_unlock(mt->ctx); /* ---------------------------- metrics */
 
 	return 0;
 }
@@ -509,7 +544,12 @@ lws_metric_switch_policy(lws_metric_t *mt, const char *polname)
 void
 lws_metric_policy_dyn_destroy(lws_metric_policy_dyn_t *dm, int keep)
 {
+	struct lws_context *ctx = lws_dll2_owner_container(&dm->list,
+					struct lws_context, owner_mtr_dynpol);
+
 	lws_sul_cancel(&dm->sul);
+
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, lws_dll2_get_head(&dm->owner)) {
 		lws_metric_t *m = lws_container_of(d, lws_metric_t, list);
@@ -518,9 +558,10 @@ lws_metric_policy_dyn_destroy(lws_metric_policy_dyn_t *dm, int keep)
 
 	} lws_end_foreach_dll_safe(d, d1);
 
-	lws_sul_cancel(&dm->sul);
-
 	lws_dll2_remove(&dm->list);
+
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
+
 	lws_free(dm);
 }
 
@@ -556,8 +597,10 @@ lws_metrics_destroy(struct lws_context *ctx)
 int
 lws_metrics_hist_bump_(lws_metric_pub_t *pub, const char *name)
 {
-	lws_metric_bucket_t *buck = pub->u.hist.head;
+	struct lws_context *cx = lws_metrics_pub_to_priv(pub)->ctx;
+	lws_metric_bucket_t *buck;
 	size_t nl = strlen(name);
+	int r = 0;
 	char *nm;
 
 	if (!(pub->flags & LWSMTFL_REPORT_HIST)) {
@@ -567,10 +610,13 @@ lws_metrics_hist_bump_(lws_metric_pub_t *pub, const char *name)
 	}
 	assert(nl < 255);
 
+	lws_metrics_lock(cx); /* +++++++++++++++++++++++++++++++++ metrics */
+
 	pub->us_last = lws_now_usecs();
 	if (!pub->us_first)
 		pub->us_first = pub->us_last;
 
+	buck = pub->u.hist.head;
 	while (buck) {
 		if (lws_metric_bucket_name_len(buck) == nl &&
 		    !strcmp(name, lws_metric_bucket_name(buck))) {
@@ -581,8 +627,10 @@ lws_metrics_hist_bump_(lws_metric_pub_t *pub, const char *name)
 	}
 
 	buck = lws_malloc(sizeof(*buck) + nl + 2, __func__);
-	if (!buck)
-		return 1;
+	if (!buck) {
+		r = 1;
+		goto bail;
+	}
 
 	nm = (char *)buck + sizeof(*buck);
 	/* length byte at beginning of name, avoid struct alignment overhead */
@@ -597,7 +645,10 @@ lws_metrics_hist_bump_(lws_metric_pub_t *pub, const char *name)
 happy:
 	pub->u.hist.total_count++;
 
-	return 0;
+bail:
+	lws_metrics_unlock(cx); /* --------------------------------- metrics */
+
+	return r;
 }
 
 /*
@@ -695,7 +746,10 @@ int
 lws_metrics_foreach(struct lws_context *ctx, void *user,
 		    int (*cb)(lws_metric_pub_t *pub, void *user))
 {
-	int n;
+	int n = 0;
+
+	/* the metrics are only stable under it, while we call back */
+	lws_metrics_lock(ctx); /* ++++++++++++++++++++++++++++++++ metrics */
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&ctx->owner_mtr_no_pol)) {
@@ -703,7 +757,7 @@ lws_metrics_foreach(struct lws_context *ctx, void *user,
 
 		n = cb(lws_metrics_priv_to_pub(mt), user);
 		if (n)
-			return n;
+			goto out;
 
 	} lws_end_foreach_dll_safe(d, d1);
 
@@ -719,13 +773,16 @@ lws_metrics_foreach(struct lws_context *ctx, void *user,
 
 			n = cb(lws_metrics_priv_to_pub(mt), user);
 			if (n)
-				return n;
+				goto out;
 
 		} lws_end_foreach_dll_safe(e, e1);
 
 	} lws_end_foreach_dll_safe(d2, d3);
 
-	return 0;
+out:
+	lws_metrics_unlock(ctx); /* -------------------------------- metrics */
+
+	return n;
 }
 
 static int
@@ -912,6 +969,8 @@ lws_metric_event(lws_metric_t *mt, char go_nogo, u_mt_t val)
 	pub = lws_metrics_priv_to_pub(mt);
 	assert(!(pub->flags & LWSMTFL_REPORT_HIST));
 
+	lws_metrics_lock(mt->ctx); /* ++++++++++++++++++++++++++++ metrics */
+
 	pub->us_last = lws_now_usecs();
 	if (!pub->us_first)
 		pub->us_first = pub->us_last;
@@ -924,6 +983,8 @@ lws_metric_event(lws_metric_t *mt, char go_nogo, u_mt_t val)
 
 	if (pub->flags & LWSMTFL_REPORT_OOB)
 		lws_metrics_report_and_maybe_clear(mt->ctx, pub);
+
+	lws_metrics_unlock(mt->ctx); /* ---------------------------- metrics */
 }
 
 

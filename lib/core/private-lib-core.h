@@ -712,6 +712,9 @@ struct lws_context {
 	 *   context or the vhost they were spawned on */
 #endif
 
+#if defined(LWS_WITH_NETWORK) && LWS_MAX_SMP > 1
+	struct lws_mutex_refcount	mr_metrics; /* see lws_metrics_lock() */
+#endif
 	lws_metric_t			*mt_service; /* doing service */
 	const lws_metric_policy_t	*metrics_policies;
 	const char			*metrics_prefix;
