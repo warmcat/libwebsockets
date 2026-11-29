@@ -59,6 +59,8 @@ static const char * const serials_state[] = {
 	"no-answer",	/* LWS_DHT_DNSSEC_SERIAL_NO_ANSWER */
 };
 
+/* on the browser leg's own thread: others use monitor_ui_broadcast() */
+
 int
 monitor_ui_push(struct pss *pss, const char *format, ...)
 {
@@ -79,6 +81,33 @@ monitor_ui_push(struct pss *pss, const char *format, ...)
 	lws_callback_on_writable(pss->wsi);
 
 	return 0;
+}
+
+/* on the browser leg's own thread, a line another thread had for it */
+
+static void
+monitor_ui_handoff_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct pss *pss = (struct pss *)lws_wsi_user(wsi);
+
+	if (!pss || pss->magic != PSS_MAGIC || !pss->vhd || !buf)
+		return;
+
+	monitor_ui_push(pss, "%.*s", (int)len, (const char *)buf);
+}
+
+void
+monitor_ui_broadcast(struct vhd *vhd, const char *line, size_t len)
+{
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->ui_clients)) {
+		struct pss *pss = lws_container_of(d, struct pss, list);
+
+		if (lws_wsi_handoff(pss->wsi, monitor_ui_handoff_cb, line, len))
+			lwsl_wsi_warn(pss->wsi, "unable to queue a line");
+	} lws_end_foreach_dll(d);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 }
 
 static void

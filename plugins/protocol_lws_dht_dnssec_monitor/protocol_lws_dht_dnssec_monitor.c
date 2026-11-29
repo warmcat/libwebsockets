@@ -136,33 +136,61 @@ smd_cb(void *opaque, lws_smd_class_t c, lws_usec_t ts, void *buf, size_t len)
 {
 	struct vhd *vhd = (struct vhd *)opaque;
 
+	/* SMD delivers on tsi 0, the browsers are on any thread */
+
 	if ((c & LWSSMDCL_CERTS) && buf) {
 		char line[512];
 		int n = monitor_acme_result_ui_line(buf, len, line, sizeof(line));
 
 		/* what came of a forced reissue: every browser may be showing it */
 		if (n > 0)
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					lws_dll2_get_head(&vhd->ui_clients)) {
-				struct pss *pss = lws_container_of(d, struct pss, list);
-
-				monitor_ui_push(pss, "%s", line);
-			} lws_end_foreach_dll_safe(d, d1);
+			monitor_ui_broadcast(vhd, line, (size_t)n);
 
 		return 0;
 	}
 
 	if ((c & LWSSMDCL_NETWORK) && buf && (char *)strstr((const char *)buf, "\"ext-ips\"")) {
-		lws_strncpy(vhd->ext_ips, (const char *)buf, sizeof(vhd->ext_ips));
-		monitor_ctl_forward_ext_ips(vhd);
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, lws_dll2_get_head(&vhd->ui_clients)) {
-			struct pss *pss = lws_container_of(d, struct pss, list);
+		char line[sizeof(vhd->ext_ips) + 48];
+		int n;
 
-			monitor_ui_push(pss, "{\"req\":\"extip_update\",\"data\":%s}\n",
-					vhd->ext_ips);
-		} lws_end_foreach_dll_safe(d, d1);
+		lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++ vhd */
+		lws_strncpy(vhd->ext_ips, (const char *)buf, sizeof(vhd->ext_ips));
+		lws_pthread_mutex_unlock(&vhd->lock); /* ------------------- vhd */
+
+		monitor_ctl_forward_ext_ips(vhd);
+
+		n = lws_snprintf(line, sizeof(line),
+				 "{\"req\":\"extip_update\",\"data\":%s}\n",
+				 vhd->ext_ips);
+		if ((size_t)n < sizeof(line) - 1)
+			monitor_ui_broadcast(vhd, line, (size_t)n);
 	}
 	return 0;
+}
+
+/* tsi 0 changes it, the connections on every thread look at it */
+
+static int
+monitor_root_active(struct vhd *vhd)
+{
+	int a;
+
+	if (!vhd)
+		return 0;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	a = vhd->root_process_active;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	return a;
+}
+
+static void
+monitor_root_set_active(struct vhd *vhd, int a)
+{
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	vhd->root_process_active = a;
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 }
 
 static void
@@ -176,7 +204,7 @@ lws_dht_dnssec_monitor_reap_cb(void *opaque, const struct lws_spawn_resource_us 
 	if (!vhd)
 		return;
 
-	vhd->root_process_active = 0;
+	monitor_root_set_active(vhd, 0);
 	/* lws_spawn_reap() already destroyed the lsp and NULLed our pointer */
 	vhd->lsp = NULL;
 }
@@ -2714,7 +2742,12 @@ acme_profiles_finish(struct vhd *vhd, struct lws *wsi,
 		return;
 	}
 
+	/*
+	 * The fetch was made on the thread of the connection that asked, so
+	 * if it is still listed, it is still that thread's to queue on
+	 */
 	if (vhd) {
+		lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++ vhd */
 		lws_start_foreach_dll(struct lws_dll2 *, p, lws_dll2_get_head(&vhd->clients)) {
 			if (lws_container_of(p, struct pss, list) == wpss)
 				found = 1;
@@ -2723,6 +2756,7 @@ acme_profiles_finish(struct vhd *vhd, struct lws *wsi,
 			if (lws_container_of(p, struct pss, list) == wpss)
 				found = 1;
 		} lws_end_foreach_dll(p);
+		lws_pthread_mutex_unlock(&vhd->lock); /* ------------------- vhd */
 	}
 
 	if (err)
@@ -3147,6 +3181,22 @@ fill_local_cert_status(struct vhd *vhd, const char *domain, const char *fqdn,
 	close(fd);
 }
 
+/* on a UDS client's own thread, a whole line another thread had for it */
+
+static void
+monitor_client_handoff_cb(struct lws *wsi, void *buf, size_t len)
+{
+	struct pss *wpss = (struct pss *)lws_wsi_user(wsi);
+
+	if (!wpss || !buf ||
+	    wpss->tx_len + len >= sizeof(wpss->tx) - LWS_PRE)
+		return;
+
+	memcpy(&wpss->tx[LWS_PRE + wpss->tx_len], buf, len);
+	wpss->tx_len += len;
+	lws_callback_on_writable(wsi);
+}
+
 /*
  * Queue a cert_status line for every connected client.  The fqdn came from a
  * browser and the issuer from a remote peer's certificate, so every string is
@@ -3186,15 +3236,16 @@ cert_check_report(struct vhd *vhd, const struct cert_check_info *cci,
 		/* only a whole line may be queued */
 		return;
 
+	/* the clients are on any thread: each queues it on its own */
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
 	lws_start_foreach_dll(struct lws_dll2 *, p, lws_dll2_get_head(&vhd->clients)) {
 		struct pss *wpss = lws_container_of(p, struct pss, list);
 
-		if (wpss->tx_len + (size_t)n < sizeof(wpss->tx) - LWS_PRE) {
-			memcpy(&wpss->tx[LWS_PRE + wpss->tx_len], json, (size_t)n);
-			wpss->tx_len += (size_t)n;
-			lws_callback_on_writable(wpss->wsi);
-		}
+		if (lws_wsi_handoff(wpss->wsi, monitor_client_handoff_cb, json,
+				    (size_t)n))
+			lwsl_wsi_warn(wpss->wsi, "unable to queue cert_status");
 	} lws_end_foreach_dll(p);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 }
 
 /* report the certificate the peer presented on the probe wsi */
@@ -3506,7 +3557,7 @@ connect_retry_cb(lws_sorted_usec_list_t *sul)
 	struct vhd *vhd = (struct vhd *)lws_protocol_vh_priv_get(lws_get_vhost(pss->wsi), lws_get_protocol(pss->wsi));
 
 
-	if (!vhd || !vhd->root_process_active)
+	if (!monitor_root_active(vhd))
 		return;
 
 	struct lws_client_connect_info i;
@@ -3629,7 +3680,8 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 								lwsl_notice("%s: Successfully allocated vhd on %s\n", __func__, lws_get_vhost_name(vh));
 								vhd->context = cx;
 								vhd->vhost = vh;
-								vhd->root_process_active = 1;
+								lws_pthread_mutex_init(&vhd->lock);
+								monitor_root_set_active(vhd, 1);
 
 								{
 									lws_system_policy_t *policy;
@@ -3738,6 +3790,7 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 
 			vhd->context = lws_get_context(wsi);
 			vhd->vhost = vhost;
+			lws_pthread_mutex_init(&vhd->lock);
 			/* Load standard PVOs */
 			const char *uid = "0", *gid = "0";
 
@@ -3946,7 +3999,7 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 					lws_explicit_bzero(token_buf, sizeof(token_buf));
 				}
 #endif
-				vhd->root_process_active = 1;
+				monitor_root_set_active(vhd, 1);
 				lwsl_notice("%s: Spawned root monitor process successfully\n", __func__);
 
 				/* in case the DHT already reported them */
@@ -4007,7 +4060,7 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 		 * into this freed vhd.
 		 */
 		lws_spawn_piped_destroy(&vhd->lsp);
-		vhd->root_process_active = 0;
+		monitor_root_set_active(vhd, 0);
 
 		/*
 		 * The vhd owns these lists but the entries live in pss that
@@ -4032,7 +4085,7 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 			free(vhd->base_dir);
 			vhd->base_dir = NULL;
 		}
-
+		lws_pthread_mutex_destroy(&vhd->lock);
 
 		break;
 
@@ -4043,7 +4096,7 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 		 * else has nothing to talk to, and must not be let in
 		 * unauthenticated to wait for the root process to come back
 		 */
-		if (!vhd || !vhd->root_process_active) {
+		if (!monitor_root_active(vhd)) {
 			lwsl_notice("%s: no root process, bounced proxy UI connection\n", __func__);
 			return -1;
 		}
@@ -4097,17 +4150,24 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_ESTABLISHED:
-		if (vhd && vhd->root_process_active) {
+		if (monitor_root_active(vhd)) {
+			char ext_ips[sizeof(vhd->ext_ips)];
+
 			/* We are the unprivileged proxy, and a UI WebSocket just connected.
 			 * Establish onward Raw UDS connection */
 			pss->magic = PSS_MAGIC;
 			pss->wsi = wsi;
 			pss->vhd = vhd;
 			pss->retry_count = 0;
+
+			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++ vhd */
 			lws_dll2_add_tail(&pss->list, &vhd->ui_clients);
-			if (vhd->ext_ips[0])
+			lws_strncpy(ext_ips, vhd->ext_ips, sizeof(ext_ips));
+			lws_pthread_mutex_unlock(&vhd->lock); /* ----------- vhd */
+
+			if (ext_ips[0])
 				monitor_ui_push(pss, "{\"req\":\"extip_update\",\"data\":%s}\n",
-						vhd->ext_ips);
+						ext_ips);
 			connect_retry_cb(&pss->sul);
 		}
 		break;
@@ -4122,7 +4182,12 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 		 * freed it
 		 */
 		if (pss && pss->magic == PSS_MAGIC) {
-			lws_dll2_remove(&pss->list);
+			/* no vhd: the vhd detached it as it went */
+			if (pss->vhd) {
+				lws_pthread_mutex_lock(&pss->vhd->lock); /* + vhd */
+				lws_dll2_remove(&pss->list);
+				lws_pthread_mutex_unlock(&pss->vhd->lock); /* vhd */
+			}
 			lws_sul_cancel(&pss->sul);
 			monitor_serials_stop(pss);
 			pss->vhd = NULL;
@@ -4136,8 +4201,8 @@ callback_dht_dnssec_monitor(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_RECEIVE:
-		lwsl_debug("[INSTRUMENT] LWS_CALLBACK_RECEIVE: Browser UI triggered WS message (len: %d). Proxy cwsi=%p, root_process_active=%d\n", (int)len, pss->cwsi, vhd ? vhd->root_process_active : -1);
-		if (vhd && vhd->root_process_active) {
+		lwsl_debug("[INSTRUMENT] LWS_CALLBACK_RECEIVE: Browser UI triggered WS message (len: %d). Proxy cwsi=%p, root_process_active=%d\n", (int)len, pss->cwsi, monitor_root_active(vhd));
+		if (monitor_root_active(vhd)) {
 			if (len > MONITOR_IPC_BUF_SIZE) {
 				lwsl_err("%s: WS UI request too large\n", __func__);
 				return -1;
@@ -4211,12 +4276,12 @@ fallback:
 				}
 			}
 		} else {
-			lwsl_notice("[INSTRUMENT] LWS_CALLBACK_RECEIVE: ABORTED! root_active=%d\n", vhd?vhd->root_process_active:0);
+			lwsl_notice("[INSTRUMENT] LWS_CALLBACK_RECEIVE: ABORTED! root_active=%d\n", monitor_root_active(vhd));
 		}
 		break;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
-		if (vhd && vhd->root_process_active) {
+		if (monitor_root_active(vhd)) {
 			/*
 			 * The browser takes what we send as one stream of
 			 * lines, whatever the messages: so the proxy's own
@@ -4438,10 +4503,12 @@ fallback:
 					lws_callback_on_writable(wpss->cwsi);
 			} else if (!magic) {
 				lwsl_notice("%s: UDS connection established to server\n", __func__);
-				if (vhd && vhd->root_process_active) {
+				if (monitor_root_active(vhd)) {
 					struct pss *root_pss = (struct pss *)user;
 					root_pss->wsi = wsi;
+					lws_pthread_mutex_lock(&vhd->lock); /* ++ vhd */
 					lws_dll2_add_head(&root_pss->list, &vhd->clients);
+					lws_pthread_mutex_unlock(&vhd->lock); /* - vhd */
 				}
 			}
 		}
@@ -4643,7 +4710,12 @@ fallback:
 				 * changed since RAW_ADOPT linked it
 				 */
 				if (root_pss) {
-					lws_dll2_remove(&root_pss->list);
+					/* no vhd: it detached the list as it went */
+					if (vhd) {
+						lws_pthread_mutex_lock(&vhd->lock);
+						lws_dll2_remove(&root_pss->list);
+						lws_pthread_mutex_unlock(&vhd->lock);
+					}
 					root_pss->rx_len = 0;
 				}
 			}

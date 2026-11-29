@@ -136,8 +136,23 @@ struct vhd {
 	lws_sorted_usec_list_t sul_fast_timer;
 	struct lws_dir_notify *dn;
 
+	/*
+	 * With LWS_MAX_SMP > 1, the browsers' ws connections on the proxy, and
+	 * the proxies' UDS connections on the root process, are on any
+	 * service thread, while SMD delivery, the root process' spawn and
+	 * reap, and the vhd's timers are on the first, tsi 0.  So the lists
+	 * of them, and what threads other than tsi 0 read of what it writes,
+	 * are under lock, and a connection is only queued on by its own
+	 * thread: others hand the line to it with lws_wsi_handoff().
+	 *
+	 * The timers run holding their pt lock, so this lock is taken after
+	 * that, and nothing that takes a pt lock, eg, cancelling a sul or
+	 * closing a wsi, is done holding it.
+	 */
+	lws_pthread_mutex(lock)
+
 	struct lws_spawn_piped *lsp;
-	int root_process_active;
+	int root_process_active; /* lock */
 
 	char cookie_name[64];
 	/* "origin-allow" pvo: further origins the UI ws accepts, or NULL */
@@ -148,9 +163,9 @@ struct vhd {
 	char auth_token[129];
 	struct lws_jwk auth_jwk;
 
-	lws_dll2_owner_t ui_clients;
+	lws_dll2_owner_t ui_clients; /* lock */
 	struct lws_smd_peer *smd_peer;
-	char ext_ips[256];
+	char ext_ips[256]; /* written on tsi 0 under lock */
 
 	/* ACME client configuration state */
 	int acme_production;
@@ -161,7 +176,7 @@ struct vhd {
 	gid_t proxy_gid;
 
 	/* UDS Proxy clients queue */
-	lws_dll2_owner_t clients;
+	lws_dll2_owner_t clients; /* lock */
 
 	lws_dll2_owner_t pub_states;
 	int initial_parent_scan_done;
@@ -435,6 +450,10 @@ monitor_acme_result_ui_line(const void *in, size_t len, char *line,
  */
 int
 monitor_ui_push(struct pss *pss, const char *format, ...) LWS_FORMAT(2);
+
+/* a line to every browser, from any thread */
+void
+monitor_ui_broadcast(struct vhd *vhd, const char *line, size_t len);
 
 /*
  * If the browser's request is about watching a domain's serials across the
