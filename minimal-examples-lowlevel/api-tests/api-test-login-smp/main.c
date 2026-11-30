@@ -337,14 +337,13 @@ http(int port, const char *req, char *rx, size_t len)
 
 	tv.tv_sec = 10;
 	tv.tv_usec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
-
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
 	sin.sin_port = htons((uint16_t)port);
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) ||
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv)) ||
+	    connect(fd, (struct sockaddr *)&sin, sizeof(sin)) ||
 	    write(fd, req, rl) != (ssize_t)rl)
 		goto out;
 

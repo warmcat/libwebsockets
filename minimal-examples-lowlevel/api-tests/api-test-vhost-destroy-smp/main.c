@@ -130,14 +130,13 @@ client(char *buf, size_t len)
 
 	tv.tv_sec = 3;
 	tv.tv_usec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
-
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
 	sin.sin_port = htons((uint16_t)port);
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	if (connect(fd, (struct sockaddr *)&sin, sizeof(sin))) {
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv)) ||
+	    connect(fd, (struct sockaddr *)&sin, sizeof(sin))) {
 		r = errno == ECONNREFUSED ? -1 : -2;
 		goto out;
 	}
@@ -217,13 +216,6 @@ main(int argc, const char **argv)
 	lwsl_user("LWS API selftest: vhost destroy with listeners on other "
 		  "threads\n");
 
-#if LWS_MAX_SMP == 1
-	lwsl_user("%s: needs LWS_MAX_SMP > 1\n", __func__);
-	lwsl_user("Completed: PASS\n");
-
-	return 0;
-#endif
-
 	info.port		= CONTEXT_PORT_NO_LISTEN;
 	info.options		|= LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
 	info.fd_limit_per_thread = 0;
@@ -237,6 +229,12 @@ main(int argc, const char **argv)
 	}
 
 	threads = lws_get_count_threads(context);
+	if (threads < 2) {
+		lwsl_user("%s: one service thread, nothing to test\n",
+			  __func__);
+		result = 0;
+		goto bail;
+	}
 
 	info.port		= 0;
 	info.iface		= "127.0.0.1";
