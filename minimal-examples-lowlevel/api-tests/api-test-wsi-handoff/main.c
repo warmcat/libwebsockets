@@ -120,20 +120,25 @@ stop(void)
 }
 
 /*
- * Which service thread we are on, or -1 if not one.  Each set its own self
- * under lock before main() let anything call back on any of them.
+ * Which service thread we are on, or -1 if not one.  Each sets its own self
+ * under lock before it services anything, and no connection is made until
+ * they all have, so nothing that calls back can find one unset.
  */
 
 static int
 our_tsi(void)
 {
-	int n;
+	int n, tsi = -1;
 
+	pthread_mutex_lock(&lock);
 	for (n = 0; n < threads; n++)
-		if (pthread_equal(pthread_self(), svc[n].self))
-			return n;
+		if (pthread_equal(pthread_self(), svc[n].self)) {
+			tsi = n;
+			break;
+		}
+	pthread_mutex_unlock(&lock);
 
-	return -1;
+	return tsi;
 }
 
 static void
@@ -357,15 +362,28 @@ static const struct lws_protocols protocols[] = {
 	LWS_PROTOCOL_LIST_TERM
 };
 
-/* on each service thread, its clients, so they are its own */
+/*
+ * On each service thread, its clients, so they are its own.  Nothing calls
+ * back about a connection on any thread until every service thread knows
+ * itself, so we wait for the others to start.
+ */
 
 static void
 sul_start_cb(lws_sorted_usec_list_t *sul)
 {
 	struct lws_client_connect_info i;
-	int n;
+	int n, stopping;
 
 	(void)sul;
+
+	pthread_mutex_lock(&lock);
+	while (!interrupted && selves < threads)
+		pthread_cond_wait(&cond, &lock);
+	stopping = interrupted;
+	pthread_mutex_unlock(&lock);
+
+	if (stopping)
+		return;
 
 	memset(&i, 0, sizeof(i));
 	i.context	= context;
@@ -452,6 +470,16 @@ main(int argc, const char **argv)
 	}
 	port = lws_get_vhost_listen_port(vh);
 
+	/*
+	 * Before the service threads start: with LWS_MAX_SMP 1 only the one
+	 * service thread may touch its pt once it runs, nothing locks it or
+	 * wakes it for a timer scheduled from here
+	 */
+	for (n = 0; n < threads; n++)
+		lws_sul_schedule(context, n, &svc[n].sul_start, sul_start_cb, 1);
+	lws_sul_schedule(context, 0, &sul_deadline, sul_deadline_cb,
+			 DEADLINE_US);
+
 	for (started = 0; started < threads; started++) {
 		svc[started].tsi = started;
 		if (pthread_create(&svc[started].thread, NULL, service_thread,
@@ -461,20 +489,8 @@ main(int argc, const char **argv)
 		}
 	}
 
-	/* nothing calls back on our threads until they all know themselves */
-	pthread_mutex_lock(&lock);
-	while (selves < started)
-		pthread_cond_wait(&cond, &lock);
-	pthread_mutex_unlock(&lock);
-
 	if (started == threads && !pthread_create(&worker, NULL, worker_thread,
 						  NULL)) {
-		for (n = 0; n < threads; n++)
-			lws_sul_schedule(context, n, &svc[n].sul_start,
-					 sul_start_cb, 1);
-		lws_sul_schedule(context, 0, &sul_deadline, sul_deadline_cb,
-				 DEADLINE_US);
-
 		while (started--)
 			pthread_join(svc[started].thread, &retval);
 
