@@ -2559,6 +2559,15 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			wsi->a.opaque_user_data = NULL;
 			h2n->swsi->txc.manual_initial_tx_credit =
 					wsi->txc.manual_initial_tx_credit;
+			/*
+			 * How long the connection is kept warm is the ask's
+			 * too.  Followed on a redirect, the stream is adopted
+			 * again (lws_wsi_h2_adopt()) and gives the connection
+			 * what it has: without it, 0, which is no keep-warm
+			 * timeout at all, and the idle connection stayed
+			 * until its validity check hung it up
+			 */
+			h2n->swsi->keep_warm_secs = wsi->keep_warm_secs;
 
 #if defined(LWS_WITH_TLS)
 			lws_strncpy(h2n->swsi->alpn, wsi->alpn,
