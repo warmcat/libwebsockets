@@ -265,17 +265,12 @@ lws_client_connect_2_dnsreq_MAY_CLOSE_WSI(struct lws *wsi)
 	}
 
 	/*
-	 * A connection with a transport under it needs no dns or connect: it
-	 * starts on the transport as if connected
-	 */
-	if (wsi->io->transport)
-		return lws_client_connect_transport(wsi);
-
-	/*
 	 * A wsi reused by lws_client_reset() still has the stack of the
-	 * connection it had: that peer is not the one we are looking for now
+	 * connection it had: that peer is not the one we are looking for now.
+	 * Not one with a transport under it, which is the connection it has
 	 */
-	lws_io_peer_forget(wsi);
+	if (!wsi->io->transport)
+		lws_io_peer_forget(wsi);
 
 	/*
 	 * clients who will create their own fresh connection keep a copy of
@@ -317,6 +312,16 @@ lws_client_connect_2_dnsreq_MAY_CLOSE_WSI(struct lws *wsi)
 
 	adsin = lws_wsi_client_stash_item(wsi, CIS_ADDRESS,
 					  _WSI_TOKEN_CLIENT_PEER_ADDRESS);
+
+	/*
+	 * A connection with a transport under it is on that transport: it
+	 * joins nobody's, and its address is nothing we resolve.  But it is
+	 * somebody's to join, as any other is: a later request for the same
+	 * place with no transport of its own, eg, the next one of a mux
+	 * connection kept warm, or its own stream following a redirect
+	 */
+	if (wsi->io->transport)
+		goto solo;
 
 	/*
 	 * Eg, "012.0.0.1" or "2130706433": libc reads it as an address
@@ -444,6 +449,13 @@ solo:
 	 */
 	if (!adsin)
 		return NULL;
+
+	/*
+	 * A connection with a transport under it needs no dns or connect: it
+	 * starts on the transport as if connected
+	 */
+	if (wsi->io->transport)
+		return lws_client_connect_transport(wsi);
 
 #if defined(LWS_WITH_TLS)
 	if (wsi->a.context->alpn_cache && wsi->use_ssl && wsi->c_port) {
