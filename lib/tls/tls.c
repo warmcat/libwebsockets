@@ -529,12 +529,17 @@ static void
 lws_tls_restrict_give_back(struct lws *wsi, int ssl, int hs)
 {
 	struct lws_context *cx = wsi->a.context;
-	int gate, was_ssl, was_hs;
+#if (_LWS_ENABLED_LOGS & LLL_INFO)
+	int was_ssl, was_hs;
+#endif
+	int gate;
 
 	lws_tls_restrict_lock(cx); /* +++++++++++++++++++++++ tls restrict */
 
+#if (_LWS_ENABLED_LOGS & LLL_INFO)
 	was_ssl = cx->simultaneous_ssl;
 	was_hs = cx->simultaneous_ssl_handshake;
+#endif
 	cx->simultaneous_ssl -= ssl;
 	cx->simultaneous_ssl_handshake -= hs;
 
@@ -545,10 +550,12 @@ lws_tls_restrict_give_back(struct lws *wsi, int ssl, int hs)
 
 	lws_tls_restrict_unlock(cx); /* --------------------- tls restrict */
 
+#if (_LWS_ENABLED_LOGS & LLL_INFO)
 	if (ssl)
 		lwsl_info("%s: %d -> %d\n", __func__, was_ssl, was_ssl - 1);
 	if (hs)
 		lwsl_info("%s: hs %d -> %d\n", __func__, was_hs, was_hs - 1);
+#endif
 
 #if defined(LWS_WITH_SERVER)
 	if (gate)
