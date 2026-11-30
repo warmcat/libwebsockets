@@ -25,7 +25,11 @@
 #include "private-lib-core.h"
 #include "private-lib-async-dns.h"
 
-#if defined(LWS_WITH_ESP32)
+/*
+ * Everything but Amazon FreeRTOS (FreeRTOS+TCP) is on lwIP, eg, ESP-IDF and
+ * the pico-sdk
+ */
+#if !defined(LWS_AMAZON_RTOS)
 #include <lwip/dns.h>
 #endif
 
@@ -34,17 +38,17 @@ int
 lws_plat_asyncdns_get_server(struct lws_context *context, int index,
 			     lws_sockaddr46 *sa46)
 {
-#if defined(LWS_WITH_ESP32)
+#if !defined(LWS_AMAZON_RTOS)
 	const ip_addr_t *dns;
 #else
 	uint32_t ipv4;
 #endif
 
-#if defined(LWS_WITH_ESP32)
-	if (index > 2)
+#if !defined(LWS_AMAZON_RTOS)
+	if (index >= DNS_MAX_SERVERS)
 		return -1;
 
-	dns = dns_getserver(index);
+	dns = dns_getserver((u8_t)index);
 	if (!dns || ip_addr_isany(dns))
 		return -1;
 

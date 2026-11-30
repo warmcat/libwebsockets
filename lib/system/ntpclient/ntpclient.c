@@ -155,7 +155,8 @@ callback_ntpc(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
 		if (!lws_system_get_ops(wsi->a.context) ||
 		    !lws_system_get_ops(wsi->a.context)->set_clock) {
-#if !defined(LWS_ESP_PLATFORM)
+#if !defined(LWS_PLAT_FREERTOS)
+			/* on FreeRTOS, lws_system_time_set() settimeofday()s */
 			lwsl_err("%s: set up system ops for set_clock\n",
 					__func__);
 #endif
@@ -267,6 +268,8 @@ do_close_l:
 
 		lws_system_time_set(wsi->a.context, (lws_usec_t)(ns / 1000),
 				    LWS_SYSTIME_SRC_NTP);
+		lws_boot_note(wsi->a.context, "time set by ntp from %s",
+			      v->ntp_server_ads);
 
 		v->set_time = 1;
 		lws_state_transition_steps(&wsi->a.context->mgr_system,

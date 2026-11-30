@@ -766,7 +766,9 @@ typedef struct lws_wifi_provision_info {
 	const lws_wifi_provision_file_t	*files;
 	/**< NULL, or files to serve beside the settings, eg, the
 	 * LWS_WIFI_SETTINGS_ICON_ ones they use: they must exist for as long
-	 * as this does.  Without them, the settings work but show no icons */
+	 * as this does.  If NULL, lws serves its own LWS_WIFI_SETTINGS_ICON_
+	 * ones, from contrib/assets.  If given, they replace those, so give
+	 * the icons too if you want them */
 	size_t				count_files;
 	const char			*ap_passphrase;
 	/**< NULL for our AP to be open, else 8 to 63 characters for WPA2 */

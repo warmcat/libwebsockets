@@ -682,6 +682,71 @@ lws_netdev_smd_cb(void *opaque, lws_smd_class_t _class, lws_usec_t timestamp,
 }
 
 /*
+ * The boot is coming to LWS_SYSTATE_DHCP: returns nonzero to wait there, while
+ * we have netdevs and none of them has an address yet.  "ipacq" moves us on
+ * from there when one does.
+ *
+ * With wifi, it may never: eg, there are no credentials, or none that work.
+ * Unless user code arranged it already, or doesn't want it, we create what
+ * decides that and if so becomes an AP to be given them, see
+ * lws_wifi_provision_create().  So a headless device finds its way onto the
+ * network, or asks for help to, as part of booting.
+ */
+
+int
+lws_netdev_boot_dhcp(struct lws_context *cx)
+{
+	lws_netdev_instance_wifi_t *wnd = NULL;
+
+	if (cx->ipacq_seen || !cx->netdevs.owner.count)
+		/* eg, the OS looks after the network */
+		return 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, p, lws_dll2_get_head(
+						&cx->netdevs.owner)) {
+		lws_netdev_instance_t *ni = lws_container_of(p,
+						lws_netdev_instance_t, list);
+
+		if (ni->type == LWSNDTYP_WIFI) {
+			wnd = (lws_netdev_instance_wifi_t *)ni;
+			break;
+		}
+	} lws_end_foreach_dll(p);
+
+#if defined(LWS_WITH_SERVER) && defined(LWS_WITH_SYS_SMD)
+	if (wnd && !cx->wifi_prov && !cx->wifi_prov_disable) {
+		lws_wifi_provision_info_t pi;
+
+		if (cx->wifi_prov_info)
+			pi = *cx->wifi_prov_info;
+		else
+			memset(&pi, 0, sizeof(pi));
+		pi.cx = cx;
+		if (!pi.wnd)
+			pi.wnd = wnd;
+
+		cx->wifi_prov = lws_wifi_provision_create(&pi);
+		if (cx->wifi_prov)
+			cx->wifi_prov_owned = 1;
+		else
+			lwsl_cx_warn(cx, "unable to be set up from a browser");
+	}
+#endif
+
+#if defined(LWS_WITH_SYS_STATE)
+	{
+		char why[48];
+
+		lws_snprintf(why, sizeof(why), "an address on %s",
+			     wnd ? wnd->inst.name : "a netdev");
+		lws_boot_wait(cx, LWS_SYSTATE_DHCP, why);
+	}
+#endif
+
+	return 1;
+}
+
+/*
  * This is the generic part of the netdev instance initialization that's always
  * the same, regardless of the netdev type
  */

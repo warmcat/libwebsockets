@@ -1287,6 +1287,7 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 
 
 	i.address		= ads;
+	i.iface			= h->iface;
 	i.port			= port;
 	i.host			= i.address;
 	i.origin		= i.address;

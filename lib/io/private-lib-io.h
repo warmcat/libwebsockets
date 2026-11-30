@@ -422,6 +422,9 @@ lws_netdev_wifi_redo_last(lws_netdev_instance_wifi_t *wnd);
 void
 lws_netdev_wifi_scan(lws_sorted_usec_list_t *sul);
 
+int
+lws_netdev_boot_dhcp(struct lws_context *cx);
+
 #if (defined(LWS_WITH_CLIENT))
 void
 lws_remove_parallel_fd_safely(struct lws *wsi, int pidx);

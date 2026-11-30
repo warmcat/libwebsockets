@@ -1807,8 +1807,10 @@ rops_close_via_role_protocol_ws(struct lws *wsi, enum lws_close_status reason)
 		if (reason == LWS_CLOSE_STATUS_NOSTATUS)
 			reason = LWS_CLOSE_STATUS_NORMAL;
 		wsi->ws->close_in_ping_buffer_len = 2;
-		wsi->ws->ping_payload_buf[LWS_PRE] = (reason >> 8) & 0xff;
-		wsi->ws->ping_payload_buf[LWS_PRE + 1] = reason & 0xff;
+		wsi->ws->ping_payload_buf[LWS_PRE] =
+					(uint8_t)((reason >> 8) & 0xff);
+		wsi->ws->ping_payload_buf[LWS_PRE + 1] =
+					(uint8_t)(reason & 0xff);
 	}
 
 	/*

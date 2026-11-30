@@ -165,9 +165,9 @@ lws_plat_pipe_close(struct lws *wsi)
 	lws_sockfd_type *fd = pt->dummy_pipe_fds;
 
 	if (fd[0] != LWS_SOCK_INVALID)
-		close(fd[0]);
+		compatible_close(fd[0]);
 	if (fd[1] != LWS_SOCK_INVALID)
-		close(fd[1]);
+		compatible_close(fd[1]);
 
 	fd[0] = fd[1] = LWS_SOCK_INVALID;
 }

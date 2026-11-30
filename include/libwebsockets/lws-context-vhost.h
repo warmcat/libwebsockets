@@ -1566,6 +1566,19 @@ struct lws_context_creation_info {
 	 * is reachable from is itself trusted, eg, firewalled to the
 	 * intended clients; lws warns about it when the proxy starts. */
 
+	const struct lws_wifi_provision_info *wifi_provision;
+	/**< CONTEXT: with LWS_WITH_DRIVERS, NULL, or how to be an AP to be
+	 * given wifi credentials, see lws_wifi_provision_create().  If the
+	 * boot comes to LWS_SYSTATE_DHCP with a wifi netdev that has no
+	 * address, and user code didn't create one already, lws does with
+	 * this, or the defaults if NULL: .cx is ours, and if .wnd is NULL,
+	 * it's the first wifi netdev.  So a device with no credentials it can
+	 * use becomes an AP by itself, with nothing but logs needed.  It must
+	 * exist until the context is destroyed. */
+	char				wifi_provision_disable;
+	/**< CONTEXT: nonzero for lws not to become an AP by itself at boot,
+	 * as described for .wifi_provision */
+
 #if defined(LWS_WITH_PEER_LIMITS)
 	unsigned int			unproven_limit_wsi;
 	/**< CONTEXT: max number of wsi all peers whose address is unproven

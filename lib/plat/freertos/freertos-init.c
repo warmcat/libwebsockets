@@ -110,6 +110,11 @@ lws_plat_init(struct lws_context *context,
 #endif
 #endif
 
+#if defined(LWS_PICO_PLATFORM) && defined(LWS_WITH_OTA)
+	/* if we're an OTA image on trial, start the clock on it */
+	lws_pico_ota_trial_check();
+#endif
+
 	/*
 	 * Context has the global fd lookup array.
 	 *

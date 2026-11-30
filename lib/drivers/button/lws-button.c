@@ -229,8 +229,8 @@ static LWS_PLAT_TIMER_CB(lws_button_mon, th)
 		comp_age_ms = (bcs->mon_timer_count - each->mon_timer_comp) *
 				LWS_BUTTON_MON_TIMER_MS;
 
-		active = bc->gpio_ops->read(bc->button_map[n].gpio) ^
-			       (!(bc->active_state_bitmap & (1 << n)));
+		active = (char)(!!bc->gpio_ops->read(bc->button_map[n].gpio) ^
+			       !(bc->active_state_bitmap & (1 << n)));
 
 		// lwsl_notice("%d\n", each->state);
 

@@ -50,7 +50,15 @@ rops_handle_POLLIN_pipe(struct lws_context_per_thread *pt, struct lws *wsi,
 	 * We really don't care about the number of bytes, but coverity
 	 * thinks we should.
 	 */
+#if defined(LWS_PLAT_FREERTOS)
+	/*
+	 * It's a pair of lwIP udp sockets: read() only reaches lwIP where the
+	 * platform routes it there, eg, esp-idf's VFS, see freertos-pipe.c
+	 */
+	n = (int)recv(wsi->io->desc.sockfd, s, sizeof(s), 0);
+#else
 	n = (int)read(wsi->io->desc.sockfd, s, sizeof(s));
+#endif
 	(void)n;
 	/*
 	 * Only treat a real read error as a reason to close the pipe wsi.

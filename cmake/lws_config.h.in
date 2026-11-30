@@ -22,6 +22,7 @@
 #define LWS_MAX_SMP ${LWS_MAX_SMP}
 
 #cmakedefine LWS_ESP_PLATFORM
+#cmakedefine LWS_PICO_PLATFORM
 #cmakedefine LWS_LIBRARY_VERSION_NUMBER
 
 #cmakedefine LWS_EXT_PTHREAD_LIBRARIES

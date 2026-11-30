@@ -69,10 +69,23 @@ lws_poll_listen_fd(struct lws_pollfd *fd)
 	return select(fd->fd + 1, &readfds, NULL, NULL, &tv);
 }
 
+/*
+ * Sockets are lwIP's: the plain posix names close(), fcntl(), read(), write()
+ * only reach lwIP where the platform routes them there, eg, esp-idf's VFS.
+ * Elsewhere, eg, the pico sdk, they're newlib's, that know nothing of
+ * sockets, so we always use lwIP's own.
+ *
+ * Not lwip_fcntl() with O_NONBLOCK either: lwIP has its own O_NONBLOCK
+ * unless it sees the libc's fcntl.h, which it may not where we do.  FIONBIO
+ * is only lwIP's.
+ */
+
 int
 lws_plat_set_nonblocking(lws_sockfd_type fd)
 {
-	return fcntl(fd, F_SETFL, O_NONBLOCK) < 0;
+	int nb = 1;
+
+	return lwip_ioctl(fd, FIONBIO, &nb) < 0;
 }
 
 int
@@ -423,7 +436,7 @@ lws_plat_mbedtls_net_send(void *ctx, const uint8_t *buf, size_t len)
 	if (fd < 0)
 		return MBEDTLS_ERR_NET_INVALID_CONTEXT;
 
-	ret = write(fd, buf, len);
+	ret = lwip_send(fd, buf, len, 0);
 	if (ret >= 0)
 		return ret;
 
@@ -448,7 +461,7 @@ lws_plat_mbedtls_net_recv(void *ctx, unsigned char *buf, size_t len)
 	if (fd < 0)
 		return MBEDTLS_ERR_NET_INVALID_CONTEXT;
 
-	ret = (int)read(fd, buf, len);
+	ret = (int)lwip_recv(fd, buf, len, 0);
 	if (ret >= 0)
 		return ret;
 

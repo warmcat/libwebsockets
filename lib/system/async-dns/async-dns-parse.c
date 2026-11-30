@@ -775,8 +775,11 @@ lws_async_dns_estimate(const char *name, void *opaque, uint32_t ttl,
 
 	switch (type) {
 	case LWS_ADNS_RECORD_AAAA:
+#if defined(LWS_WITH_IPV6)
 		est->ai += adns_align_len(sizeof(struct addrinfo) +
 					  sizeof(struct sockaddr_in6));
+#endif
+		/* without v6, lws_async_dns_store() skips it */
 		break;
 
 	case LWS_ADNS_RECORD_A:
@@ -875,8 +878,19 @@ lws_async_dns_store(const char *name, void *opaque, uint32_t ttl,
 		return 0;
 	}
 
+#if defined(LWS_WITH_IPV6)
 	i = type == LWS_ADNS_RECORD_AAAA ? sizeof(struct sockaddr_in6) :
 					   sizeof(struct sockaddr_in);
+#else
+	/*
+	 * A v4-only build, eg, on an lwIP without v6, can't use an AAAA, and
+	 * may not even have a sockaddr_in6 to put it in
+	 */
+	if (type == LWS_ADNS_RECORD_AAAA)
+		return 0;
+
+	i = sizeof(struct sockaddr_in);
+#endif
 
 	if ((const uint8_t *)adst->pos + adns_align_len(
 				sizeof(struct addrinfo) + i) > adst->ai_end) {
@@ -897,9 +911,7 @@ lws_async_dns_store(const char *name, void *opaque, uint32_t ttl,
 						AF_INET6 : AF_INET;
 	adst->pos->ai_socktype = SOCK_STREAM;
 	adst->pos->ai_protocol = IPPROTO_UDP; /* no meaning */
-	adst->pos->ai_addrlen = type == LWS_ADNS_RECORD_AAAA ?
-						sizeof(struct sockaddr_in6) :
-						sizeof(struct sockaddr_in);
+	adst->pos->ai_addrlen = (socklen_t)i;
 	adst->pos->ai_canonname = (char *)adst->name;
 	adst->pos->ai_addr = (struct sockaddr *)&adst->pos[1];
 	adst->pos->ai_next = NULL;

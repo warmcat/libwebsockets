@@ -29,11 +29,17 @@
 #endif
 
 /*
- * Without esp_timer, lws_now_usecs() is gettimeofday() time, so it steps when
- * the system clock is set, and scheduled suls must be moved by the same step
+ * Without esp_timer or the pico-sdk timer, lws_now_usecs() is gettimeofday()
+ * time, so it steps when the system clock is set, and scheduled suls must be
+ * moved by the same step
  */
-#if !defined(LWS_ESP_PLATFORM)
+#if !defined(LWS_ESP_PLATFORM) && !defined(LWS_PICO_PLATFORM)
 #define LWS_PLAT_NOW_USECS_IS_SYSTIME
+#endif
+
+/* ESP-IDF code placement attribute, meaningless elsewhere */
+#if !defined(LWS_ESP_PLATFORM) && !defined(IRAM_ATTR)
+#define IRAM_ATTR
 #endif
 
 #if defined(LWS_AMAZON_RTOS)
@@ -69,16 +75,20 @@
 #endif
  #include <semphr.h>
 #else
+#if defined(LWS_ESP_PLATFORM)
  #include "freertos/timers.h"
  #include "freertos/semphr.h"
-#if defined(LWS_ESP_PLATFORM)
  #include <esp_attr.h>
 #if !defined(ETHER_ADDR_LEN)
 #define ETHER_ADDR_LEN 6
 #endif
-#endif
  #include <esp_system.h>
  #include <esp_task_wdt.h>
+#else
+ #include <FreeRTOS.h>
+ #include <timers.h>
+ #include <semphr.h>
+#endif
 #endif
 
 #if defined(LWS_ESP_PLATFORM)
@@ -111,6 +121,17 @@ lws_plat_realloc_arena(void *ptr, size_t size, int arena);
 
 #include <lwip/sockets.h>
 
+/*
+ * lws reads the C library's errno after lwIP socket calls.  With
+ * LWIP_PROVIDE_ERRNO, lwIP sets a plain "int errno" of its own instead (the
+ * pico-sdk's cyw43 lwIP + FreeRTOS library defines it), so lws never sees
+ * EWOULDBLOCK and closes connections as if a read had failed.  Fix it in
+ * lwipopts.h: #undef LWIP_PROVIDE_ERRNO, #define LWIP_ERRNO_STDINCLUDE 1
+ */
+#if defined(LWIP_PROVIDE_ERRNO) && !defined(LWS_ESP_PLATFORM)
+#error "lwIP must use the C library errno: in lwipopts.h, #undef LWIP_PROVIDE_ERRNO and #define LWIP_ERRNO_STDINCLUDE 1"
+#endif
+
  #if defined(LWS_BUILTIN_GETIFADDRS)
   #include "./misc/getifaddrs.h"
  #endif
@@ -138,7 +159,8 @@ lws_plat_realloc_arena(void *ptr, size_t size, int arena);
 #define MSG_NOSIGNAL 0
 #endif
 
-#define compatible_close(x) close(x)
+/* lwIP's, see lws_plat_set_nonblocking() */
+#define compatible_close(x) lwip_close(x)
 #define lws_plat_socket_offset() LWIP_SOCKET_OFFSET
 
 struct lws_context;
@@ -195,4 +217,24 @@ lws_plat_timer_delete_sync(TimerHandle_t t);
 #define LWS_PLAT_TIMER_START_FROM_ISR(ptr) xTimerStartFromISR(ptr, NULL)
 #define LWS_PLAT_TIMER_STOP(ptr)	xTimerStop(ptr, 0)
 
+/*
+ * Free heap, for lws' heap reporting.  On ESP-IDF it is the IDF heap.  The
+ * pico-sdk FreeRTOS builds use newlib malloc for everything (heap_3), so it is
+ * what newlib has free plus what sbrk() can still hand it.  Otherwise it is the
+ * FreeRTOS heap_4 / heap_5 pool.
+ */
+#if defined(LWS_ESP_PLATFORM)
+#define lws_plat_free_heap() ((size_t)esp_get_free_heap_size())
+#elif defined(LWS_PICO_PLATFORM)
+size_t
+lws_plat_free_heap(void);
 
+/* storage offset of the partition lws_ota just wrote an image into, or 0 */
+extern uint32_t lws_pico_flash_update_ofs;
+
+/* takes over the watchdog if this is a trial boot of an OTA image */
+void
+lws_pico_ota_trial_check(void);
+#else
+#define lws_plat_free_heap() ((size_t)xPortGetFreeHeapSize())
+#endif

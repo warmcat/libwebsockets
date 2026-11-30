@@ -1664,7 +1664,7 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 			n = st ? atoi(st) : 0;
 			if (n < 200 || n > 299) {
 				if (ah)
-					ah->http_response = (unsigned int)n;
+					ah->http_response = (ah_data_idx_t)n;
 				lws_snprintf(wt_cce, sizeof(wt_cce),
 					     "HS: WT CONNECT refused %d", n);
 				lwsl_wsi_notice(wsi, "%s", wt_cce);
@@ -1825,7 +1825,7 @@ lws_client_interpret_server_handshake(struct lws *wsi)
     ah = wsi->stream.ah;
 #endif
 	if (ah)
-		ah->http_response = (unsigned int)n;
+		ah->http_response = (ah_data_idx_t)n;
 
 	if (n >= 100 && n < 200 && n != 101 && !wsi->client_mux_substream) {
 		/*

@@ -1189,6 +1189,17 @@ malformed_l:
 
 		h->wsi = wsi; /* since we accept the wsi is bound to the SS,
 			       * ensure the SS feels the same way about the wsi */
+
+		if (h->u.http.u.h1.credit_on) {
+			/* see secstream_tx_credit_add_h1() */
+			h->u.http.u.h1.rx_credit -= (int32_t)len;
+			if (h->u.http.u.h1.rx_credit <= 0 &&
+			    !h->u.http.u.h1.rx_paused) {
+				h->u.http.u.h1.rx_paused = 1;
+				lws_rx_flow_control(wsi, 0);
+			}
+		}
+
 		r = h->info.rx(ss_to_userobj(h), (const uint8_t *)in, len, f);
 		if (r != LWSSSSRET_OK)
 			return _lws_ss_handle_state_ret_CAN_DESTROY_HANDLE(r, wsi, &h);
@@ -1573,6 +1584,9 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 	size_t used_in, used_out;
 	lws_strexp_t exp;
 
+	/* a new connection, eg, after a redirect, isn't paused yet */
+	h->u.http.u.h1.rx_paused = 0;
+
 	/* i.path on entry is used to override the policy urlpath if not "" */
 
 	if (i->path[0])
@@ -1629,10 +1643,45 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 }
 
 
+/*
+ * h1 has no flow control of its own.  A user managing its rx by tx credit,
+ * eg, lws_flow for lws_ota, gets it by us not reading the connection once it
+ * has had what it allowed, so tcp stalls the peer until it adds more.  Until
+ * the user first adds credit, rx is unrestricted as it always was.  We may
+ * overshoot the allowance by what one read brings.
+ */
+
+static int
+secstream_tx_credit_add_h1(lws_ss_handle_t *h, int add)
+{
+	int64_t c = (int64_t)h->u.http.u.h1.rx_credit + add;
+
+	h->u.http.u.h1.credit_on = 1;
+	h->u.http.u.h1.rx_credit = c > INT32_MAX ? INT32_MAX :
+				   (c < INT32_MIN ? INT32_MIN : (int32_t)c);
+
+	if (h->wsi && h->u.http.u.h1.rx_paused &&
+	    h->u.http.u.h1.rx_credit > 0) {
+		h->u.http.u.h1.rx_paused = 0;
+		lws_rx_flow_control(h->wsi, 1);
+	}
+
+	return 0;
+}
+
+static int
+secstream_tx_credit_est_h1(lws_ss_handle_t *h)
+{
+	return h->u.http.u.h1.credit_on && h->u.http.u.h1.rx_credit > 0 ?
+					(int)h->u.http.u.h1.rx_credit : 0;
+}
+
 const struct ss_pcols ss_pcol_h1 = {
 	"h1",
 	"http/1.1",
 	&protocol_secstream_h1,
 	secstream_connect_munge_h1,
-	NULL, NULL, NULL
+	secstream_tx_credit_add_h1,
+	secstream_tx_credit_est_h1,
+	NULL
 };

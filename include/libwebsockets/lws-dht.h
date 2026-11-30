@@ -716,6 +716,8 @@ lws_dht_dump_tables(struct lws_dht_ctx *ctx);
  *
  * \return total number of nodes filled (v4 + v6).
  */
+struct sockaddr_in6; /* opaque here, and absent on v4-only stacks */
+
 LWS_VISIBLE LWS_EXTERN int
 lws_dht_get_nodes(struct lws_dht_ctx *ctx, struct sockaddr_in *sin, int *num,
 		  struct sockaddr_in6 *sin6, int *num6);

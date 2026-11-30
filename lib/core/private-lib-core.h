@@ -238,6 +238,27 @@ lws_lc_tag(lws_lifecycle_t *lc);
 
 extern lws_log_cx_t log_cx;
 
+#if defined(LWS_WITH_NETWORK)
+/* the running internet check ended: start any waiting for a new address */
+void
+lws_system_cpd_kick(struct lws_context *cx);
+
+/*
+ * How the boot is going, at NOTICE, always "boot: ..." while we're on the way
+ * to OPERATIONAL the first time, so it can be followed without a display.
+ * Afterwards, the same events are "net: ...".
+ */
+void
+lws_boot_note(struct lws_context *cx, const char *format, ...)
+	LWS_FORMAT(2);
+
+#if defined(LWS_WITH_SYS_STATE)
+/* the boot is held at system state target, waiting for why: said once */
+void
+lws_boot_wait(struct lws_context *cx, int target, const char *why);
+#endif
+#endif
+
 /*
  * More than one thread may log, not only with SMP or the threadpool: the
  * async queue's workers and the txpacer thread log from inside lws, and
@@ -634,6 +655,15 @@ struct lws_context {
 	struct lws_ss_handle			*ss_cpd;
 #endif
 	lws_sorted_usec_list_t			sul_cpd_defer;
+	lws_sorted_usec_list_t			sul_cpd_next;
+	/*
+	 * Internet checks for new addresses go out bound to that address, so
+	 * each says if its own family gets through.  [0] is IPv4, [1] IPv6.
+	 */
+	char					cpd_pend_ads[2][48];
+	/* address the running check is bound to, "" for any */
+	char					cpd_ads[48];
+	uint8_t					cpd_fam_res[2];
 
 #if defined(LWS_WITH_DLO)
 	lws_dll2_owner_t			fonts;
@@ -760,6 +790,15 @@ struct lws_context {
 #endif
 #if defined(LWS_WITH_DRIVERS)
 	lws_netdevs_t			netdevs;
+#if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_SERVER) && \
+    defined(LWS_WITH_SYS_SMD)
+	struct lws_wifi_provision	*wifi_prov;
+	/* the one becoming an AP to be given wifi credentials, if any */
+	const struct lws_wifi_provision_info *wifi_prov_info;
+	uint8_t				wifi_prov_owned;
+	/* we created it at boot, not the user code */
+	uint8_t				wifi_prov_disable;
+#endif
 #endif
 
 #if defined(LWS_WITH_SYS_ASYNC_DNS)
@@ -1110,6 +1149,14 @@ struct lws_context {
 #endif
 	/* some interface has acquired an IP, via SMD "ipacq" */
 	uint8_t		ipacq_seen;
+	/* we reached OPERATIONAL once: progress is no longer "boot:" */
+	unsigned int boot_done:1;
+
+#if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_SYS_STATE)
+	/* when the boot began waiting at boot_wait_state, see lws_boot_wait() */
+	lws_usec_t			us_boot_wait;
+	int				boot_wait_state;
+#endif
 
 	unsigned short count_threads;
 	unsigned short undestroyed_threads;
@@ -1127,6 +1174,8 @@ struct lws_context {
 	uint8_t max_fi;
 	uint8_t captive_portal_detect;
 	uint8_t captive_portal_detect_type;
+	uint8_t cpd_af; /* AF_ the check connected over, 0 = unknown */
+	uint8_t cpd_reported; /* the running check has its result */
 
 	uint8_t		destroy_state; /* enum lws_context_destroy */
 

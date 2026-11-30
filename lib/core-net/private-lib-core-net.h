@@ -1709,6 +1709,8 @@ typedef struct lws_ota {
 	struct lws_context		*cx;
 
 	uint64_t			unixtime;
+	lws_usec_t			us_deadline;
+	/**< when the stream timeout we set is due, or 0, see ota_timeout() */
 
 	lws_ota_async_t			async_last;
 	lws_ota_ret_t			async_r;
@@ -1742,6 +1744,9 @@ typedef struct lws_ota {
 	/**< the image connection is gone, no more compressed data will come */
 
 	uint8_t				async_completed;
+	uint8_t				manifest_rxed;
+	/**< the manifest fetch's body is all in buf, it's checked if the
+	 * server ACKs the transaction */
 } lws_ota_t;
 #endif
 

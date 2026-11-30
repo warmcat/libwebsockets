@@ -94,6 +94,11 @@ typedef struct lws_ss_handle {
 
 	struct lws		*wsi;	  /**< the stream wsi if any */
 	/*
+	 * Source address client connections bind to, or NULL for any.  Only
+	 * lws' own streams set it, eg, an internet check for a new address
+	 */
+	const char		*iface;
+	/*
 	 * Why the last connection ended, kept from its wsi when it went: see
 	 * lws_ss_close_cause()
 	 */
@@ -154,9 +159,14 @@ typedef struct lws_ss_handle {
 
 			union {
 				struct { /* LWSSSP_H1 */
-#if defined(WIN32) || defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
-					uint8_t dummy;
-#endif
+					int32_t rx_credit;
+					/**< rx the user still allows us,
+					 * while credit_on */
+					uint8_t credit_on:1;
+					/**< the user manages our rx by
+					 * tx credit, eg, lws_flow */
+					uint8_t rx_paused:1;
+					/**< we stopped reading the conn */
 				} h1;
 				struct { /* LWSSSP_H2 */
 #if defined(WIN32) || defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
