@@ -224,7 +224,9 @@ smd_cb(void *opaque, lws_smd_class_t c, lws_usec_t ts, void *buf, size_t len)
 	ssi.user_alloc			= sizeof(fec_t);
 	ssi.streamtype			= "fecraw";
 
-	locked(&creating_template, 1);
+	pthread_mutex_lock(&lock);
+	creating_template = 1;
+	pthread_mutex_unlock(&lock);
 	r = lws_ss_create(context, 0, &ssi, NULL, &server, NULL, NULL);
 	pthread_mutex_lock(&lock);
 	creating_template = 0;
@@ -263,14 +265,13 @@ client_thread(void *d)
 
 	tv.tv_sec = 10;
 	tv.tv_usec = 0;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
-
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
 	sin.sin_port = htons((uint16_t)port);
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	if (connect(fd, (struct sockaddr *)&sin, sizeof(sin))) {
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv)) ||
+	    connect(fd, (struct sockaddr *)&sin, sizeof(sin))) {
 		lwsl_err("%s: client %d: connect failed\n", __func__, c->idx);
 		c->fails++;
 		goto out;

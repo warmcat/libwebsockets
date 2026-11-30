@@ -270,13 +270,12 @@ peer_open(struct sess *s)
 
 	tv.tv_sec = 3;
 	tv.tv_usec = 0;
-	setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv,
-		   sizeof(tv));
-
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (bind(s->fd, (struct sockaddr *)&sin, sizeof(sin)) ||
+	if (setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv,
+		       sizeof(tv)) ||
+	    bind(s->fd, (struct sockaddr *)&sin, sizeof(sin)) ||
 	    getsockname(s->fd, (struct sockaddr *)&sin, &sl))
 		return 1;
 	s->port = ntohs(sin.sin_port);
