@@ -2398,8 +2398,6 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 #if defined(LWS_WITH_CLIENT)
 		if (lwsi_role_client(wsi) && !lws_wsi_client_nwsi_migrated(wsi) &&
 		    !(h2n->flags & LWS_H2_FLAG_SETTINGS_ACK)) {
-			struct lws_h2_protocol_send *pps;
-
 			/*
 			 * Migrate the original client ask on to substream 1.
 			 *
@@ -2603,16 +2601,14 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 
 			lws_callback_on_writable(h2n->swsi);
 
-			if (!wsi->h2_acked_settings ||
-			    !(wsi->flags & LCCSCF_H2_QUIRK_NGHTTP2_END_STREAM)
-			) {
-				pps = lws_h2_new_pps(LWS_H2_PPS_ACK_SETTINGS);
-				if (!pps)
-					return 1;
-				lws_pps_schedule(wsi, pps);
-				lwsl_info("%s: SETTINGS ack PPS\n", __func__);
-				wsi->h2_acked_settings = 1;
-			}
+			/*
+			 * Its ack was queued when its frame header came, as
+			 * every SETTINGS' is (lws_h2_parse_frame_header()):
+			 * not again from here.  One SETTINGS has one ack
+			 * (RFC 9113 6.5.3), and this one had two, unless
+			 * LCCSCF_H2_QUIRK_NGHTTP2_END_STREAM, while the
+			 * first was still queued
+			 */
 
 			/* also attach any queued guys */
 
