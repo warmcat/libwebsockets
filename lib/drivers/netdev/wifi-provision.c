@@ -27,6 +27,8 @@
  */
 
 #include "private-lib-core.h"
+/* the settings' icons, from contrib/assets, see lib/drivers/CMakeLists.txt */
+#include "lws-wifi-settings-icons.h"
 
 #define PROV_PORT_DEFAULT		80
 #define PROV_JOIN_WAIT_S_DEFAULT	60
@@ -394,6 +396,21 @@ page_restarting(struct lws_wifi_provision *p, lws_html_w_t *w)
 
 /* send what's in pss->page, or the file, as the response */
 
+/*
+ * A status of its own, eg, 404, then done with the transaction: on h1
+ * lws_return_http_status() leaves that to us, and a connection kept alive
+ * without it never sees the browser's next request on it, eg, for an icon
+ */
+
+static int
+prov_status(struct lws *wsi, unsigned int code)
+{
+	if (lws_return_http_status(wsi, code, NULL))
+		return -1;
+
+	return lws_http_transaction_completed(wsi) ? -1 : 0;
+}
+
 static int
 respond(struct lws *wsi, struct pss *pss, unsigned int code,
 	const char *mimetype)
@@ -422,8 +439,7 @@ respond_page(struct lws *wsi, struct pss *pss, lws_html_w_t *w)
 
 	if (n < 0) {
 		lwsl_err("%s: page too big\n", __func__);
-		return lws_return_http_status(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-					      NULL) ? -1 : 0;
+		return prov_status(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR);
 	}
 
 	pss->len = (size_t)n;
@@ -475,9 +491,7 @@ http_get(struct lws_wifi_provision *p, struct lws *wsi, struct pss *pss,
 					  page_css, p->i.css ? p->i.css : "");
 			r = lws_html_w_len(&w, pss->page);
 			if (r < 0)
-				return lws_return_http_status(wsi,
-					HTTP_STATUS_INTERNAL_SERVER_ERROR,
-					NULL) ? -1 : 0;
+				return prov_status(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR);
 			pss->len = (size_t)r;
 
 			return respond(wsi, pss, HTTP_STATUS_OK, "text/css");
@@ -502,8 +516,7 @@ http_get(struct lws_wifi_provision *p, struct lws *wsi, struct pss *pss,
 					       pss->file->mimetype);
 			}
 
-		return lws_return_http_status(wsi, HTTP_STATUS_NOT_FOUND,
-					      NULL) ? -1 : 0;
+		return prov_status(wsi, HTTP_STATUS_NOT_FOUND);
 	}
 
 	if (page_alloc(pss, &w))
@@ -642,8 +655,7 @@ http_post(struct lws_wifi_provision *p, struct lws *wsi, struct pss *pss)
 
 	if (lws_netdev_credentials_add(nds, ssid, pl ? pass : "")) {
 		lwsl_err("%s: unable to store credentials\n", __func__);
-		return lws_return_http_status(wsi,
-				HTTP_STATUS_INTERNAL_SERVER_ERROR, NULL) ? -1 : 0;
+		return prov_status(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR);
 	}
 
 	lwsl_user("%s: stored credentials for %s\n", __func__, ssid);
@@ -659,8 +671,7 @@ http_post(struct lws_wifi_provision *p, struct lws *wsi, struct pss *pss)
 	return respond_page(wsi, pss, &w);
 
 bad:
-	return lws_return_http_status(wsi, HTTP_STATUS_BAD_REQUEST, NULL) ?
-									-1 : 0;
+	return prov_status(wsi, HTTP_STATUS_BAD_REQUEST);
 }
 
 static int
@@ -736,8 +747,7 @@ callback_provision(struct lws *wsi, enum lws_callback_reasons reason,
 
 		if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI)) {
 			if (strcmp((const char *)in, "/") && *(const char *)in)
-				return lws_return_http_status(wsi,
-					HTTP_STATUS_NOT_FOUND, NULL) ? -1 : 0;
+				return prov_status(wsi, HTTP_STATUS_NOT_FOUND);
 			/* the form comes in the body */
 			pss->post = 1;
 
@@ -772,8 +782,7 @@ callback_provision(struct lws *wsi, enum lws_callback_reasons reason,
 
 		if (!pss->spa)
 			/* an empty form */
-			return lws_return_http_status(wsi,
-					HTTP_STATUS_BAD_REQUEST, NULL) ? -1 : 0;
+			return prov_status(wsi, HTTP_STATUS_BAD_REQUEST);
 
 		lws_spa_finalize(pss->spa);
 		n = http_post(p, wsi, pss);
@@ -976,6 +985,8 @@ prov_ap_start(struct lws_wifi_provision *p)
 #endif
 
 	lwsl_user("%s: join %s, then visit %s\n", __func__, p->ssid, p->url);
+	lws_boot_note(p->i.cx, "no usable wifi credentials: we're AP %s, "
+			       "set them at %s", p->ssid, p->url);
 	p->ap = 1;
 
 	prov_led(p, &lws_pwmseq_double_blink_endless);
@@ -1214,6 +1225,11 @@ lws_wifi_provision_create(const lws_wifi_provision_info_t *i)
 		return NULL;
 
 	p->i = *i;
+	if (!p->i.files) {
+		/* the icons the settings refer to, if we're not given any */
+		p->i.files = lws_wifi_settings_icons;
+		p->i.count_files = LWS_ARRAY_SIZE(lws_wifi_settings_icons);
+	}
 
 	p->protocols[0].name = "lws-wifi-provision";
 	p->protocols[0].callback = callback_provision;
@@ -1258,6 +1274,13 @@ lws_wifi_provision_create(const lws_wifi_provision_info_t *i)
 			prov_hold_start(p);
 	}
 
+	/*
+	 * The context knows of us, so it doesn't make another one at boot.
+	 * If user code made us, it's still the one to destroy us.
+	 */
+	if (!i->cx->wifi_prov)
+		i->cx->wifi_prov = p;
+
 	h = prov_creds_hopeless(p);
 	if (h > 0) {
 		lwsl_notice("%s: no usable wifi credentials\n", __func__);
@@ -1292,6 +1315,11 @@ lws_wifi_provision_destroy(struct lws_wifi_provision **pp)
 		lws_smd_unregister(p->smd);
 
 	prov_ap_stop(p);
+
+	if (p->i.cx->wifi_prov == p) {
+		p->i.cx->wifi_prov = NULL;
+		p->i.cx->wifi_prov_owned = 0;
+	}
 
 	lws_free(p);
 	*pp = NULL;

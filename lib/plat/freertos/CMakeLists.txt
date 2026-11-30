@@ -50,6 +50,20 @@ if (LWS_ESP_PLATFORM AND LWS_WITH_DRIVERS)
 		list(APPEND SOURCES plat/freertos/esp32/drivers/netdev/wifi-esp32.c)
 	endif()
 endif()
+if (LWS_PICO_PLATFORM)
+	list(APPEND SOURCES plat/freertos/pico/pico-kv.c
+			    plat/freertos/pico/kv-image.c
+			    plat/freertos/pico/pico-part.c)
+	if (LWS_WITH_DRIVERS)
+		list(APPEND SOURCES
+			    plat/freertos/pico/drivers/settings-pico.c)
+		if (LWS_WITH_NETWORK)
+			list(APPEND SOURCES
+			    plat/freertos/pico/drivers/netdev/wifi-pico.c
+			    plat/freertos/pico/drivers/netdev/dhcps-pico.c)
+		endif()
+	endif()
+endif()
 if (LWS_WITH_FILE_OPS)
 	list(APPEND SOURCES plat/freertos/freertos-file.c)
 endif()
@@ -62,6 +76,9 @@ endif()
 
 if (LWS_ESP_PLATFORM AND LWS_WITH_OTA)
 	list(APPEND SOURCES plat/freertos/esp32/esp32-lws_ota.c)
+endif()
+if (LWS_PICO_PLATFORM AND LWS_WITH_OTA)
+	list(APPEND SOURCES plat/freertos/pico/pico-lws_ota.c)
 endif()
 
 

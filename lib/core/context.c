@@ -85,6 +85,76 @@ static const char * system_state_names[] = {
 
 
 /*
+ * Boot progress, see lws_boot_note() in private-lib-core.h
+ */
+
+void
+lws_boot_wait(struct lws_context *cx, int target, const char *why)
+{
+	if (cx->boot_done || cx->boot_wait_state == target)
+		return;
+
+	cx->boot_wait_state = target;
+	cx->us_boot_wait = lws_now_usecs();
+
+	lwsl_cx_notice(cx, "boot: %s: waiting for %s",
+		       system_state_names[target], why);
+}
+
+/* the boot arrived at a state on its way to OPERATIONAL */
+
+static void
+lws_boot_reached(struct lws_context *cx, int st)
+{
+#if (_LWS_ENABLED_LOGS & LLL_NOTICE)
+	lws_usec_t now = lws_now_usecs(), w;
+#endif
+
+	if (cx->boot_done || st <= LWS_SYSTATE_UNKNOWN ||
+	    st > LWS_SYSTATE_OPERATIONAL)
+		return;
+
+#if (_LWS_ENABLED_LOGS & LLL_NOTICE)
+	if (cx->boot_wait_state == st) {
+		w = now - cx->us_boot_wait;
+		lwsl_cx_notice(cx, "boot: %s, after waiting %d.%ds",
+			       system_state_names[st],
+			       (int)(w / LWS_US_PER_SEC),
+			       (int)((w / (LWS_US_PER_SEC / 10)) % 10));
+	} else
+		lwsl_cx_notice(cx, "boot: %s", system_state_names[st]);
+#endif
+
+	if (st != LWS_SYSTATE_OPERATIONAL)
+		return;
+
+#if (_LWS_ENABLED_LOGS & LLL_NOTICE)
+	w = now - cx->time_up;
+	lwsl_cx_notice(cx, "boot: completed in %d.%ds",
+		       (int)(w / LWS_US_PER_SEC),
+		       (int)((w / (LWS_US_PER_SEC / 10)) % 10));
+#endif
+	cx->boot_done = 1;
+}
+
+#endif /* SYS_STATE */
+
+void
+lws_boot_note(struct lws_context *cx, const char *format, ...)
+{
+	char buf[192];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(buf, sizeof(buf), format, ap);
+	va_end(ap);
+
+	lwsl_cx_notice(cx, "%s: %s", cx->boot_done ? "net" : "boot", buf);
+}
+
+#if defined(LWS_WITH_SYS_STATE)
+
+/*
  * Handle provoking protocol init when we pass through the right system state
  */
 
@@ -101,6 +171,9 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 #endif
 	int n;
 
+	if (current == target)
+		lws_boot_reached(context, current);
+
 	/*
 	 * Deal with any attachments that were waiting for the right state
 	 * to come along
@@ -113,6 +186,17 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 	    (!context->system_ops || !context->system_ops->stdin_rx))
 		return 0; /* move on */
 
+#if defined(LWS_WITH_DRIVERS) && defined(LWS_WITH_NETWORK)
+	/*
+	 * With lws netdevs, eg, wifi on an embedded device, wait here for one
+	 * of them to get an address.  If it may not, eg, it has no wifi
+	 * credentials it can use, lws_netdev_boot_dhcp() also arranges for us
+	 * to be an AP to be given some.
+	 */
+	if (target == LWS_SYSTATE_DHCP && lws_netdev_boot_dhcp(context))
+		return 1;
+#endif
+
 #if defined(LWS_WITH_SYS_DHCP_CLIENT)
 	if (target == LWS_SYSTATE_DHCP) {
 		/*
@@ -120,14 +204,17 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 		 * configured for operation with DHCP
 		 */
 
-		if (!lws_dhcpc_status(context, NULL))
+		if (!lws_dhcpc_status(context, NULL)) {
+			lws_boot_wait(context, target, "lws dhcp client");
 			return 1;
+		}
 	}
 #endif
 
 #if defined(LWS_WITH_SYS_NTPCLIENT)
 	if (target == LWS_SYSTATE_TIME_VALID) {
 		if (lws_now_secs() < LWS_SYSTEM_TIME_PLAUSIBLE_SECS) {
+			lws_boot_wait(context, target, "the time, by ntp");
 			lws_ntpc_trigger(context);
 
 			return 1;
@@ -141,6 +228,15 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 		if (context->systime_src == LWS_SYSTIME_SRC_RTC)
 			lws_ntpc_trigger(context);
 	}
+#else
+	/*
+	 * Nothing in lws can set the time: say so, rather than seem to have
+	 * found it
+	 */
+	if (target == LWS_SYSTATE_TIME_VALID &&
+	    lws_now_secs() < LWS_SYSTEM_TIME_PLAUSIBLE_SECS)
+		lws_boot_note(context, "TIME_VALID: the clock is unset, and "
+			      "there's no ntp client built in to set it");
 #endif
 
 #if defined(LWS_WITH_OTA)
@@ -175,6 +271,7 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 	    context->netlink &&
 	    !context->nl_initial_done) {
 		lwsl_cx_info(context, "waiting for netlink coldplug");
+		lws_boot_wait(context, target, "the routes, by netlink");
 
 		return 1;
 	}
@@ -193,6 +290,7 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 
 	if (target == LWS_SYSTATE_DNS && !lws_adns_gate_ok(context)) {
 		lwsl_cx_info(context, "waiting for async dns servers");
+		lws_boot_wait(context, target, "dns servers");
 
 		lws_adns_kick(context);
 
@@ -255,6 +353,8 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 		 * interface, driven by SMD
 		 */
 
+		lws_boot_wait(context, target, "an address on an interface");
+
 		return 1;
 	}
 #endif
@@ -310,6 +410,10 @@ lws_context_creation_completion_cb(lws_sorted_usec_list_t *sul)
 #endif /* WITH_SYS_STATE */
 
 #if defined(LWS_WITH_SYS_SMD)
+static void
+lws_system_cpd_check_address(struct lws_context *cx, const char *ads,
+			     size_t len);
+
 static int
 lws_system_smd_cb(void *opaque, lws_smd_class_t _class, lws_usec_t timestamp,
 		  void *buf, size_t len)
@@ -329,6 +433,15 @@ lws_system_smd_cb(void *opaque, lws_smd_class_t _class, lws_usec_t timestamp,
 		lws_ss_network_improved(cx);
 #endif
 
+	/*
+	 * What we knew about each family's internet went with the link: the
+	 * next addresses' checks will tell us again
+	 */
+	if (!lws_json_simple_strcmp(buf, len, "\"type\":", "linkdown")) {
+		cx->cpd_fam_res[0] = cx->cpd_fam_res[1] = LWS_CPD_UNKNOWN;
+		cx->cpd_pend_ads[0][0] = cx->cpd_pend_ads[1][0] = '\0';
+	}
+
 	/* something external requested CPD check */
 
 	if (!lws_json_simple_strcmp(buf, len, "\"trigger\":", "cpdcheck"))
@@ -344,8 +457,27 @@ lws_system_smd_cb(void *opaque, lws_smd_class_t _class, lws_usec_t timestamp,
 			 * on an interface, so system progress can continue
 			 * without waiting on the CPD answer
 			 */
+			const char *i, *a;
+			size_t il = 0, al = 0;
+			int v6 = 0;
+
+			i = lws_json_simple_find(buf, len, "\"if\":", &il);
+			a = lws_json_simple_find(buf, len, "\"ipv4\":", &al);
+			if (!a) {
+				a = lws_json_simple_find(buf, len, "\"ipv6\":",
+							 &al);
+				v6 = 1;
+			}
+			if (i && a)
+				lws_boot_note(cx, "%.*s has %s %.*s", (int)il, i,
+					      v6 ? "IPv6" : "IPv4", (int)al, a);
+
 			cx->ipacq_seen = 1;
-			lws_system_cpd_start(cx);
+			if (a)
+				/* check the internet from the new address */
+				lws_system_cpd_check_address(cx, a, al);
+			else
+				lws_system_cpd_start(cx);
 #if defined(LWS_WITH_SYS_STATE)
 			lws_state_transition_steps(&cx->mgr_system,
 						   LWS_SYSTATE_OPERATIONAL);
@@ -1099,6 +1231,12 @@ lws_create_context(const struct lws_context_creation_info *info)
 #endif
 
 
+#if defined(LWS_WITH_DRIVERS) && defined(LWS_WITH_NETWORK) && \
+    defined(LWS_WITH_SERVER) && defined(LWS_WITH_SYS_SMD)
+	context->wifi_prov_info = info->wifi_provision;
+	context->wifi_prov_disable = !!info->wifi_provision_disable;
+#endif
+
 #if defined(LWS_WITH_SYS_SMD)
 	context->smd_ttl_us = info->smd_ttl_us ? info->smd_ttl_us :
 #if defined(LWS_PLAT_FREERTOS)
@@ -1379,11 +1517,7 @@ lws_create_context(const struct lws_context_creation_info *info)
 #endif
 
 #if defined(LWS_PLAT_FREERTOS)
-#if defined(LWS_AMAZON_RTOS)
-	context->last_free_heap = xPortGetFreeHeapSize();
-#else
-	context->last_free_heap = esp_get_free_heap_size();
-#endif
+	context->last_free_heap = (uint32_t)lws_plat_free_heap();
 #endif
 
 #if defined(LWS_WITH_FILE_OPS)
@@ -2508,21 +2642,75 @@ free_context_fail2:
 }
 
 #if defined(LWS_WITH_NETWORK)
-int
-lws_system_cpd_start(struct lws_context *cx)
+
+/* the boot notes say it too */
+static const char *cname[] = { "Unknown", "OK", "Captive", "No internet" };
+
+/* 0 for IPv4, 1 for IPv6, -1 if we can't tell */
+
+static int
+lws_cpd_fam(int af)
 {
-        if (cx->options & LWS_SERVER_OPTION_CPD_BYPASS) {
-                lws_system_cpd_set(cx, LWS_CPD_INTERNET_OK);
-                return 0;
-        }
+	if (af == AF_INET)
+		return 0;
+#if defined(LWS_WITH_IPV6)
+	if (af == AF_INET6)
+		return 1;
+#endif
+	return -1;
+}
 
-        cx->captive_portal_detect = LWS_CPD_UNKNOWN;
+static int
+lws_cpd_ads_fam(const char *ads)
+{
+	lws_sockaddr46 sa46;
 
-        /* if there's a platform implementation, use it */
+	if (lws_sa46_parse_numeric_address(ads, &sa46))
+		return -1;
 
-        if (lws_system_get_ops(cx) &&
-            lws_system_get_ops(cx)->captive_portal_detect_request)
-                return lws_system_get_ops(cx)->captive_portal_detect_request(cx);
+	return lws_cpd_fam(sa46.sa4.sin_family);
+}
+
+static const char *fname[] = { "IPv4", "IPv6" };
+
+/*
+ * Start a check, bound to source address ads, or over anything if ads is
+ * NULL.  Only one runs at a time: the per-address ones wait their turn in
+ * cx->cpd_pend_ads, and are started again when the running one ends.
+ */
+
+static int
+lws_system_cpd_run(struct lws_context *cx, const char *ads)
+{
+	if (cx->options & LWS_SERVER_OPTION_CPD_BYPASS) {
+		lws_system_cpd_set(cx, LWS_CPD_INTERNET_OK);
+		return 0;
+	}
+
+#if defined(LWS_WITH_SECURE_STREAMS)
+	if (cx->ss_cpd) {
+		lwsl_cx_info(cx, "CPD already ongoing");
+		return 0;
+	}
+#endif
+
+	cx->cpd_reported = 0;
+	cx->cpd_af = 0;
+	lws_strncpy(cx->cpd_ads, ads ? ads : "", sizeof(cx->cpd_ads));
+
+	/*
+	 * A check over anything starts over.  One for a new address can only
+	 * add to what we know, about its family, so we keep the overall
+	 * result we have meanwhile.
+	 */
+	if (!ads)
+		cx->captive_portal_detect = LWS_CPD_UNKNOWN;
+
+	/* if there's a platform implementation, use it */
+
+	if (lws_system_get_ops(cx) &&
+	    lws_system_get_ops(cx)->captive_portal_detect_request)
+		return lws_system_get_ops(cx)->captive_portal_detect_request(cx);
 
 #if defined(LWS_WITH_SECURE_STREAMS)
 	/*
@@ -2533,6 +2721,78 @@ lws_system_cpd_start(struct lws_context *cx)
 	return 0;
 #endif
 }
+
+int
+lws_system_cpd_start(struct lws_context *cx)
+{
+	return lws_system_cpd_run(cx, NULL);
+}
+
+static void
+lws_system_cpd_next_cb(lws_sorted_usec_list_t *sul)
+{
+	struct lws_context *cx =
+		     lws_container_of(sul, struct lws_context, sul_cpd_next);
+	char ads[sizeof(cx->cpd_ads)];
+	int n;
+
+	if (cx->being_destroyed)
+		return;
+
+#if defined(LWS_WITH_SECURE_STREAMS)
+	if (cx->ss_cpd)
+		return; /* we'll come back when it's done */
+#endif
+
+	for (n = 0; n < 2; n++)
+		if (cx->cpd_pend_ads[n][0]) {
+			lws_strncpy(ads, cx->cpd_pend_ads[n], sizeof(ads));
+			cx->cpd_pend_ads[n][0] = '\0';
+			lws_system_cpd_run(cx, ads);
+			return;
+		}
+}
+
+/*
+ * The running check ended (lws' own SS check calls this as it goes): if any
+ * new address is still waiting for its check, start the next one
+ */
+
+void
+lws_system_cpd_kick(struct lws_context *cx)
+{
+	lws_sul_schedule(cx, 0, &cx->sul_cpd_next, lws_system_cpd_next_cb, 1);
+}
+
+/*
+ * An interface got address ads: check the internet from it, so we learn
+ * about its family.  A platform's own check, or a bypass, can't be bound to
+ * an address, so they just run as they did.
+ */
+
+#if defined(LWS_WITH_SYS_SMD)
+static void
+lws_system_cpd_check_address(struct lws_context *cx, const char *ads,
+			     size_t len)
+{
+	char a[sizeof(cx->cpd_ads)];
+	int fam;
+
+	lws_strnncpy(a, ads, len, sizeof(a));
+	fam = lws_cpd_ads_fam(a);
+
+	if (fam < 0 || (cx->options & LWS_SERVER_OPTION_CPD_BYPASS) ||
+	    (lws_system_get_ops(cx) &&
+	     lws_system_get_ops(cx)->captive_portal_detect_request)) {
+		lws_system_cpd_start(cx);
+		return;
+	}
+
+	/* the newest address of a family is the one we want to know about */
+	lws_strncpy(cx->cpd_pend_ads[fam], a, sizeof(cx->cpd_pend_ads[fam]));
+	lws_system_cpd_kick(cx);
+}
+#endif
 
 static void
 lws_system_deferred_cb(lws_sorted_usec_list_t *sul)
@@ -2550,21 +2810,62 @@ lws_system_cpd_start_defer(struct lws_context *cx, lws_usec_t defer_us)
 			 lws_system_deferred_cb, defer_us);
 }
 
-#if (defined(LWS_WITH_SYS_STATE) && defined(LWS_WITH_SYS_SMD)) || (_LWS_ENABLED_LOGS & LLL_INFO)
-static const char *cname[] = { "Unknown", "OK", "Captive", "No internet" };
-#endif
-
 void
 lws_system_cpd_set(struct lws_context *cx, lws_cpd_result_t result)
 {
-	if (cx->captive_portal_detect != LWS_CPD_UNKNOWN)
+	lws_cpd_result_t overall = result;
+	char also[24];
+	int fam, n;
+
+	/* the first result a check reports is its answer */
+	if (cx->cpd_reported)
 		return;
+	cx->cpd_reported = 1;
 
 #if (_LWS_ENABLED_LOGS & LLL_INFO)
 	lwsl_cx_info(cx, "setting CPD result %s", cname[result]);
 #endif
 
-	cx->captive_portal_detect = (uint8_t)result;
+	also[0] = '\0';
+
+	if (cx->cpd_ads[0]) {
+		/*
+		 * A check from a new address only tells us about its own
+		 * family.  The internet is still OK if another family gets
+		 * there, eg, a network giving out IPv6 addresses that don't
+		 * get anywhere mustn't make it look like IPv4 is down too.
+		 */
+		fam = lws_cpd_ads_fam(cx->cpd_ads);
+		if (fam >= 0)
+			cx->cpd_fam_res[fam] = (uint8_t)result;
+
+		for (n = 0; n < 2; n++)
+			if (cx->cpd_fam_res[n] == LWS_CPD_INTERNET_OK) {
+				if (result != LWS_CPD_INTERNET_OK)
+					lws_snprintf(also, sizeof(also),
+						     " (%s is OK)", fname[n]);
+				overall = LWS_CPD_INTERNET_OK;
+			}
+
+		lws_boot_note(cx, "internet check from %s: %s%s",
+			      cx->cpd_ads, cname[result], also);
+	} else {
+		/*
+		 * A check over anything goes over whichever family wins the
+		 * connect race, so say which.  If it got nowhere, neither did.
+		 */
+		fam = lws_cpd_fam(cx->cpd_af);
+		if (fam >= 0)
+			cx->cpd_fam_res[fam] = (uint8_t)result;
+		else
+			cx->cpd_fam_res[0] = cx->cpd_fam_res[1] = (uint8_t)result;
+
+		lws_boot_note(cx, "internet check: %s%s%s", cname[result],
+			      fam >= 0 ? ", over " : "",
+			      fam >= 0 ? fname[fam] : "");
+	}
+
+	cx->captive_portal_detect = (uint8_t)overall;
 
 #if defined(LWS_WITH_SYS_STATE)
 #if defined(LWS_WITH_SYS_SMD)
@@ -2804,6 +3105,13 @@ lws_context_destroy(struct lws_context *context)
 
 		/* its fds go with the vhosts, nothing must re-arm it */
 		lws_tls_cert_watch_destroy(context);
+
+#if defined(LWS_WITH_DRIVERS) && defined(LWS_WITH_SERVER) && \
+    defined(LWS_WITH_SYS_SMD)
+		/* the AP we became at boot, if we're still one, and its vhost */
+		if (context->wifi_prov_owned)
+			lws_wifi_provision_destroy(&context->wifi_prov);
+#endif
 
 		if (context->protocol_init_done)
 			vh = lws_vhost_first(context);
@@ -3373,11 +3681,7 @@ next_l:
 		free(context->external_baggage_free_on_destroy);
 
 #if defined(LWS_PLAT_FREERTOS)
-#if defined(LWS_AMAZON_RTOS)
-		context->last_free_heap = xPortGetFreeHeapSize();
-#else
-		context->last_free_heap = esp_get_free_heap_size();
-#endif
+		context->last_free_heap = (uint32_t)lws_plat_free_heap();
 #endif
 
 #if defined(LWS_WITH_NETWORK) && defined(LWS_WITH_EVLIB_PLUGINS) && defined(LWS_WITH_EVENT_LIBS)

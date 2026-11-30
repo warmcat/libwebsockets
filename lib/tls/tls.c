@@ -757,7 +757,33 @@ lws_tls_server_conn_alpn(struct lws *wsi)
 #endif
 
 #if !defined(LWS_PLAT_OPTEE) && !defined(OPTEE_DEV_KIT)
-#if defined(LWS_PLAT_FREERTOS) && !defined(LWS_AMAZON_RTOS)
+#if defined(LWS_PICO_PLATFORM)
+/* the pico's flash kv store stands in for files, as nvs does on esp32 */
+int alloc_file(struct lws_context *context, const char *filename, uint8_t **buf,
+	       lws_filepos_t *amount)
+{
+	size_t s;
+
+	if (lws_plat_kv_get("lws-station", filename, NULL, &s))
+		return 1;
+
+	*buf = lws_malloc(s + 1, "alloc_file");
+	if (!*buf)
+		return 2;
+
+	if (lws_plat_kv_get("lws-station", filename, *buf, &s)) {
+		lws_free_set_NULL(*buf);
+		return 1;
+	}
+
+	*amount = s;
+	(*buf)[s] = '\0';
+
+	lwsl_notice("%s: kv: read %s, %d bytes\n", __func__, filename, (int)s);
+
+	return 0;
+}
+#elif defined(LWS_PLAT_FREERTOS) && !defined(LWS_AMAZON_RTOS)
 int alloc_file(struct lws_context *context, const char *filename, uint8_t **buf,
 	       lws_filepos_t *amount)
 {
@@ -1197,6 +1223,12 @@ lws_tls_use_any_upgrade_check_extant(const char *name)
 	}
 
 	if (lws_tls_extant(name))
+		return LWS_TLS_EXTANT_NO;
+#elif defined(LWS_PICO_PLATFORM)
+	size_t s;
+
+	n = lws_plat_kv_get("lws-station", name, NULL, &s);
+	if (n)
 		return LWS_TLS_EXTANT_NO;
 #else
 	nvs_handle nvh;

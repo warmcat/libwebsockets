@@ -300,12 +300,8 @@ lwsl_timestamp(int level, char *p, size_t len)
 						  (unsigned int)ft);
 		}
 #elif defined(LWS_PLAT_FREERTOS)
-		n += lws_snprintf(p + n, len - n, "%6u: ",
-#if defined(LWS_AMAZON_RTOS)
-				  (unsigned int)xPortGetFreeHeapSize());
-#else
-				  (unsigned int)esp_get_free_heap_size());
-#endif
+		n += lws_snprintf(p + n, len - (size_t)n, "%6u: ",
+				  (unsigned int)lws_plat_free_heap());
 #endif
 
 		return n;

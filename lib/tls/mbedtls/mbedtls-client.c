@@ -171,7 +171,12 @@ lws_ssl_client_bio_create(struct lws *wsi)
 	}
 
 	mbedtls_ssl_init(&conn->ssl);
+#if defined(MBEDTLS_NET_C)
 	mbedtls_net_init(&conn->net);
+#else
+	/* it's what mbedtls_net_init() does, which needs NET_C (bsd sockets) */
+	conn->net.fd = -1;
+#endif
 
 	/*
 	 * Offer only the ALPN the connection asked for: its client connect
@@ -426,7 +431,7 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 #endif
 
 	if (ca_filepath || mbedtls_client_preload_filepath) {
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 		ctx->ca_chain = lws_zalloc(sizeof(*ctx->ca_chain), "ca_chain");
 		if (!ctx->ca_chain)
 			return 1;
@@ -446,6 +451,9 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 				lwsl_err("problem interpreting preload client ca: %d\n", n);
 			}
 		}
+#elif !defined(LWS_PLAT_OPTEE)
+		lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+		return 1;
 #endif
 		mbedtls_ssl_conf_ca_chain(&ctx->conf, ctx->ca_chain, NULL);
 	} else if (ca_mem && ca_mem_len) {
@@ -473,12 +481,15 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 		mbedtls_pk_init(ctx->key);
 
 		if (cert_filepath) {
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 			n = mbedtls_x509_crt_parse_file(ctx->chain, cert_filepath);
 			if (n != 0) {
 				lwsl_err("problem %d getting cert '%s'\n", n, cert_filepath);
 				return 1;
 			}
+#elif !defined(LWS_PLAT_OPTEE)
+			lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+			return 1;
 #endif
 		} else {
 			n = lws_mbedtls_x509_crt_parse_mem(ctx->chain, cert_mem,
@@ -490,7 +501,7 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 		}
 
 		if (private_key_filepath) {
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 #if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000 && !defined(LWS_HAVE_MBEDTLS_V4)
 			n = mbedtls_pk_parse_keyfile(ctx->key, private_key_filepath, NULL, lws_gencrypto_mbedtls_rngf, vh->context);
 #else
@@ -500,6 +511,9 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 				lwsl_err("problem %d getting private key '%s'\n", n, private_key_filepath);
 				return 1;
 			}
+#elif !defined(LWS_PLAT_OPTEE)
+			lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+			return 1;
 #endif
 		} else if (key_mem && key_mem_len) {
 			n = lws_mbedtls_pk_parse_key_mem(vh->context, ctx->key,

@@ -457,6 +457,9 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 #endif
 	int n = 0, m;
 	struct sockaddr_storage sin, *psin = &sin;
+#if defined(LWS_WITH_BINDTODEVICE)
+	lws_sockaddr46 sa46_iface;
+#endif
 	struct sockaddr *v;
 
 	memset(&sin, 0, sizeof(sin));
@@ -563,7 +566,12 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 	if (sockfd == LWS_SOCK_INVALID)
 		return LWS_ITOSA_USABLE;
 #if defined(LWS_WITH_BINDTODEVICE)
-	if (af != AF_UNIX && iface) {
+	/*
+	 * iface may be a source address rather than a device name: the bind()
+	 * below takes care of those, there's no device of that name
+	 */
+	if (af != AF_UNIX && iface &&
+	    lws_sa46_parse_numeric_address(iface, &sa46_iface)) {
 		if (setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface)) < 0) {
 #if !defined(LWS_WITH_NO_LOGS)
 			int _lws_errno = LWS_ERRNO;

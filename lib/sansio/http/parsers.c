@@ -422,7 +422,9 @@ lws_header_table_attach(struct lws *wsi, int autoservice)
 
 	__lws_remove_from_ah_waiting_list(wsi);
 
-	wsi->stream.ah = _lws_create_ah(pt, context->max_http_header_data);
+	/* capped at 32KB in context creation, so it fits ah_data_idx_t */
+	wsi->stream.ah = _lws_create_ah(pt,
+				(ah_data_idx_t)context->max_http_header_data);
 	if (!wsi->stream.ah) { /* we could not create an ah */
 		_lws_header_ensure_we_are_on_waiting_list(wsi);
 
@@ -2355,7 +2357,7 @@ nope:
 						token_limits->token_limit[
 							      ah->parser_state];
 				else
-					ah->current_token_limit =
+					ah->current_token_limit = (ah_data_idx_t)
 						wsi->a.context->max_http_header_data;
 
 				if (ah->parser_state == WSI_TOKEN_CHALLENGE)

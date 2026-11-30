@@ -69,8 +69,9 @@
 #else /* WOLFSSL */
  #if defined(LWS_PLAT_FREERTOS)
   #define OPENSSL_NO_TLSEXT
-  #if !defined(LWS_AMAZON_RTOS)
-   /* AMAZON RTOS has its own setting via MTK_MBEDTLS_CONFIG_FILE */
+  #if defined(LWS_ESP_PLATFORM)
+   /* other FreeRTOS platforms, eg, AMAZON RTOS via MTK_MBEDTLS_CONFIG_FILE,
+    * or the pico-sdk's pico_mbedtls, pass their own in the build */
    #undef MBEDTLS_CONFIG_FILE
    #define MBEDTLS_CONFIG_FILE <mbedtls/esp_config.h>
   #endif

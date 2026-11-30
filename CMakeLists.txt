@@ -373,6 +373,10 @@ option(LWS_SUPPRESS_DEPRECATED_API_WARNINGS "Turn off complaints about, eg, open
 option(LWS_WITH_ESP32 "Build for ESP32" OFF)
 option(LWS_PLAT_OPTEE "Build for OPTEE" OFF)
 option(LWS_PLAT_FREERTOS "Build for FreeRTOS" OFF)
+# FreeRTOS under the Raspberry Pi pico-sdk, eg, RP2350 + cyw43 + lwIP
+if (LWS_PLAT_FREERTOS AND DEFINED PICO_SDK_VERSION_STRING)
+	set(LWS_PICO_PLATFORM 1)
+endif()
 option(LWS_PLAT_ANDROID "Android flavour of unix platform" OFF)
 option(LWS_PLAT_BAREMETAL "Build for deeply embedded baremetal" OFF)
 

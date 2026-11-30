@@ -325,12 +325,15 @@ lws_tls_server_certs_load(struct lws_vhost *vhost, struct lws *wsi,
 	mbedtls_pk_init(vhost->tls.ssl_ctx->key);
 
 	if (cert) {
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 		n = mbedtls_x509_crt_parse_file(vhost->tls.ssl_ctx->chain, cert);
 		if (n != 0) {
 			lwsl_err("problem loading cert %s: %d\n", cert, n);
 			return 1;
 		}
+#elif !defined(LWS_PLAT_OPTEE)
+		lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+		return 1;
 #endif
 	} else {
 		if (lws_tls_alloc_pem_to_der_file(vhost->context, cert, mem_cert,
@@ -347,7 +350,7 @@ lws_tls_server_certs_load(struct lws_vhost *vhost, struct lws *wsi,
 	}
 
 	if (private_key) {
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 #if defined(MBEDTLS_VERSION_MAJOR) && (MBEDTLS_VERSION_MAJOR >= 3)
 #if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000 && !defined(LWS_HAVE_MBEDTLS_V4)
 		n = mbedtls_pk_parse_keyfile(vhost->tls.ssl_ctx->key, private_key, NULL, lws_gencrypto_mbedtls_rngf, vhost->context);
@@ -361,6 +364,9 @@ lws_tls_server_certs_load(struct lws_vhost *vhost, struct lws *wsi,
 			lwsl_err("problem loading key %s: %d\n", private_key, n);
 			return 1;
 		}
+#elif !defined(LWS_PLAT_OPTEE)
+		lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+		return 1;
 #endif
 	} else {
 		if (lws_tls_alloc_pem_to_der_file(vhost->context, private_key,
@@ -458,13 +464,16 @@ lws_tls_vhost_backend_create_ctx(struct lws_vhost *vhost)
 		if (!ctx->ca_chain)
 			return 1;
 		mbedtls_x509_crt_init(ctx->ca_chain);
-#if !defined(LWS_PLAT_OPTEE)
+#if !defined(LWS_PLAT_OPTEE) && defined(MBEDTLS_FS_IO)
 		n = mbedtls_x509_crt_parse_file(ctx->ca_chain, vhost->tls.cfg_ssl_ca_filepath);
 		if (n != 0) {
 			lwsl_err("couldn't load CA file %s: %d\n", vhost->tls.cfg_ssl_ca_filepath, n);
 			return 1;
 		}
 		mbedtls_ssl_conf_ca_chain(&ctx->conf, ctx->ca_chain, NULL);
+#elif !defined(LWS_PLAT_OPTEE)
+		lwsl_err("%s: mbedtls has no MBEDTLS_FS_IO, use the _mem apis\n", __func__);
+		return 1;
 #endif
 	} else if (vhost->tls.cfg_server_ssl_ca_mem && vhost->tls.cfg_server_ssl_ca_mem_len) {
 		ctx->ca_chain = lws_zalloc(sizeof(*ctx->ca_chain), "ca_chain");
@@ -548,7 +557,12 @@ lws_tls_server_new_nonblocking(struct lws *wsi, lws_sockfd_type accept_fd)
 	conn->ctx = wsi->io->tls.ctx_ref ? wsi->io->tls.ctx_ref->ctx : wsi->a.vhost->tls.ssl_ctx;
 
 	mbedtls_ssl_init(&conn->ssl);
+#if defined(MBEDTLS_NET_C)
 	mbedtls_net_init(&conn->net);
+#else
+	/* it's what mbedtls_net_init() does, which needs NET_C (bsd sockets) */
+	conn->net.fd = -1;
+#endif
 
 	if (mbedtls_ssl_setup(&conn->ssl, &conn->ctx->conf)) {
 		mbedtls_ssl_free(&conn->ssl);

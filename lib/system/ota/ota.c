@@ -172,11 +172,39 @@ ota_give_up(lws_ota_t *g)
  * from its timeout as soon as the platform has let go of g
  */
 
+/*
+ * Our deadlines are kept by the stream's timeout, whose TIMEOUT state ends
+ * us.  But the stream also cancels it whenever a connection of its closes,
+ * eg, an idle one we finished with, while our deadline may be about anything,
+ * eg, the reboot after the update.  So we remember when it's due, and put
+ * back what's left of it when we're told of the disconnection.
+ */
+
+static void
+ota_timeout(lws_ota_t *g, unsigned int ms)
+{
+	g->us_deadline = lws_now_usecs() + (lws_usec_t)ms * LWS_US_PER_MS;
+	lws_ss_start_timeout(g->ss, ms);
+}
+
+static void
+ota_timeout_restore(lws_ota_t *g)
+{
+	lws_usec_t now = lws_now_usecs();
+
+	if (!g->us_deadline)
+		return;
+
+	lws_ss_start_timeout(g->ss, g->us_deadline <= now + LWS_US_PER_MS ? 1 :
+			     (unsigned int)((g->us_deadline - now) /
+					    LWS_US_PER_MS));
+}
+
 static void
 ota_fail(lws_ota_t *g)
 {
 	if (!ota_give_up(g))
-		lws_ss_start_timeout(g->ss, 1);
+		ota_timeout(g, 1);
 }
 
 static void
@@ -518,8 +546,10 @@ ota_completion_finalize(lws_ota_t *g)
 	 * If we are still around after a while, the reboot didn't happen:
 	 * the timeout puts the system back and destroys us then
 	 */
+	lws_boot_note(g->cx, "ota: update %llu written and checked, "
+		      "rebooting into it", (unsigned long long)g->unixtime);
 	g->state = LWSOS_REPORTED;
-	lws_ss_start_timeout(g->ss, 5000);
+	ota_timeout(g, 5000);
 	ota_report(g, LWSOTARET_COMPLETED, 100);
 
 	if (g->cx->system_ops->reboot)
@@ -530,17 +560,7 @@ ota_completion_finalize(lws_ota_t *g)
 static lws_ss_state_return_t
 ota_rx(void *userobj, const uint8_t *in, size_t len, int flags)
 {
-	lws_ss_state_return_t r = LWSSSSRET_DISCONNECT_ME;
 	lws_ota_t *g = (lws_ota_t *)userobj;
-	const lws_ota_ops_t *ota_ops = &lws_ss_cx_from_user(g)->system_ops->ota_ops;
-	struct lws_jws_map map;
-	struct lws_jwk jwk;
-	uint64_t fw_last;
-	char *temp = NULL;
-	int temp_len;
-	const char *p;
-	size_t alen;
-	int n;
 
 	/*
 	 * LWSOS_FAILED sorts above LWSOS_FETCHING in lws_ota_state_t, so it
@@ -631,6 +651,33 @@ fetch_fail:
 		return LWSSSSRET_OK;
 
 	/*
+	 * We have all of whatever the server sent, but not yet whether it's
+	 * what we asked for: an error page comes this way too.  The stream's
+	 * QOS_ACK_REMOTE / NACK_REMOTE, which follows, says which, and the
+	 * ACK goes on to ota_manifest_check()
+	 */
+	g->manifest_rxed = 1;
+
+	return LWSSSSRET_OK;
+}
+
+static lws_ss_state_return_t
+ota_manifest_check(lws_ota_t *g)
+{
+	lws_ss_state_return_t r = LWSSSSRET_DISCONNECT_ME;
+	const lws_ota_ops_t *ota_ops = &lws_ss_cx_from_user(g)->system_ops->ota_ops;
+	struct lws_jws_map map;
+	struct lws_jwk jwk;
+	uint64_t fw_last;
+	char *temp = NULL;
+	int temp_len;
+	const char *p;
+	size_t alen;
+	int n;
+
+	g->manifest_rxed = 0;
+
+	/*
 	 * We want to validate the JWS manifest against our public JWK.
 	 *
 	 * The decoded manifest blocks go in temp, which map points into until
@@ -657,6 +704,8 @@ fetch_fail:
 					    lws_ss_cx_from_user(g), temp,
 					    &temp_len)) {
 		lwsl_err("%s: manifest failed sig check\n", __func__);
+		lws_boot_note(g->cx, "ota: the manifest isn't signed by our "
+			      "key, ignoring it");
 		goto bail;
 	}
 
@@ -718,6 +767,8 @@ fetch_fail:
 	if (alen != strlen(lws_ota_variant) ||
 	    memcmp(lws_ota_variant, p, alen)) {
 		lwsl_err("%s: wrong variant %.*s\n", __func__, (int)alen, p);
+		lws_boot_note(g->cx, "ota: the manifest is for variant %.*s, "
+			      "not us, ignoring it", (int)alen, p);
 		goto bail1;
 	}
 
@@ -791,6 +842,8 @@ fetch_fail:
 		 */
 
 		lwsl_ss_warn(g->ss, "Latest update is not newer");
+		lws_boot_note(g->cx, "ota: up to date (the latest is %llu)",
+			      (unsigned long long)g->unixtime);
 
 		/* the check is over and there is nothing to do */
 		g->state = LWSOS_IDLE;
@@ -803,11 +856,14 @@ fetch_fail:
 	 * to enter LWS_SYSTATE_MODAL_UPDATING state after this, and retry if
 	 * we don't get there immediately */
 
+	lws_boot_note(g->cx, "ota: update %llu available, %llu bytes, "
+		      "fetching it", (unsigned long long)g->unixtime,
+		      (unsigned long long)g->expected_size);
 	g->state = LWSOS_AWAITING_MODAL;
 	ota_report(g, LWSOTARET_UPDATE_AVAILABLE, 0);
 	lws_sul_schedule(g->cx, 0, &g->sul_drain, ota_write_sul_cb, 1);
 	/* on the other hand, don't let it keep trying forever */
-	lws_ss_start_timeout(g->ss, 30000);
+	ota_timeout(g, 30000);
 
 	/*
 	 * We will DISCONNECT shortly, we won't proceed to the update image
@@ -861,6 +917,9 @@ ota_state(void *userobj, void *h_src, lws_ss_constate_t state,
 
 	case LWSSSCS_DISCONNECTED:
 
+		/* the stream cancelled our deadline, if we had one */
+		ota_timeout_restore(g);
+
 		/*
 		 * We have two kinds of connection that may disconnect, the
 		 * manifest fetch, and the firmware fetch.
@@ -883,7 +942,7 @@ ota_state(void *userobj, void *h_src, lws_ss_constate_t state,
 			lwsl_notice("%s: draining\n", __func__);
 
 			g->net_done = 1;
-			lws_ss_start_timeout(g->ss, 45000);
+			ota_timeout(g, 45000);
 			lws_sul_schedule(g->cx, 0, &g->sul_drain,
 					 ota_write_sul_cb, 1);
 
@@ -964,14 +1023,53 @@ ota_state(void *userobj, void *h_src, lws_ss_constate_t state,
 
 		return LWSSSSRET_OK;
 
+	case LWSSSCS_QOS_ACK_REMOTE:
+		if (g->state == LWSOS_CHECKING) {
+			if (g->manifest_rxed)
+				return ota_manifest_check(g);
+
+			lws_boot_note(g->cx, "ota: the server sent no manifest");
+
+			return LWSSSSRET_DISCONNECT_ME;
+		}
+		break;
+
+	case LWSSSCS_QOS_NACK_REMOTE:
+		/*
+		 * It didn't give us what we asked for: whatever came, eg, an
+		 * error page, isn't a manifest or image.  The disconnect that
+		 * follows gives up
+		 */
+		g->manifest_rxed = 0;
+		lws_boot_note(g->cx, "ota: the server refused %s, giving up "
+			      "until the next check", g->state == LWSOS_CHECKING ?
+			      "the manifest" : "the image");
+		if (g->state != LWSOS_CHECKING)
+			ota_fail(g);
+
+		return LWSSSSRET_DISCONNECT_ME;
+
 	case LWSSSCS_ALL_RETRIES_FAILED:
 	case LWSSSCS_TIMEOUT:
+		g->us_deadline = 0;
 		/*
 		 * This is also how we destroy ourselves after giving up
 		 * elsewhere, once the platform let go of g
 		 */
 		lwsl_ss_notice(g->ss, "%s, state %d", lws_ss_state_name(state),
 			       g->state);
+		if (g->state != LWSOS_FAILED && g->state != LWSOS_IDLE &&
+		    g->state != LWSOS_REPORTED) {
+			char cause[48];
+
+			lws_ss_close_cause(g->ss, cause, sizeof(cause));
+			lws_boot_note(g->cx, "ota: %s %s%s%s",
+				      state == LWSSSCS_TIMEOUT ? "timed out" :
+						"couldn't reach the server",
+				      g->state == LWSOS_CHECKING ?
+					"checking" : "updating",
+				      cause[0] ? ", " : "", cause);
+		}
 
 		if (ota_give_up(g))
 			/* the ABORT completion destroys us */
@@ -1045,7 +1143,8 @@ lws_ota_periodic_cb(lws_sorted_usec_list_t *sul)
 	if (cx->system_ops && cx->system_ops->ota_ops.ota_periodic_check_secs)
 		secs = cx->system_ops->ota_ops.ota_periodic_check_secs;
 
-	lwsl_notice("%s\n", __func__);
+	lws_boot_note(cx, "ota: checking for updates to %s",
+		      lws_ota_variant);
 
 	if (cx->ota_ss)
 		/* the last one is still finishing up */

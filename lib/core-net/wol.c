@@ -93,7 +93,7 @@ lws_wol(struct lws_context *cx, const char *ip_or_NULL, uint8_t *mac_6_bytes)
 
 bail:
 	if (fd >= 0) /* coverity */
-		close(fd);
+		compatible_close(fd);
 
         return ret;
 }

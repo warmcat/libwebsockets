@@ -21,6 +21,9 @@
  *    gives up
  *  - noslot: the platform has nowhere to put an update
  *  - up-to-date: the manifest is for a firmware no newer than ours
+ *  - no-manifest: the server says 404 for the manifest, with a body that is
+ *    a good, newer manifest: it must not be acted on, since the transaction
+ *    was NACKed
  *  - context-destroy: the context is destroyed while a flash write is in
  *    flight; the platform must be told to let go synchronously (ota_detach)
  *
@@ -64,6 +67,7 @@ typedef enum {
 	OTC_REFUSE_MODAL,
 	OTC_NOSLOT,
 	OTC_UP_TO_DATE,
+	OTC_NO_MANIFEST,
 	OTC_CONTEXT_DESTROY,
 
 	OTC_COUNT
@@ -71,7 +75,7 @@ typedef enum {
 
 static const char * const case_names[] = {
 	"complete", "cut", "stall-timeout", "refuse-modal", "noslot",
-	"up-to-date", "context-destroy"
+	"up-to-date", "no-manifest", "context-destroy"
 };
 
 #define IMG_LEN		20000
@@ -406,10 +410,13 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		/* Content-Length always says the whole thing */
 
 		start = p = (char *)txb + LWS_PRE;
-		p += lws_snprintf(p, 256, "HTTP/1.1 200 OK\r\n"
+		p += lws_snprintf(p, 256, "HTTP/1.1 %s\r\n"
 				  "Content-Type: application/octet-stream\r\n"
 				  "Content-Length: %u\r\n"
 				  "Connection: close\r\n\r\n",
+				  cur_case == OTC_NO_MANIFEST &&
+				  body == (const uint8_t *)manifest ?
+						"404 Not Found" : "200 OK",
 				  (unsigned int)(body == gz ? gz_len : body_len));
 		memcpy(p, body, body_len);
 		p += body_len;
@@ -494,7 +501,7 @@ case_ended(void)
 		  case_names[cur_case], fp.rep_available, fp.rep_up_to_date,
 		  fp.rep_progress, fp.rep_completed, fp.rep_failed);
 
-	if (cur_case != OTC_UP_TO_DATE)
+	if (cur_case != OTC_UP_TO_DATE && cur_case != OTC_NO_MANIFEST)
 		check(fp.rep_available == 1 && !fp.rep_up_to_date,
 		      "update available not reported once");
 
@@ -536,6 +543,13 @@ case_ended(void)
 		check(fp.rep_up_to_date == 1 && !fp.rep_available &&
 		      !fp.rep_failed && !fp.rep_completed &&
 		      !fp.rep_progress, "up to date not reported alone");
+		break;
+	case OTC_NO_MANIFEST:
+		check(!fp.starts, "platform ota started from a 404's body");
+		check(!refusals, "modal asked for from a 404's body");
+		check(fp.rep_failed == 1 && !fp.rep_available &&
+		      !fp.rep_up_to_date && !fp.rep_completed &&
+		      !fp.rep_progress, "failure not reported alone");
 		break;
 	default:
 		check(0, "unexpected end");
@@ -588,7 +602,8 @@ poll_cb(lws_sorted_usec_list_t *sul)
 	if (context->ota_ss)
 		case_seen_ss = 1;
 	else
-		if (case_seen_ss || fp.rep_up_to_date) {
+		if (case_seen_ss || fp.rep_up_to_date ||
+		    (cur_case == OTC_NO_MANIFEST && fp.rep_failed)) {
 			case_ended();
 			if (failed)
 				return;

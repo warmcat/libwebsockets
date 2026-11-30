@@ -508,12 +508,9 @@ _realloc(void *ptr, size_t size, const char *reason)
 #endif
 
 #if defined(LWS_PLAT_FREERTOS)
-		lwsl_debug("%s: size %lu: %s (free heap %d)\n", __func__,
-#if defined(LWS_AMAZON_RTOS)
-			    (unsigned long)size, reason, (unsigned int)xPortGetFreeHeapSize() - (int)size);
-#else
-			    (unsigned long)size, reason, (unsigned int)esp_get_free_heap_size() - (int)size);
-#endif
+		lwsl_debug("%s: size %lu: %s (free heap %ld)\n", __func__,
+			    (unsigned long)size, reason,
+			    (long)lws_plat_free_heap() - (long)size);
 #else
 		lwsl_debug("%s: size %lu: %s\n", __func__,
 			   (unsigned long)size, reason);
@@ -625,12 +622,8 @@ _realloc(void *ptr, size_t size, const char *reason)
 #endif
 		free(ptr);
 #if defined(LWS_PLAT_FREERTOS)
-		lwsl_debug("%s: free heap %d\n", __func__,
-#if defined(LWS_AMAZON_RTOS)
-			    (unsigned int)xPortGetFreeHeapSize() - (int)size);
-#else
-			    (unsigned int)esp_get_free_heap_size() - (int)size);
-#endif
+		lwsl_debug("%s: free heap %ld\n", __func__,
+			    (long)lws_plat_free_heap() - (long)size);
 #endif
 	}
 

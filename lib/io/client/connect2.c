@@ -250,6 +250,7 @@ lws_client_connect_2_dnsreq_MAY_CLOSE_WSI(struct lws *wsi)
 	const char *meth = NULL;
 #if defined(LWS_WITH_IPV6) && defined(LWS_WITH_IPV4)
 	struct sockaddr_in addr;
+	lws_sockaddr46 sa46_iface;
 	const char *iface;
 #endif
 	const char *adsin;
@@ -641,8 +642,19 @@ solo:
 
 	if (wsi->io->ipv6 && iface &&
 	    inet_pton(AF_INET, iface, &addr.sin_addr) == 1) {
-		lwsl_wsi_notice(wsi, "client connection forced to IPv4");
+		lwsl_wsi_info(wsi, "client connection forced to IPv4");
 		wsi->io->ipv6 = 0;
+	}
+
+	/*
+	 * ...and an IPv6 source address can only reach IPv6 peers, eg, an
+	 * internet check for a new IPv6 address mustn't get through on IPv4
+	 */
+	if (wsi->io->ipv6 && wsi->io->ipv4 && iface &&
+	    !lws_sa46_parse_numeric_address(iface, &sa46_iface) &&
+	    sa46_iface.sa4.sin_family == AF_INET6) {
+		lwsl_wsi_info(wsi, "client connection forced to IPv6");
+		wsi->io->ipv4 = 0;
 	}
 #endif
 	if (lws_wsi_is_async_dns(wsi))

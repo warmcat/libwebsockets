@@ -59,10 +59,78 @@ struct pollfd {
 #endif
 
 #else /* LWS_AMAZON_RTOS */
+#if defined(LWS_ESP_PLATFORM)
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
-#include <string.h>
 #include "freertos/timers.h"
+#else
+/* generic FreeRTOS + lwIP, eg, pico-sdk */
+#include <FreeRTOS.h>
+#include <event_groups.h>
+#include <timers.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#endif
+
+#if defined(LWS_PICO_PLATFORM)
+/*
+ * Key-value store in flash, the pico-sdk counterpart of NVS, see
+ * lib/plat/freertos/pico/pico-kv.c.  It lives in the partition table's
+ * partition with id 0x6c77732d6b76 ("lws-kv"), whose two halves are
+ * alternated between.  ns and key are 1..255 chars; values can be up to 64KB
+ * but everything has to fit in half the partition.
+ */
+
+/**
+ * lws_plat_kv_get() - get a value from the flash kv store
+ *
+ * \param ns: namespace
+ * \param key: key within the namespace
+ * \param dest: where to copy the value, or NULL to just learn its length
+ * \param len: in: dest size, out: the value's length
+ *
+ * Returns 0 if found (and copied, if dest), 1 if absent, -1 if dest was too
+ * small or ns / key are empty
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_plat_kv_get(const char *ns, const char *key, void *dest, size_t *len);
+
+/**
+ * lws_plat_kv_set() - set a value in the flash kv store
+ *
+ * \param ns: namespace
+ * \param key: key within the namespace
+ * \param src: the value
+ * \param len: its length, may be 0
+ *
+ * Returns 0 if stored (or the same value was already stored, which costs no
+ * flash write), else -1.  A write erases a flash sector with interrupts off.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_plat_kv_set(const char *ns, const char *key, const void *src, size_t len);
+
+/**
+ * lws_plat_kv_delete() - remove a key from the flash kv store
+ *
+ * \param ns: namespace
+ * \param key: key within the namespace
+ *
+ * Returns 0 if it is now absent, else -1
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_plat_kv_delete(const char *ns, const char *key);
+
+/**
+ * lws_pico_reboot() - reboot, into a new OTA image if one was just written
+ *
+ * For lws_system_ops_t .reboot.  After lws_ota finalized an update into the
+ * other A/B partition, this does the bootrom "flash update" boot that tries
+ * the new image.  Otherwise it's a normal watchdog reboot.  Doesn't return.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_pico_reboot(void);
+#endif
+#include <string.h>
 
 #if defined(LWS_ESP_PLATFORM)
 #include "esp_wifi.h"

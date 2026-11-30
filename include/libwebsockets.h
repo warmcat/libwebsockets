@@ -48,7 +48,8 @@ extern "C" {
 #if defined(LWS_HAVE_NET_IF_ETHER_H)
 #include <net/if_ether.h>
 #endif
-#if (defined(_WIN32) || defined(__QNX__)) && !defined(ETHER_ADDR_LEN)
+#if (defined(_WIN32) || defined(__QNX__) || defined(LWS_PLAT_FREERTOS)) && \
+    !defined(ETHER_ADDR_LEN)
 #define ETHER_ADDR_LEN 6
 #endif
 #if defined (__sun)
@@ -200,14 +201,15 @@ typedef int suseconds_t;
 #include <unistd.h>
 
 #if defined (LWS_PLAT_FREERTOS)
-#if defined(LWS_AMAZON_RTOS)
-#include <FreeRTOS.h>
-#include <semphr.h>
-#include <task.h>
-#else
+#if defined(LWS_ESP_PLATFORM)
+/* ESP-IDF puts the FreeRTOS headers under freertos/ */
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#else
+#include <FreeRTOS.h>
+#include <semphr.h>
+#include <task.h>
 #endif
 
 typedef SemaphoreHandle_t lws_mutex_t;
@@ -440,13 +442,14 @@ typedef void X509_VERIFY_PARAM;
 #endif /* not USE_OLD_CYASSL */
 #else
 #if defined(LWS_WITH_MBEDTLS)
-#if defined(LWS_PLAT_FREERTOS)
-/* this filepath is passed to us but without quotes or <> */
-#if !defined(LWS_AMAZON_RTOS)
-/* AMAZON RTOS has its own setting via MTK_MBEDTLS_CONFIG_FILE */
+#if defined(LWS_ESP_PLATFORM)
+/*
+ * this filepath is passed to us but without quotes or <>.  Other FreeRTOS
+ * platforms (AMAZON RTOS via MTK_MBEDTLS_CONFIG_FILE, the pico-sdk's
+ * pico_mbedtls) pass a usable MBEDTLS_CONFIG_FILE in their build.
+ */
 #undef MBEDTLS_CONFIG_FILE
 #define MBEDTLS_CONFIG_FILE <mbedtls/esp_config.h>
-#endif
 #endif
 
 #if defined(LWS_WITH_TLS)

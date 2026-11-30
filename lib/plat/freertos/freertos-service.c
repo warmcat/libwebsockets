@@ -58,24 +58,21 @@ _lws_plat_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 
 		if (m > context->time_last_state_dump) {
 			context->time_last_state_dump = m;
-#if defined(LWS_ESP_PLATFORM)
-			n = esp_get_free_heap_size();
-#else
-			n = xPortGetFreeHeapSize();
-#endif
-			if ((unsigned int)n != context->last_free_heap) {
-				if ((unsigned int)n > context->last_free_heap)
-					lwsl_debug(" heap :%ld (+%ld)\n",
-						    (unsigned long)n,
-						    (unsigned long)(n -
+			uint32_t fh = (uint32_t)lws_plat_free_heap();
+
+			if (fh != context->last_free_heap) {
+				if (fh > context->last_free_heap)
+					lwsl_debug(" heap :%lu (+%lu)\n",
+						    (unsigned long)fh,
+						    (unsigned long)(fh -
 						      context->last_free_heap));
 				else
-					lwsl_debug(" heap :%ld (-%ld)\n",
-						    (unsigned long)n,
+					lwsl_debug(" heap :%lu (-%lu)\n",
+						    (unsigned long)fh,
 						    (unsigned long)(
 						      context->last_free_heap -
-						      n));
-				context->last_free_heap = n;
+						      fh));
+				context->last_free_heap = fh;
 			}
 		}
 	}
@@ -151,8 +148,10 @@ _lws_plat_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 		//	n = poll(pt->fds, pt->fds_count, timeout_ms);
 			{
 				fd_set readfds, writefds, errfds;
-				struct timeval tv = { timeout_us / LWS_US_PER_SEC,
-						      timeout_us % LWS_US_PER_SEC }, *ptv = &tv;
+				struct timeval tv = {
+					(time_t)(timeout_us / LWS_US_PER_SEC),
+					(suseconds_t)(timeout_us % LWS_US_PER_SEC)
+				}, *ptv = &tv;
 				int max_fd = 0;
 				FD_ZERO(&readfds);
 				FD_ZERO(&writefds);

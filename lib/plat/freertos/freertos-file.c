@@ -32,7 +32,8 @@ _lws_plat_file_open(const struct lws_plat_file_ops *fops_own,
 {
 	struct stat stat_buf;
 	lws_fop_fd_t fop_fd;
-	int ret = open(filename, *flags, 0664);
+	/* the bits above LWS_FOP_FLAGS_MASK are lws' own, not for open() */
+	int ret = open(filename, (int)((*flags) & LWS_FOP_FLAGS_MASK), 0664);
 
 	if (ret < 0)
 		return NULL;
@@ -49,7 +50,7 @@ _lws_plat_file_open(const struct lws_plat_file_ops *fops_own,
 	fop_fd->flags = *flags;
 	fop_fd->filesystem_priv = NULL; /* we don't use it */
 	fop_fd->pos = 0;
-	fop_fd->len = stat_buf.st_size;
+	fop_fd->len = (lws_filepos_t)stat_buf.st_size;
 
 	return fop_fd;
 
@@ -73,22 +74,22 @@ _lws_plat_file_close(lws_fop_fd_t *fops_fd)
 lws_fileofs_t IRAM_ATTR
 _lws_plat_file_seek_cur(lws_fop_fd_t fops_fd, lws_fileofs_t offset)
 {
-	return lseek(fops_fd->fd, offset, SEEK_CUR);
+	return lseek(fops_fd->fd, (off_t)offset, SEEK_CUR);
 }
 
 int IRAM_ATTR
 _lws_plat_file_read(lws_fop_fd_t fops_fd, lws_filepos_t *amount,
 		    uint8_t *buf, lws_filepos_t len)
 {
-	long n;
+	ssize_t n;
 
-	n = read(fops_fd->fd, buf, len);
-	if (n == -1) {
+	n = read(fops_fd->fd, buf, (size_t)len);
+	if (n < 0) {
 		*amount = 0;
 		return -1;
 	}
-	fops_fd->pos += n;
-	*amount = n;
+	fops_fd->pos += (lws_filepos_t)n;
+	*amount = (lws_filepos_t)n;
 
 	return 0;
 }
@@ -97,15 +98,15 @@ int IRAM_ATTR
 _lws_plat_file_write(lws_fop_fd_t fops_fd, lws_filepos_t *amount,
 		     uint8_t *buf, lws_filepos_t len)
 {
-	long n;
+	ssize_t n;
 
-	n = write(fops_fd->fd, buf, len);
-	if (n == -1) {
+	n = write(fops_fd->fd, buf, (size_t)len);
+	if (n < 0) {
 		*amount = 0;
 		return -1;
 	}
-	fops_fd->pos += n;
-	*amount = n;
+	fops_fd->pos += (lws_filepos_t)n;
+	*amount = (lws_filepos_t)n;
 
 	return 0;
 }
@@ -117,13 +118,21 @@ lws_find_string_in_file(const char *filename, const char *string, int stringlen)
     return 0;
 }
 #else
+
+/*
+ * string is "user:password", filename names the store (NVS namespace or pico
+ * kv namespace) where user is the key whose value is the password
+ */
+
 int
 lws_find_string_in_file(const char *filename, const char *string, int stringlen)
 {
 	const char *p = strchr(string, ':'), *q;
 	char buf[64], result[64];
 	size_t s, gl, rl;
+#if !defined(LWS_PICO_PLATFORM)
 	nvs_handle nvh;
+#endif
 	int n;
 
 	if (!p)
@@ -139,7 +148,16 @@ lws_find_string_in_file(const char *filename, const char *string, int stringlen)
 	 * This is reached from HTTP Basic auth with the unauthenticated peer's
 	 * credentials... so it must not be able to take the device down, and
 	 * it must not leak the stored password by how long it takes to fail.
-	 *
+	 */
+
+#if defined(LWS_PICO_PLATFORM)
+	s = sizeof(result) - 1;
+	if (lws_plat_kv_get(filename, buf, result, &s))
+		return 0;
+	/* it may have been stored with its NUL, or without */
+	result[s] = '\0';
+#else
+	/*
 	 * NVS_READONLY since we only look things up here; NVS_READWRITE would
 	 * create the namespace as a side effect.
 	 */
@@ -160,6 +178,7 @@ lws_find_string_in_file(const char *filename, const char *string, int stringlen)
 	/* nvs_get_str() NUL-terminates, but do not trust it blindly */
 
 	result[sizeof(result) - 1] = '\0';
+#endif
 
 	gl = strlen(p + 1);
 	rl = strlen(result);
@@ -172,9 +191,15 @@ lws_find_string_in_file(const char *filename, const char *string, int stringlen)
 #endif
 
 #if !defined(LWS_AMAZON_RTOS)
+
+/* the "files" are blobs in the "lws-station" NVS / kv namespace */
+
 int
 lws_plat_write_file(const char *filename, void *buf, size_t len)
 {
+#if defined(LWS_PICO_PLATFORM)
+	int n = lws_plat_kv_set("lws-station", filename, buf, len);
+#else
 	nvs_handle nvh;
 	int n;
 
@@ -188,6 +213,7 @@ lws_plat_write_file(const char *filename, void *buf, size_t len)
 		nvs_commit(nvh);
 
 	nvs_close(nvh);
+#endif
 
 	lwsl_notice("%s: wrote %s (%d)\n", __func__, filename, n);
 
@@ -200,17 +226,41 @@ int
 lws_plat_write_cert(struct lws_vhost *vhost, int is_key, int fd, void *buf,
 			size_t len)
 {
+#if defined(LWS_WITH_TLS)
 	const char *name = vhost->tls.cfg_alloc_cert_path;
 
 	if (is_key)
 		name = vhost->tls.cfg_key_path;
 
 	return lws_plat_write_file(name, buf, len) < 0;
+#else
+	(void)vhost;
+	(void)is_key;
+	(void)fd;
+	(void)buf;
+	(void)len;
+
+	return 1;
+#endif
 }
 
 int
 lws_plat_read_file(const char *filename, void *buf, size_t len)
 {
+#if defined(LWS_PICO_PLATFORM)
+	size_t s = len;
+	int n = lws_plat_kv_get("lws-station", filename, buf, &s);
+
+	if (n) {
+		lwsl_notice("%s: %s %s\n", __func__, filename,
+			    n > 0 ? "absent" : "too large");
+		return -1;
+	}
+
+	lwsl_notice("%s: read %s (%d)\n", __func__, filename, (int)s);
+
+	return (int)s;
+#else
 	nvs_handle nvh;
 	size_t s = 0;
 	int n = 0;
@@ -245,5 +295,6 @@ bail:
 	nvs_close(nvh);
 
 	return -1;
+#endif
 }
 #endif /* LWS_AMAZON_RTOS */

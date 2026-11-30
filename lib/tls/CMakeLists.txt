@@ -108,6 +108,24 @@ if (LWS_SSL_CLIENT_USE_OS_CA_CERTS)
 endif()
 
 if (LWS_WITH_MBEDTLS)
+	if (LWS_MBEDTLS_DEFINITIONS)
+		# eg, -DMBEDTLS_CONFIG_FILE=... when the platform builds mbedtls
+		# with the application's config: the probes must see it too
+		list(APPEND CMAKE_REQUIRED_DEFINITIONS ${LWS_MBEDTLS_DEFINITIONS})
+	endif()
+	if (LWS_PICO_PLATFORM)
+		# try_compile can't link a pico-sdk executable, so as on esp-idf
+		# the mbedtls probes compile only: an api is there if the
+		# headers, with the application's config, declare it
+		set(_lws_pico_tctt ${CMAKE_TRY_COMPILE_TARGET_TYPE})
+		set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+		# and see the sdk's mbedtls headers as system ones, as lws'
+		# own build does, so lws' -Wundef etc don't fail them
+		set(_lws_pico_rf "${CMAKE_REQUIRED_FLAGS}")
+		foreach(_d ${LWS_MBEDTLS_INCLUDE_DIRS})
+			string(APPEND CMAKE_REQUIRED_FLAGS " -isystem ${_d}")
+		endforeach()
+	endif()
 	add_subdirectory(mbedtls)
 	include_directories(${_CMAKE_INC_LIST})
 endif()
@@ -718,6 +736,30 @@ if (LWS_WITH_MBEDTLS)
 		set(LWS_HAVE_mbedtls_rsa_complete 1 CACHE BOOL x) # not on xenial 2.2
 		set(LWS_HAVE_mbedtls_internal_aes_encrypt 1 CACHE BOOL x) # not on xenial 2.2
 		set(LWS_HAVE_mbedtls_ssl_export_keying_material 1 CACHE BOOL x)
+	elseif (LWS_PICO_PLATFORM)
+		# compile only (see above): CHECK_FUNCTION_EXISTS declares the
+		# function itself, so would always pass.  Ask the headers.
+		CHECK_C_SOURCE_COMPILES("#include <mbedtls/x509_crt.h>\nint main(void) { struct mbedtls_x509_crt c; c.authority_key_id.keyIdentifier.tag = MBEDTLS_ASN1_OCTET_STRING; return c.authority_key_id.keyIdentifier.tag; }\n" LWS_HAVE_MBEDTLS_AUTH_KEY_ID)
+		foreach(_f ssl:mbedtls_ssl_set_verify
+			   ssl:mbedtls_ssl_conf_alpn_protocols
+			   ssl:mbedtls_ssl_get_alpn_protocol
+			   ssl:mbedtls_ssl_conf_sni
+			   ssl:mbedtls_ssl_conf_ciphersuites
+			   ssl:mbedtls_ssl_session_save
+			   ssl:mbedtls_ssl_set_hs_ca_chain
+			   ssl:mbedtls_ssl_set_hs_own_cert
+			   ssl:mbedtls_ssl_set_hs_authmode
+			   ssl:mbedtls_ssl_export_keying_material
+			   net_sockets:mbedtls_net_init
+			   x509_crt:mbedtls_x509_crt_parse_file
+			   md:mbedtls_md_setup
+			   rsa:mbedtls_rsa_complete
+			   aes:mbedtls_internal_aes_encrypt)
+			string(REPLACE ":" ";" _hf ${_f})
+			list(GET _hf 0 _h)
+			list(GET _hf 1 _fn)
+			CHECK_C_SOURCE_COMPILES("#include <mbedtls/${_h}.h>\nint main(void) { void *v = (void *)${_fn}; return !!v; }\n" LWS_HAVE_${_fn})
+		endforeach()
 	else()
 		CHECK_C_SOURCE_COMPILES("#include <mbedtls/x509_crt.h>\nint main(void) { struct mbedtls_x509_crt c; c.authority_key_id.keyIdentifier.tag = MBEDTLS_ASN1_OCTET_STRING; return c.authority_key_id.keyIdentifier.tag; }\n" LWS_HAVE_MBEDTLS_AUTH_KEY_ID)
 		CHECK_C_SOURCE_COMPILES("#include <mbedtls/ssl.h>\nint main(void) { void *v = (void *)mbedtls_ssl_set_verify; return !!v; }\n" LWS_HAVE_mbedtls_ssl_set_verify)
@@ -736,6 +778,10 @@ if (LWS_WITH_MBEDTLS)
 		CHECK_FUNCTION_EXISTS(mbedtls_rsa_complete LWS_HAVE_mbedtls_rsa_complete PARENT_SCOPE) # not on xenial 2.2
 		CHECK_FUNCTION_EXISTS(mbedtls_internal_aes_encrypt LWS_HAVE_mbedtls_internal_aes_encrypt PARENT_SCOPE) # not on xenial 2.2
 		CHECK_FUNCTION_EXISTS(mbedtls_ssl_export_keying_material LWS_HAVE_mbedtls_ssl_export_keying_material PARENT_SCOPE)
+	endif()
+	if (LWS_PICO_PLATFORM)
+		set(CMAKE_TRY_COMPILE_TARGET_TYPE ${_lws_pico_tctt})
+		set(CMAKE_REQUIRED_FLAGS "${_lws_pico_rf}")
 	endif()
 elseif (LWS_WITH_OPENHITLS)
 	set(LWS_HAVE_TLS_CLIENT_METHOD 0 PARENT_SCOPE)

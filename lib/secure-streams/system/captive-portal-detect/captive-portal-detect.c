@@ -46,8 +46,21 @@ ss_cpd_state(void *userobj, void *sh, lws_ss_constate_t state,
 
 	switch (state) {
 	case LWSSSCS_CREATING:
+		/*
+		 * A check for a new address goes out from that address, so
+		 * the answer is about its family
+		 */
+		if (cx->cpd_ads[0])
+			m->ss->iface = cx->cpd_ads;
 		lws_ss_start_timeout(m->ss, 3 * LWS_MS_PER_SEC);
 		return lws_ss_request_tx(m->ss);
+
+	case LWSSSCS_CONNECTED:
+		/* note the family the check got through on, for the log */
+		if (m->ss->wsi && m->ss->wsi->io)
+			cx->cpd_af = (uint8_t)
+				m->ss->wsi->io->sa46_primary.sa4.sin_family;
+		break;
 
 	case LWSSSCS_QOS_ACK_REMOTE:
 		lws_system_cpd_set(cx, LWS_CPD_INTERNET_OK);
@@ -61,6 +74,8 @@ ss_cpd_state(void *userobj, void *sh, lws_ss_constate_t state,
 		 * must not be left dangling or CPD can never run again
 		 */
 		cx->ss_cpd = NULL;
+		/* a new address may be waiting for its own check */
+		lws_system_cpd_kick(cx);
 		break;
 
 	case LWSSSCS_TIMEOUT:
