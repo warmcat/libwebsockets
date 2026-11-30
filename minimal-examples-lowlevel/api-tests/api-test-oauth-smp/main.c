@@ -27,6 +27,10 @@
  *    are all one peer: does the same, but the login may have been evicted
  *    by another browser's meanwhile, so the first callback may be a 400.
  *
+ * Each time the plugin has handled a request on small, it is checked, under
+ * the plugin's lock, that the caps hold exactly: an entry may not be listed
+ * beyond them by logins on other threads counting the list at the same moment.
+ *
  * Run under a thread sanitizer, nothing may be reported.  With LWS_MAX_SMP 1
  * everything is on the one service thread, and it must still all work.
  */
@@ -46,10 +50,14 @@
 
 #define THREADS_MAX		4
 #define BROWSERS		4
-#define ROUNDS			8
+#define ROUNDS			32
 
 #define FOUND			"HTTP/1.1 500"	/* found, the exchange failed */
 #define GONE			"HTTP/1.1 400"	/* "Invalid or expired state" */
+
+/* "small"'s max-pending-auths and -per-peer pvos, all of us one peer */
+#define SMALL_MAX		3
+#define SMALL_PER_PEER		2
 
 struct svc {
 	pthread_t		thread;
@@ -70,7 +78,7 @@ static char auth_url[64];
 static int port_big, port_small;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static int interrupted; /* guarded by lock */
+static int interrupted, over_caps; /* guarded by lock */
 
 static int
 is_interrupted(void)
@@ -84,9 +92,62 @@ is_interrupted(void)
 	return i;
 }
 
+/* small's caps hold exactly, whatever the other threads are doing */
+
+static int
+small_caps_hold(struct vhd_oauth2_client *vhd)
+{
+	unsigned int listed, unclaimed = 0;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	listed = lws_dll2_count(&vhd->pending_auth_list);
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			lws_dll2_get_head(&vhd->pending_auth_list)) {
+		struct pending_auth_state *ps = lws_container_of(d,
+					struct pending_auth_state, list);
+
+		if (!ps->claimed)
+			unclaimed++;
+	} lws_end_foreach_dll(d);
+	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+
+	if (listed <= SMALL_MAX && unclaimed <= SMALL_PER_PEER)
+		return 1;
+
+	lwsl_err("%s: small has %u listed, %u unclaimed, over its caps "
+		 "%d, %d\n", __func__, listed, unclaimed, SMALL_MAX,
+		 SMALL_PER_PEER);
+
+	return 0;
+}
+
+/*
+ * The plugin, but checking small's caps each time it has handled a request
+ * there, on whichever service thread that was
+ */
+
+static int
+callback_oauth(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+	       void *in, size_t len)
+{
+	int r = callback_lws_oauth2_client(wsi, reason, user, in, len);
+
+	if (reason == LWS_CALLBACK_HTTP &&
+	    !strcmp(lws_get_vhost_name(lws_get_vhost(wsi)), "small") &&
+	    !small_caps_hold((struct vhd_oauth2_client *)
+			lws_protocol_vh_priv_get(lws_get_vhost(wsi),
+						 lws_get_protocol(wsi)))) {
+		pthread_mutex_lock(&lock);
+		over_caps++;
+		pthread_mutex_unlock(&lock);
+	}
+
+	return r;
+}
+
 static const struct lws_protocols protocols[] = {
 	{ "http", lws_callback_http_dummy, 0, 0, 0, NULL, 0 },
-	LWS_PLUGIN_PROTOCOL_LWS_OAUTH2_CLIENT,
+	{ "lws-oauth2-client", callback_oauth, 0, 0, 0, NULL, 0 },
 	LWS_PROTOCOL_LIST_TERM
 };
 
@@ -328,6 +389,14 @@ main(int argc, const char **argv)
 		fails += browsers[n].fails;
 		found += browsers[n].found_small;
 	}
+
+	pthread_mutex_lock(&lock);
+	if (over_caps) {
+		lwsl_err("%s: small was over its caps %d times\n", __func__,
+			 over_caps);
+		fails++;
+	}
+	pthread_mutex_unlock(&lock);
 
 	if (!fails)
 		lwsl_user("%s: %d threads, %d logins on big each claimed once, "

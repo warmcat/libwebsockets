@@ -562,9 +562,9 @@ sul_pending_auth_cb(lws_sorted_usec_list_t *sul)
  * to the entry that had to make way for it, or NULL.  It is unlisted, and
  * the caller frees it once it has dropped the lock.
  *
- * Called holding vhd->lock.  The newcomer is listed later, after the lock was
- * dropped, so with LWS_MAX_SMP > 1 the caps may be overshot by one entry per
- * other service thread logging in at the same moment.
+ * Called holding vhd->lock, which the caller keeps until it has listed the
+ * newcomer, so with LWS_MAX_SMP > 1 logins on other service threads cannot
+ * slip in between the count and the listing and overshoot the caps.
  *
  * Returns 0 if the newcomer may be added, nonzero to refuse it.
  */
@@ -823,24 +823,11 @@ callback_lws_oauth2_client(struct lws *wsi, enum lws_callback_reasons reason,
 			 * many can be live at once, per vhost and per peer
 			 * host, so a peer cannot drive the whole process
 			 * into OOM just by asking to log in; the sibling preauth
-			 * plugin caps its waiting room the same way.  Make room
-			 * before allocating anything.
+			 * plugin caps its waiting room the same way.  The room
+			 * is made below, in the same locked section that lists
+			 * the new entry.
 			 */
 			lws_get_peer_host_key(wsi, peer, sizeof(peer));
-
-			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++ vhd */
-			refuse = pending_auth_make_room(vhd, peer, &from_peer,
-							&evicted);
-			lws_pthread_mutex_unlock(&vhd->lock); /* ------- vhd */
-			was_evicted = !!evicted;
-			if (evicted)
-				pending_auth_free(evicted);
-			if (refuse) {
-				lws_return_http_status(wsi,
-					HTTP_STATUS_SERVICE_UNAVAILABLE,
-					"Too many pending logins");
-				return lws_http_transaction_completed(wsi);
-			}
 
 			ps = malloc(sizeof(*ps));
 			if (!ps)
@@ -1119,15 +1106,38 @@ rand_fail:
 
 			/*
 			 * Its expiry is set before another thread can find it
-			 * listed, and claim it, which cancels it
+			 * listed, and claim it, which cancels it.  It is set
+			 * outside vhd->lock, which is a leaf to the pt lock
+			 * the sul takes.
 			 */
 			lws_sul_schedule(vhd->context, 0, &ps->sul,
 					 sul_pending_auth_cb,
 					 OAUTH2_PENDING_AUTH_SECS *
 							 LWS_US_PER_SEC);
+
+			/*
+			 * Counting against the caps and listing it are one
+			 * locked section, so logins on other threads can't
+			 * both pass the count before either is listed
+			 */
 			lws_pthread_mutex_lock(&vhd->lock); /* +++++++++ vhd */
-			lws_dll2_add_tail(&ps->list, &vhd->pending_auth_list);
+			refuse = pending_auth_make_room(vhd, peer, &from_peer,
+							&evicted);
+			if (!refuse)
+				lws_dll2_add_tail(&ps->list,
+						  &vhd->pending_auth_list);
 			lws_pthread_mutex_unlock(&vhd->lock); /* ------- vhd */
+			was_evicted = !!evicted;
+			if (evicted)
+				pending_auth_free(evicted);
+			if (refuse) {
+				/* never listed: no other thread can see it */
+				pending_auth_free(ps);
+				lws_return_http_status(wsi,
+					HTTP_STATUS_SERVICE_UNAVAILABLE,
+					"Too many pending logins");
+				return lws_http_transaction_completed(wsi);
+			}
 
 			{
 				char enc_uri[512];
