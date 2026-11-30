@@ -1379,7 +1379,11 @@ lws_create_context(const struct lws_context_creation_info *info)
 #endif
 
 #if defined(LWS_PLAT_FREERTOS)
-	context->last_free_heap = (uint32_t)lws_plat_free_heap();
+#if defined(LWS_AMAZON_RTOS)
+	context->last_free_heap = xPortGetFreeHeapSize();
+#else
+	context->last_free_heap = esp_get_free_heap_size();
+#endif
 #endif
 
 #if defined(LWS_WITH_FILE_OPS)
