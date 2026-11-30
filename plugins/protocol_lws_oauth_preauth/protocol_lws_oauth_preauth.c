@@ -110,12 +110,17 @@ preauth_hand(struct pss_oauth_preauth *pss, enum preauth_op op,
 	     const char *json)
 {
 	char buf[1 + 512];
-	size_t n = 1;
+	size_t n = json ? strlen(json) : 0;
+
+	/* op, then the json and its NUL, truncated to fit */
+	if (n > sizeof(buf) - 2)
+		n = sizeof(buf) - 2;
 
 	buf[0] = (char)op;
-	if (json)
-		n += (size_t)lws_snprintf(buf + 1, sizeof(buf) - 1, "%s", json);
-	buf[n++] = '\0';
+	if (n)
+		memcpy(buf + 1, json, n);
+	buf[1 + n] = '\0';
+	n += 2;
 
 	if (lws_wsi_handoff(pss->wsi, preauth_op_cb, buf, n))
 		lwsl_wsi_warn(pss->wsi, "unable to hand it op %d", (int)op);
