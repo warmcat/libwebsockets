@@ -143,6 +143,13 @@
  * as a bare POLLHUP while the client is not reading: the pull still gets the
  * body, and its end.
  *
+ * And the h2 client, by prior knowledge, the test saying what a server would
+ * in frames: a GET and a POST with their answers; a second request, made
+ * while the connection is kept warm with no stream on it, joining it as the
+ * next stream; a redirect to the same place followed on the connection; and
+ * ws over h2, an extended CONNECT, its frames in DATA.  Each connection is
+ * released when it has been kept warm its time with nothing joining it.
+ *
  * Then whether the transport would take a write: a connection on the test's
  * transport is asked of the transport, never of the fd that is its place in
  * the poll set, even when that fd could not take a byte.
@@ -464,6 +471,12 @@ struct transport {
 
 static struct transport *transports[64];
 static int ntransports;
+/*
+ * The transport that started last: the transcript being made is its
+ * connection's.  What one left by an earlier case does meanwhile, its
+ * validity check hanging it up as the time moves on, is not part of it.
+ */
+static const struct transport *tp_latest;
 
 static int
 tp_read(struct lws *wsi, void *opaque, uint8_t *buf, size_t len)
@@ -504,7 +517,8 @@ tp_write(struct lws *wsi, void *opaque, const uint8_t *buf, size_t len)
 		return LWS_SSL_CAPABLE_ERROR;
 	memcpy(t->tx + t->tx_len, buf, len);
 	t->tx_len += len;
-	tr_step("tx", buf, len);
+	if (t == tp_latest)
+		tr_step("tx", buf, len);
 
 	return (int)len;
 }
@@ -574,7 +588,8 @@ tp_close(struct lws *wsi, int phase)
 		t->shutdown = 1;
 	if (phase == LWS_IOCLOSE_RELEASE && t) {
 		t->closed = 1;
-		tr_step("close", NULL, 0);
+		if (t == tp_latest)
+			tr_step("close", NULL, 0);
 	}
 
 	return lws_io_ops_default.close(wsi, phase);
@@ -592,6 +607,7 @@ tp_register(struct transport *t, int fd)
 	t->fd = fd;
 	t->want_read = 1;
 	t->tx_budget = -1;
+	tp_latest = t;
 
 	/* an earlier transport's fd was closed and is reused now: not his */
 	for (n = 0; n < ntransports; n++)
@@ -5187,7 +5203,13 @@ bail:
 
 /* the credentials the next client connection has, if any: case 49 */
 static const char *cli_auth_user, *cli_auth_pass;
+/* the next client connection speaks h2, by prior knowledge: cases 56 to 60 */
+static int cli_h2;
 
+/*
+ * A client connection over tp starts.  With no tp it has no transport of its
+ * own: it is a request for a connection there already is, to join.
+ */
 static struct lws *
 client_connect(struct lws_context *cx, struct lws_vhost *vh,
 	       struct transport *tp, const char *path, const char *method,
@@ -5196,13 +5218,15 @@ client_connect(struct lws_context *cx, struct lws_vhost *vh,
 	struct lws_client_connect_info ci;
 	int sv[2];
 
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
-		lwsl_err("socketpair failed\n");
-		return NULL;
+	if (tp) {
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+			lwsl_err("socketpair failed\n");
+			return NULL;
+		}
+		close(sv[1]);
+		if (tp_register(tp, sv[0]))
+			return NULL;
 	}
-	close(sv[1]);
-	if (tp_register(tp, sv[0]))
-		return NULL;
 	memset(&cli, 0, sizeof(cli));
 
 	memset(&ci, 0, sizeof(ci));
@@ -5216,11 +5240,16 @@ client_connect(struct lws_context *cx, struct lws_vhost *vh,
 	ci.method		= method;
 	ci.protocol		= ws_protocol;
 	ci.local_protocol_name	= "client";
-	ci.transport		= &tops;
-	ci.transport_opaque	= tp;
-	ci.transport_fd		= sv[0];
+	if (tp) {
+		ci.transport		= &tops;
+		ci.transport_opaque	= tp;
+		ci.transport_fd		= sv[0];
+	}
 	ci.auth_username	= cli_auth_user;
 	ci.auth_password	= cli_auth_pass;
+	/* and may share its connection with the requests that follow */
+	if (cli_h2)
+		ci.ssl_connection = LCCSCF_H2_PRIOR_KNOWLEDGE | LCCSCF_PIPELINE;
 
 	tick(cx);
 
@@ -5640,6 +5669,490 @@ h1_client_fin_before_pull_half(struct lws_context *cx, struct lws_vhost *vh)
 
 	return tr_end();
 }
+
+#if defined(LWS_WITH_HTTP2)
+
+/*
+ * The h2 client, by prior knowledge (LCCSCF_H2_PRIOR_KNOWLEDGE): the test is
+ * the server, and says what one would in frames.
+ */
+
+/* what an h2 server says first: its SETTINGS, empty, and the ack of ours */
+static const char h2_srv_hello[] =
+	"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+	"\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+
+/* a whole frame, its payload len bytes at payload: how long it is */
+static size_t
+h2_frame(uint8_t *out, uint8_t type, uint8_t flags, uint32_t sid,
+	 const void *payload, size_t len)
+{
+	uint8_t *p = h2_frame_hdr(out, len, type, flags, sid);
+
+	if (len)
+		memcpy(p, payload, len);
+
+	return 9 + len;
+}
+
+/* how long a connection whose last stream closed is kept: the default */
+#define KEEP_WARM_MS	5000
+
+static int
+now_ms(void)
+{
+	return (int)((now_us - T0_US) / LWS_US_PER_MS);
+}
+
+/*
+ * The nth frame (from 0) of this type on sid in what lws wrote: its
+ * payload, and its length and flags, or NULL if there is none
+ */
+static const uint8_t *
+h2_tx_frame(const struct transport *tp, uint8_t type, uint32_t sid, int nth,
+	    size_t *len, uint8_t *flags)
+{
+	size_t o, f;
+
+	for (o = 0; o + 9 <= tp->tx_len; o += 9 + f) {
+		f = ((size_t)tp->tx[o] << 16) | ((size_t)tp->tx[o + 1] << 8) |
+		    tp->tx[o + 2];
+		if (o + 9 + f > tp->tx_len)
+			break;
+		if (tp->tx[o + 3] != type ||
+		    (lws_ser_ru32be(tp->tx + o + 5) & 0x7fffffff) != sid ||
+		    nth--)
+			continue;
+		*len = f;
+		*flags = tp->tx[o + 4];
+
+		return tp->tx + o + 9;
+	}
+
+	return NULL;
+}
+
+/*
+ * An h2 client connection over tp asking for path: its preface, and after it
+ * its SETTINGS and nothing else, are checked, then it is told hello, the
+ * server's SETTINGS and the ack of its own, which lets its request go.
+ * Returns the connection, or NULL.
+ */
+static struct lws *
+h2_client_up(struct lws_context *cx, struct lws_vhost *vh, struct transport *tp,
+	     const char *path, const char *method, const char *ws_protocol,
+	     const char *hello, size_t hello_len)
+{
+	static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	struct lws *wsi;
+
+	cli_h2 = 1;
+	wsi = client_connect(cx, vh, tp, path, method, ws_protocol);
+	cli_h2 = 0;
+	if (!wsi) {
+		lwsl_err("h2 client: connect failed\n");
+		return NULL;
+	}
+	pump(cx, tp);
+	if (tp->tx_len < 24 + 9 || memcmp(tp->tx, preface, 24) ||
+	    tp->tx[24 + 3] != 4 || tp->tx[24 + 4] ||
+	    tp->tx_len != 24 + 9 + (size_t)tp->tx[24 + 2]) {
+		lwsl_err("h2 client: bad preface and SETTINGS\n");
+		lwsl_hexdump_err(tp->tx, tp->tx_len);
+		return NULL;
+	}
+	if (feed(cx, tp, hello, hello_len) || tp->closed) {
+		lwsl_err("h2 client: the server's SETTINGS not taken\n");
+		return NULL;
+	}
+
+	return wsi;
+}
+
+/*
+ * Whether what lws wrote lacks the request's HEADERS on sid, with these
+ * flags, saying this method and path.  It sends each as a literal with a
+ * literal name: the value's length is the byte after the name.
+ */
+static int
+h2_tx_no_request(const struct transport *tp, uint32_t sid, uint8_t flags,
+		 const char *method, const char *path)
+{
+	char m[32], p[32];
+	const uint8_t *b;
+	uint8_t fl;
+	size_t len;
+
+	b = h2_tx_frame(tp, 1, sid, 0, &len, &fl);
+	lws_snprintf(m, sizeof(m), ":method%c%s", (int)strlen(method), method);
+	lws_snprintf(p, sizeof(p), ":path%c%s", (int)strlen(path), path);
+	if (b && fl == flags && find_bytes(b, len, m) && find_bytes(b, len, p))
+		return 0;
+
+	lwsl_err("h2 client: no %s %s on sid %u\n", method, path,
+		 (unsigned int)sid);
+	lwsl_hexdump_err(tp->tx, tp->tx_len);
+
+	return 1;
+}
+
+/* a response's HEADERS on sid: 200, saying "content-length: 10" */
+static size_t
+h2_resp_200(uint8_t *out, uint32_t sid)
+{
+	uint8_t blk[16], *p = blk;
+
+	*p++ = 0x88; /* :status 200 */
+	p = hp_int(p, 0x00, 4, 28); /* content-length, not indexed */
+	p = hp_str(p, "10", 2, 0);
+
+	return h2_frame(out, 1, 0x04, sid, blk, (size_t)(p - blk));
+}
+
+/* and its body, ending the stream */
+static size_t
+h2_resp_body(uint8_t *out, uint32_t sid)
+{
+	return h2_frame(out, 0, 0x01, sid, "sansio ok\n", 10);
+}
+
+/*
+ * Whether the response on sid was not all given to the app and completed:
+ * the client then resets the stream, without error, as it does whenever a
+ * response ends
+ */
+static int
+h2_client_unanswered(const struct transport *tp, uint32_t sid)
+{
+	const uint8_t *b;
+	uint8_t fl;
+	size_t len;
+
+	b = h2_tx_frame(tp, 3, sid, 0, &len, &fl);
+	if (!cli.error && cli.established && cli.completed && !tp->closed &&
+	    cli.rx_len == 10 && !memcmp(cli.rx, "sansio ok\n", 10) &&
+	    b && len == 4 && !lws_ser_ru32be(b))
+		return 0;
+
+	lwsl_err("h2 client: sid %u: err %d est %d comp %d rx %d closed %d\n",
+		 (unsigned int)sid, cli.error, cli.established, cli.completed,
+		 (int)cli.rx_len, tp->closed);
+	lwsl_hexdump_err(tp->tx, tp->tx_len);
+
+	return 1;
+}
+
+/*
+ * The connection's last stream has just closed: it is kept warm for another
+ * request to the same place, and when none has come by then, released, with
+ * nothing more said.  Returns nonzero unless it goes then, and not before.
+ */
+static int
+h2_client_idles_out(struct lws_context *cx, struct transport *tp)
+{
+	int ms = now_ms();
+
+	tp->tx_len = 0;
+	at(cx, ms + KEEP_WARM_MS - 1);
+	pump(cx, tp);
+	if (tp->closed) {
+		lwsl_err("h2 client: not kept warm\n");
+		return 1;
+	}
+	at(cx, ms + KEEP_WARM_MS);
+	pump(cx, tp);
+	if (!tp->closed || tp->tx_len) {
+		lwsl_err("h2 client: closed %d, wrote %d, once kept its time\n",
+			 tp->closed, (int)tp->tx_len);
+		return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * 56: an h2 client GETs /x.  Its request is one HEADERS that also ends its
+ * side of the stream, and it gives the stream and the connection their
+ * windows.  The response comes as HEADERS, then its body in DATA ending the
+ * stream: the app gets the body, the transaction completes, and the
+ * connection is kept warm for its time, then released.
+ */
+static int
+h2_client_get_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+	uint8_t fr[64];
+	size_t n;
+
+	tr_begin("h2-client-get", "client", 0);
+	if (!h2_client_up(cx, vh, &tp, "/x", "GET", NULL, h2_srv_hello,
+			  sizeof(h2_srv_hello) - 1) ||
+	    h2_tx_no_request(&tp, 1, 0x05, "GET", "/x")) {
+		lwsl_err("case 56: no request\n");
+		return 1;
+	}
+
+	n = h2_resp_200(fr, 1);
+	if (feed(cx, &tp, fr, n) || !cli.established || cli.completed ||
+	    cli.rx_len) {
+		lwsl_err("case 56: headers: est %d comp %d rx %d\n",
+			 cli.established, cli.completed, (int)cli.rx_len);
+		return 1;
+	}
+	n = h2_resp_body(fr, 1);
+	if (feed(cx, &tp, fr, n) || h2_client_unanswered(&tp, 1) ||
+	    h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 56: failed\n");
+		return 1;
+	}
+	lwsl_user("case 56: h2 client GET over the test transport: PASS\n");
+
+	return tr_end();
+}
+
+/*
+ * 57: an h2 client POSTs 32 bytes to /up, in two pieces.  Its HEADERS say
+ * the length and leave the stream open, the body goes as a DATA frame a
+ * piece, and the last ends its side of the stream.  The response comes in
+ * one read, HEADERS and DATA.
+ */
+static int
+h2_client_post_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+	const uint8_t *b, *d0, *d1;
+	uint8_t fr[64], fl, fl0, fl1;
+	size_t n, len, len0, len1;
+	struct lws *wsi;
+
+	tr_begin("h2-client-post", "client", 0);
+	post_pieces = 2;
+	post_go = 1;
+	wsi = h2_client_up(cx, vh, &tp, "/up", "POST", NULL, h2_srv_hello,
+			   sizeof(h2_srv_hello) - 1);
+	post_pieces = post_go = 0;
+	if (!wsi || h2_tx_no_request(&tp, 1, 0x04, "POST", "/up")) {
+		lwsl_err("case 57: no request\n");
+		return 1;
+	}
+	b = h2_tx_frame(&tp, 1, 1, 0, &len, &fl);
+	d0 = h2_tx_frame(&tp, 0, 1, 0, &len0, &fl0);
+	d1 = h2_tx_frame(&tp, 0, 1, 1, &len1, &fl1);
+	if (!b || !find_bytes(b, len, "content-length\x02" "32") ||
+	    !d0 || len0 != 16 || fl0 || !d1 || len1 != 16 || fl1 != 0x01 ||
+	    h2_tx_frame(&tp, 0, 1, 2, &len, &fl)) {
+		lwsl_err("case 57: bad request body\n");
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+
+	n = h2_resp_200(fr, 1);
+	n += h2_resp_body(fr + n, 1);
+	if (feed(cx, &tp, fr, n) || h2_client_unanswered(&tp, 1) ||
+	    h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 57: failed\n");
+		return 1;
+	}
+	lwsl_user("case 57: h2 client POST over the test transport: PASS\n");
+
+	return tr_end();
+}
+
+/*
+ * 58: an h2 client GETs /x, and 3s after its response has ended, while the
+ * connection is kept warm with no stream on it, the app asks for /y at the
+ * same place, on a connection of no transport of its own.  It joins the
+ * one there is: its request is the next stream, 3, and it is answered
+ * there.  The connection is kept its time from when that stream closed, not
+ * from the first.
+ */
+static int
+h2_client_join_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+	uint8_t fr[64];
+	size_t n;
+
+	tr_begin("h2-client-join", "client", 0);
+	if (!h2_client_up(cx, vh, &tp, "/x", "GET", NULL, h2_srv_hello,
+			  sizeof(h2_srv_hello) - 1) ||
+	    h2_tx_no_request(&tp, 1, 0x05, "GET", "/x")) {
+		lwsl_err("case 58: no request\n");
+		return 1;
+	}
+	n = h2_resp_200(fr, 1);
+	n += h2_resp_body(fr + n, 1);
+	if (feed(cx, &tp, fr, n) || h2_client_unanswered(&tp, 1)) {
+		lwsl_err("case 58: first not answered\n");
+		return 1;
+	}
+
+	/* the second request, when the first is 3s done with */
+	at(cx, now_ms() + 3000 - 1);
+	pump(cx, &tp);
+	tp.tx_len = 0;
+	cli_h2 = 1;
+	if (!client_connect(cx, vh, NULL, "/y", "GET", NULL)) {
+		cli_h2 = 0;
+		lwsl_err("case 58: second connect failed\n");
+		return 1;
+	}
+	cli_h2 = 0;
+	pump(cx, &tp);
+	if (tp.closed || h2_tx_no_request(&tp, 3, 0x05, "GET", "/y")) {
+		lwsl_err("case 58: the second did not join\n");
+		return 1;
+	}
+	n = h2_resp_200(fr, 3);
+	n += h2_resp_body(fr + n, 3);
+	if (feed(cx, &tp, fr, n) || h2_client_unanswered(&tp, 3) ||
+	    h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 58: failed\n");
+		return 1;
+	}
+	lwsl_user("case 58: a request joins the h2 connection kept warm for "
+		  "it: PASS\n");
+
+	return tr_end();
+}
+
+/*
+ * 59: an h2 client GETs /x and is answered 301, "location: /y", with no
+ * body.  It follows it: the same place, so on the same connection, /y is
+ * asked for on the next stream, and the answer to that is the app's.
+ */
+static int
+h2_client_redirect_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+	uint8_t blk[32], fr[64], *p = blk;
+	size_t n;
+
+	tr_begin("h2-client-redirect", "client", 0);
+	if (!h2_client_up(cx, vh, &tp, "/x", "GET", NULL, h2_srv_hello,
+			  sizeof(h2_srv_hello) - 1) ||
+	    h2_tx_no_request(&tp, 1, 0x05, "GET", "/x")) {
+		lwsl_err("case 59: no request\n");
+		return 1;
+	}
+
+	p = hp_int(p, 0x00, 4, 8); /* :status, not indexed */
+	p = hp_str(p, "301", 3, 0);
+	p = hp_int(p, 0x00, 4, 46); /* location, not indexed */
+	p = hp_str(p, "/y", 2, 0);
+	n = h2_frame(fr, 1, 0x05, 1, blk, (size_t)(p - blk));
+	if (feed(cx, &tp, fr, n) || tp.closed || cli.completed || cli.rx_len ||
+	    h2_tx_no_request(&tp, 3, 0x05, "GET", "/y")) {
+		lwsl_err("case 59: the redirect was not followed\n");
+		return 1;
+	}
+
+	n = h2_resp_200(fr, 3);
+	n += h2_resp_body(fr + n, 3);
+	if (feed(cx, &tp, fr, n) || h2_client_unanswered(&tp, 3) ||
+	    h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 59: failed\n");
+		return 1;
+	}
+	lwsl_user("case 59: an h2 client follows a redirect on its "
+		  "connection: PASS\n");
+
+	return tr_end();
+}
+
+/*
+ * 60: a ws client over h2 (RFC 8441), to a server whose SETTINGS allow the
+ * extended CONNECT.  Its request is a CONNECT with ":protocol websocket",
+ * leaving the stream open; answered 200, it is established, and its frames
+ * go in DATA, masked as on h1: its "Hello".  A text frame to it reaches the
+ * app.  Then the server's close, status 1000: it is answered with the same
+ * status, ending our side of the stream, which is then reset without error,
+ * and the connection is kept warm as after any other stream.
+ */
+static int
+h2_client_ws_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	/* SETTINGS: ENABLE_CONNECT_PROTOCOL 1, and the ack of the client's */
+	static const char hello[] =
+		"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x01"
+		"\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+	static struct transport tp;
+	uint8_t blk[64], fr[128], *p = blk, fl;
+	const uint8_t *b;
+	size_t n, len;
+
+	tr_begin("h2-client-ws", "client", 1);
+	if (!h2_client_up(cx, vh, &tp, "/echo", NULL, "echo", hello,
+			  sizeof(hello) - 1) ||
+	    h2_tx_no_request(&tp, 1, 0x04, "CONNECT", "/echo")) {
+		lwsl_err("case 60: no request\n");
+		return 1;
+	}
+	b = h2_tx_frame(&tp, 1, 1, 0, &len, &fl);
+	if (!b || !find_bytes(b, len, ":protocol\x09websocket") ||
+	    !find_bytes(b, len, "sec-websocket-protocol\x04" "echo")) {
+		lwsl_err("case 60: not an extended CONNECT for echo\n");
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+
+	*p++ = 0x88; /* :status 200 */
+	p = hp_int(p, 0x00, 4, 0); /* a literal name, not indexed */
+	p = hp_str(p, "sec-websocket-protocol", 22, 0);
+	p = hp_str(p, "echo", 4, 0);
+	n = h2_frame(fr, 1, 0x04, 1, blk, (size_t)(p - blk));
+	if (feed(cx, &tp, fr, n) || cli.error || !cli.established ||
+	    !cli.sent) {
+		lwsl_err("case 60: not established: est %d sent %d\n",
+			 cli.established, cli.sent);
+		return 1;
+	}
+	/* its masked text frame "Hello", alone in a DATA frame */
+	b = h2_tx_frame(&tp, 0, 1, 0, &len, &fl);
+	if (!b || len != 11 || fl || b[0] != 0x81 || b[1] != 0x85) {
+		lwsl_err("case 60: bad client frame\n");
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+	for (n = 0; n < 5; n++)
+		if ((b[6 + n] ^ b[2 + (n & 3)]) != "Hello"[n]) {
+			lwsl_err("case 60: bad client frame payload\n");
+			return 1;
+		}
+
+	/* a frame to the client */
+	n = h2_frame(fr, 0, 0, 1, "\x81\x05Hello", 7);
+	if (feed(cx, &tp, fr, n) || cli.rx_len != 5 ||
+	    memcmp(cli.rx, "Hello", 5)) {
+		lwsl_err("case 60: bad rx: %d\n", (int)cli.rx_len);
+		return 1;
+	}
+
+	/* the server's close, which leaves its side of the stream open */
+	n = h2_frame(fr, 0, 0, 1, "\x88\x02\x03\xe8", 4);
+	feed(cx, &tp, fr, n);
+	b = h2_tx_frame(&tp, 0, 1, 0, &len, &fl);
+	if (tp.closed || !b || len != 8 || fl != 0x01 || b[0] != 0x88 ||
+	    b[1] != 0x82 || (b[6] ^ b[2]) != 0x03 || (b[7] ^ b[3]) != 0xe8) {
+		lwsl_err("case 60: the close was not answered\n");
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+	b = h2_tx_frame(&tp, 3, 1, 0, &len, &fl);
+	if (!b || len != 4 || lws_ser_ru32be(b)) {
+		lwsl_err("case 60: the stream was not reset without error\n");
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+	if (h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 60: failed\n");
+		return 1;
+	}
+	lwsl_user("case 60: ws client over h2 on the test transport: PASS\n");
+
+	return tr_end();
+}
+#endif
 
 /*
  * A ws connection the server sends a frame it must not take: the client
@@ -6456,6 +6969,25 @@ main(int argc, const char **argv)
 		goto bail;
 #else
 	lwsl_user("case 55: no basic auth in this build, skipped\n");
+#endif
+
+#if defined(LWS_WITH_CLIENT) && defined(LWS_WITH_HTTP2)
+	/* each moves the time on past its connection's kept-warm wait */
+	at(cx, 620000);
+	if (h2_client_get_half(cx, vh))
+		goto bail;
+	at(cx, 630000);
+	if (h2_client_post_half(cx, vh))
+		goto bail;
+	at(cx, 640000);
+	if (h2_client_join_half(cx, vh))
+		goto bail;
+	at(cx, 660000);
+	if (h2_client_redirect_half(cx, vh))
+		goto bail;
+	at(cx, 670000);
+	if (h2_client_ws_half(cx, vh))
+		goto bail;
 #endif
 
 	result = 0;
