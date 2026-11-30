@@ -576,6 +576,7 @@ if (LWS_WITH_SANSIO_LINK_TEST AND LWS_WITH_NETWORK AND SOURCES_SANSIO)
 			core-net/address.c
 			core-net/client/client.c
 			core-net/roles.c
+			core-net/handoff.c
 			core-net/sorted-usec-list.c
 			core-net/wsi-timeout.c
 			misc/base64-decode.c

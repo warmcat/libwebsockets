@@ -175,7 +175,7 @@ __lws_sul_insert_pt(struct lws_context_per_thread *pt, int idx,
 	if (cx->count_threads > 1 && pt->pipe_wsi &&
 	    lws_dll2_get_head(&pt->pt_sul_owner[idx].owner) == &sul->list &&
 	    lws_pthread_self_to_tsi(cx) != (int)pt->tid)
-		lws_plat_pipe_signal(cx, (int)pt->tid);
+		cx->io_ops->wake(pt->pipe_wsi);
 #endif
 }
 

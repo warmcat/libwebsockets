@@ -72,6 +72,7 @@ lws_pt_handoff_add(struct lws_context_per_thread *pt, struct lws *wsi,
 		   const void *buf, size_t len)
 {
 	struct lws_context *cx = pt->context;
+	struct lws *pipe_wsi = pt->pipe_wsi;
 	lws_handoff_t *h;
 
 	/*
@@ -79,7 +80,7 @@ lws_pt_handoff_add(struct lws_context_per_thread *pt, struct lws *wsi,
 	 * says the pts are going: as for lws_cancel_service(), producers must
 	 * have stopped before the context is destroyed.
 	 */
-	if (cx->service_no_longer_possible || !pt->pipe_wsi)
+	if (cx->service_no_longer_possible || !pipe_wsi)
 		return 1;
 
 	if (len > (size_t)-1 - LWS_HANDOFF_BUF_OFS)
@@ -106,8 +107,11 @@ lws_pt_handoff_add(struct lws_context_per_thread *pt, struct lws *wsi,
 	lws_dll2_add_tail(&h->list, &pt->handoff_owner);
 	lws_mutex_unlock(pt->handoff_lock); /* ------------------- handoff */
 
-	/* whether the thread is waiting in its loop or not, it will look */
-	lws_plat_pipe_signal(cx, (int)pt->tid);
+	/*
+	 * Whether the thread is waiting in its loop or not, it will look.
+	 * Waking it is a request of IO's, through the pt's pipe wsi
+	 */
+	cx->io_ops->wake(pipe_wsi);
 
 	return 0;
 }
