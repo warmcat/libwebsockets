@@ -570,6 +570,7 @@ lws_vhost_listen_wsi(struct lws_context_per_thread *pt,
 	return 0;
 }
 
+#if LWS_MAX_SMP > 1
 /* on the pt's thread, under the context lock (lws_pt_handoff()) */
 
 static void
@@ -603,6 +604,7 @@ lws_vhost_listen_wsi_handoff_drop(struct lws_context_per_thread *pt,
 	if (lh && len == sizeof(*lh))
 		compatible_close(lh->sockfd);
 }
+#endif
 
 /*
  * Creates a single listen socket of a specific AF
@@ -612,7 +614,10 @@ int
 _lws_vhost_init_server_af(struct vh_sock_args *a)
 {
 	struct lws_context *cx = a->vhost->context;
-	int n, opt = 1, limit = 1, san = 2, self = -1;
+	int n, opt = 1, limit = 1, san = 2;
+#if LWS_MAX_SMP > 1
+	int self = -1;
+#endif
 	struct lws_listen_handoff lh;
 	lws_sockfd_type sockfd;
 	int m = 0, is = 0;
@@ -932,6 +937,7 @@ deal:
 		lh.af		= a->af;
 		lh.port		= a->vhost->listen_port;
 
+#if LWS_MAX_SMP > 1
 		/*
 		 * The listen wsi goes in pt m's fds, which only pt m's thread
 		 * may change while it services.  If that isn't us, its own
@@ -945,6 +951,7 @@ deal:
 				    lws_vhost_listen_wsi_handoff_drop,
 				    &lh, sizeof(lh)))
 			continue;
+#endif
 
 		if (lws_vhost_listen_wsi(&cx->pt[m], &lh))
 			goto bail;
