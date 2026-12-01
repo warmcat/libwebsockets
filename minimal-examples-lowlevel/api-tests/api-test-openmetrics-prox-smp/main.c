@@ -94,11 +94,17 @@ is_interrupted(void)
 static void
 frag(int idx, int n, char *buf, size_t len)
 {
-	static const char * const parts[FRAGS] = {
-		"# TYPE dev%d_up gauge\n", "dev%d_up %d\n", "# EOF %d\n"
-	};
-
-	lws_snprintf(buf, len, parts[n], idx, idx + 1);
+	switch (n) {
+	case 0:
+		lws_snprintf(buf, len, "# TYPE dev%d_up gauge\n", idx);
+		break;
+	case 1:
+		lws_snprintf(buf, len, "dev%d_up %d\n", idx, idx + 1);
+		break;
+	default:
+		lws_snprintf(buf, len, "# EOF %d\n", idx);
+		break;
+	}
 }
 
 /* the dump the scraper must get for client idx */

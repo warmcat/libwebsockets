@@ -124,6 +124,11 @@ client(char *buf, size_t len)
 	ssize_t n;
 	int fd, r = 0;
 
+	if (!len)
+		return -2;
+	/* the reads leave at least the last byte as the terminating NUL */
+	memset(buf, 0, len);
+
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		return -2;
@@ -153,7 +158,6 @@ client(char *buf, size_t len)
 	}
 
 out:
-	buf[got] = '\0';
 	close(fd);
 
 	return r;

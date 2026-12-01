@@ -202,6 +202,11 @@ http(int port, const char *req, char *rx, size_t len)
 	ssize_t n;
 	int fd, r = 1;
 
+	if (!len)
+		return 1;
+	/* the reads leave at least the last byte as the terminating NUL */
+	memset(rx, 0, len);
+
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		return 1;
@@ -229,7 +234,6 @@ http(int port, const char *req, char *rx, size_t len)
 	r = !got;
 
 out:
-	rx[got] = '\0';
 	close(fd);
 
 	return r;
