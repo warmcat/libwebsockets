@@ -100,6 +100,14 @@ It can be run locally with the CodeQL CLI bundle:
    with the file's flags from a build's `compile_commands.json`.  S5281 is
    `-Wformat-nonliteral`; a printf-like wrapper is cleared by `LWS_FORMAT(n)`
    on its prototype.
+ - S3519 "tainted index" (read()/recv() counts used as an index) only
+   reproduces with `-analyzer-checker=optin.taint.GenericTaint` added.
+   Bounding each `n` against the space asked for, or refusing a zero
+   `len`, did not clear `buf[got] = '\0'` after a read loop; zeroing the
+   buffer up front and reading into `len - 1` of it, so nothing is ever
+   indexed by the count, did.  clang 22 here does not reproduce S5281 on a
+   format picked from a `static const char * const` table; literal formats
+   per case clear it.
  - S3519 "negative offset" on `container_of(&x->member)` round trips is
    fixed by a helper that takes the containing struct.  S2612 on test
    files: create with owner-only modes.  The api-test `mkdtemp` convention
