@@ -106,11 +106,11 @@ _lws_plat_service_tsi(struct lws_context *context, int timeout_ms, int tsi)
 		int adjust_res;
 		n = 0;
 #if defined(LWS_AMAZON_RTOS)
-		if (skip_adjust)
-			adjust_res = 1;
-		else
-#endif
+		adjust_res = skip_adjust ? 1 :
+			     lws_service_adjust_timeout(context, 1, tsi);
+#else
 		adjust_res = lws_service_adjust_timeout(context, 1, tsi);
+#endif
 
 		if (adjust_res) {
 			a = 0;
