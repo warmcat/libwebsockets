@@ -57,6 +57,13 @@ static const char * const paths_global[] = {
 	"global.http-header-data",
 	"global.http-header-pool-per-mux",
 	"global.unproven-limit-wsi",
+	/* tls policy defaults for every vhost that doesn't set its own */
+	"global.ciphers",
+	"global.tls13-ciphers",
+	"global.ecdh-curve",
+	"global.client-ssl-ciphers",
+	"global.client-tls13-ciphers",
+	"global.client-ecdh-curve",
 };
 
 enum lejp_global_paths {
@@ -85,6 +92,12 @@ enum lejp_global_paths {
 	LEJPGP_HTTP_HEADER_DATA,
 	LEJPGP_HTTP_HEADER_POOL_PER_MUX,
 	LEJPGP_UNPROVEN_LIMIT_WSI,
+	LEJPGP_CIPHERS,
+	LEJPGP_TLS13_CIPHERS,
+	LEJPGP_ECDH_CURVE,
+	LEJPGP_CLIENT_CIPHERS,
+	LEJPGP_CLIENT_TLS13_CIPHERS,
+	LEJPGP_CLIENT_ECDH_CURVE,
 };
 
 static const char * const paths_vhosts[] = {
@@ -335,6 +348,17 @@ struct jpargs {
 	struct lwsac *ac;
        void *user;
 
+	/*
+	 * The tls policy the globals set, if any: each vhost starts from it
+	 * and may still set its own
+	 */
+	const char *dflt_ciphers;
+	const char *dflt_tls13_ciphers;
+	const char *dflt_ecdh_curve;
+	const char *dflt_client_ciphers;
+	const char *dflt_client_tls13_ciphers;
+	const char *dflt_client_ecdh_curve;
+
 #if defined(LWS_WITH_DHT)
 	struct lws_dht_info dht;
 	struct jpargs_dht_list {
@@ -582,6 +606,33 @@ lejp_globals_cb(struct lejp_ctx *ctx, char reason)
 		a->info->server_string = a->p;
 #endif
 		break;
+
+	/*
+	 * The globals' tls policy is kept in the info, from where
+	 * lwsws_get_config_vhosts_defs() takes it as every vhost's default
+	 */
+#if defined(LWS_WITH_TLS)
+#if defined(LWS_WITH_CLIENT)
+	case LEJPGP_CLIENT_CIPHERS:
+		a->info->client_ssl_cipher_list = a->p;
+		break;
+	case LEJPGP_CLIENT_TLS13_CIPHERS:
+		a->info->client_tls_1_3_plus_cipher_list = a->p;
+		break;
+	case LEJPGP_CLIENT_ECDH_CURVE:
+		a->info->client_ecdh_curve = a->p;
+		break;
+#endif
+	case LEJPGP_CIPHERS:
+		a->info->ssl_cipher_list = a->p;
+		break;
+	case LEJPGP_TLS13_CIPHERS:
+		a->info->tls1_3_plus_cipher_list = a->p;
+		break;
+	case LEJPGP_ECDH_CURVE:
+		a->info->ecdh_curve = a->p;
+		break;
+#endif
 	case LEJPGP_PLUGIN_DIR:
 		/*
 		 * ">=", not "==": the pre-fill from info->plugin_dirs may
@@ -808,6 +859,20 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
                                        "!CAMELLIA128:!CAMELLIA256";
 #endif
 #endif
+		/* the globals' tls policy replaces the built-in defaults */
+#if defined(LWS_WITH_CLIENT)
+		if (a->dflt_client_ciphers)
+			a->info->client_ssl_cipher_list = a->dflt_client_ciphers;
+		a->info->client_tls_1_3_plus_cipher_list =
+						a->dflt_client_tls13_ciphers;
+		a->info->client_ecdh_curve = a->dflt_client_ecdh_curve;
+#endif
+#if defined(LWS_WITH_SERVER)
+		if (a->dflt_ciphers)
+			a->info->ssl_cipher_list = a->dflt_ciphers;
+#endif
+		a->info->tls1_3_plus_cipher_list = a->dflt_tls13_ciphers;
+		a->info->ecdh_curve = a->dflt_ecdh_curve;
 #endif
 		a->info->keepalive_timeout = 5;
 	}
@@ -2393,6 +2458,13 @@ lwsws_get_config_vhosts_defs(struct lws_lejp_conf_defs *defs,
 #if defined(LWS_ROLE_WS)
 		i.extensions = info->extensions;
 #endif
+#if defined(LWS_WITH_TLS) && defined(LWS_WITH_CLIENT)
+		/* its outbound tls follows the globals' client tls policy */
+		i.client_ssl_cipher_list = info->client_ssl_cipher_list;
+		i.client_tls_1_3_plus_cipher_list =
+					info->client_tls_1_3_plus_cipher_list;
+		i.client_ecdh_curve = info->client_ecdh_curve;
+#endif
 		struct lws_vhost *vh = lws_create_vhost(context, &i);
 		if (!vh)
 			return 1;
@@ -2408,6 +2480,17 @@ lwsws_get_config_vhosts_defs(struct lws_lejp_conf_defs *defs,
 	a.info = info;
 	if (!a.info->retry_and_idle_policy)
 		a.info->retry_and_idle_policy = &rebo;
+#if defined(LWS_WITH_TLS)
+	/* the tls policy the globals set, as the default for every vhost */
+	a.dflt_ciphers			= info->ssl_cipher_list;
+	a.dflt_tls13_ciphers		= info->tls1_3_plus_cipher_list;
+	a.dflt_ecdh_curve		= info->ecdh_curve;
+#if defined(LWS_WITH_CLIENT)
+	a.dflt_client_ciphers		= info->client_ssl_cipher_list;
+	a.dflt_client_tls13_ciphers	= info->client_tls_1_3_plus_cipher_list;
+	a.dflt_client_ecdh_curve	= info->client_ecdh_curve;
+#endif
+#endif
 	a.p = *cs;
 	/* as in lwsws_get_config_globals_defs(): a.end is exclusive and the
 	 * last byte of the caller's buffer is deliberately never used */

@@ -192,7 +192,25 @@ their bodies cannot use up the pool everybody's requests need.  Requests that
 arrive whole, like a burst of GETs, are never refused for it.  The default is
 one less than the pool's tables per fd, but at least 8: with the default pool
 that is 8.
- 
+
+ - `ciphers`, `tls13-ciphers`, `ecdh-curve`, `client-ssl-ciphers`,
+`client-tls13-ciphers` and `client-ecdh-curve` set the tls policy for the
+whole lwsws instance: every vhost starts from them, in place of the built-in
+defaults, and a vhost that sets one of its own still uses that.  They mean
+the same as the vhost options of the same names, see below.  Eg, with GnuTLS
+3.8.10+ built with leancrypto, to prefer the RFC 10024 post-quantum hybrid
+groups everywhere while still allowing classical clients, for h1, h2 and h3:
+
+```
+   "global": {
+      "ciphers": "NORMAL:-GROUP-ALL:+GROUP-X25519-MLKEM768:+GROUP-SECP256R1-MLKEM768:+GROUP-SECP384R1-MLKEM1024:+GROUP-X25519:+GROUP-SECP256R1:+GROUP-SECP384R1",
+      ...
+```
+
+To confirm what connections negotiate, run with INFO logs: each tls
+handshake logs its version, cipher and group, with "(pq)" if the group is
+post-quantum.  Programs can ask the same with `lws_tls_conn_info()`.
+
 ## Lwsws Vhosts
 
 One server can run many vhosts, where SSL is in use SNI is used to match

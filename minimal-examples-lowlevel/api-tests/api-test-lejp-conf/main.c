@@ -6,8 +6,8 @@
  * This file is made available under the Creative Commons CC0 1.0
  * Universal Public Domain Dedication.
  *
- * tests for lejp-conf scoped ${define} substitution preprocessing, using the
- * public lwsws config apis
+ * tests for lejp-conf scoped ${define} substitution preprocessing, and the
+ * global tls policy keys, using the public lwsws config apis
  */
 
 #include <libwebsockets.h>
@@ -454,6 +454,45 @@ int main(int argc, const char **argv)
 done_vh:
 		;
 	}
+
+#if defined(LWS_WITH_TLS)
+	/*
+	 * 8b: the global tls policy keys are parsed into the info, from where
+	 * the vhosts parse takes them as every vhost's default (that part is
+	 * api-test-lejp-conf-tls)
+	 */
+
+	if (setup_case("tls-policy",
+		"{\n\"global\": {\n"
+		  "\"=P\": \"pol\",\n"
+		  "\"ciphers\": \"${P}-ciphers\",\n"
+		  "\"tls13-ciphers\": \"${P}-tls13\",\n"
+		  "\"ecdh-curve\": \"${P}-curve\",\n"
+		  "\"client-ssl-ciphers\": \"${P}-cli-ciphers\",\n"
+		  "\"client-tls13-ciphers\": \"${P}-cli-tls13\",\n"
+		  "\"client-ecdh-curve\": \"${P}-cli-curve\"\n"
+		"}\n}\n", NULL, NULL))
+		return fail("tls-policy", "setup");
+
+	n = run_globals("tls-policy", &info);
+	if (n)
+		e += fail("tls-policy", "parse failed");
+	else if (!info.ssl_cipher_list ||
+		 strcmp(info.ssl_cipher_list, "pol-ciphers") ||
+		 !info.tls1_3_plus_cipher_list ||
+		 strcmp(info.tls1_3_plus_cipher_list, "pol-tls13") ||
+		 !info.ecdh_curve || strcmp(info.ecdh_curve, "pol-curve")
+#if defined(LWS_WITH_CLIENT)
+		 || !info.client_ssl_cipher_list ||
+		 strcmp(info.client_ssl_cipher_list, "pol-cli-ciphers") ||
+		 !info.client_tls_1_3_plus_cipher_list ||
+		 strcmp(info.client_tls_1_3_plus_cipher_list, "pol-cli-tls13") ||
+		 !info.client_ecdh_curve ||
+		 strcmp(info.client_ecdh_curve, "pol-cli-curve")
+#endif
+		 )
+		e += fail("tls-policy", "global tls policy not in the info");
+#endif
 
 #if !defined(WIN32)
 	/*
