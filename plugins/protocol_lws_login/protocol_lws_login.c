@@ -980,10 +980,10 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 	struct pending_login_refresh *ps;
 	struct lws_client_connect_info i;
 	char ip[64], host_key[LWS_HOST_KEY_LEN];
-	uint32_t in_flight;
 	int refuse;
 #if (_LWS_ENABLED_LOGS & LLL_NOTICE)
 	char desc[LWS_PEER_DESC_LEN];
+	uint32_t in_flight;
 #endif
 	lws_parse_uri_t *puri;
 
@@ -1067,7 +1067,9 @@ lws_login_kick_refresh(struct vhd_login *vhd, struct lws *wsi, const char *cooki
 	refuse = !lws_login_renewal_admit(vhd, host_key);
 	if (!refuse)
 		lws_dll2_add_tail(&ps->list, &vhd->pending_refresh_list);
+#if (_LWS_ENABLED_LOGS & LLL_NOTICE)
 	in_flight = vhd->pending_refresh_list.count;
+#endif
 	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
 
 	if (refuse) {

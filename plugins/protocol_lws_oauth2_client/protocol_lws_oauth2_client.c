@@ -515,24 +515,24 @@ sul_pending_auth_cb(lws_sorted_usec_list_t *sul)
 {
 	struct pending_auth_state *ps = lws_container_of(sul,
 					struct pending_auth_state, sul);
-	struct vhd_oauth2_client *vhd = ps->vhd;
 	int ours;
 
-	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
+	/* no vhd local: without logs or smp, nothing else would use it */
+	lws_pthread_mutex_lock(&ps->vhd->lock); /* +++++++++++++++++++++ vhd */
 	ours = !ps->claimed && !lws_dll2_is_detached(&ps->list);
 	if (ours)
 		lws_dll2_remove(&ps->list);
-	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
+	lws_pthread_mutex_unlock(&ps->vhd->lock); /* ------------------- vhd */
 
 	if (!ours)
 		return;
 
-	lwsl_vhost_info(vhd->vhost, "%s: unclaimed login from %s expired",
+	lwsl_vhost_info(ps->vhd->vhost, "%s: unclaimed login from %s expired",
 			__func__, ps->peer);
-	lwsl_ratelimit_notice(&vhd->rl_expired,
+	lwsl_ratelimit_notice(&ps->vhd->rl_expired,
 			      OAUTH2_ROUTINE_LOG_INTERVAL_US,
 			      "%s: %s: unclaimed login from %s expired\n",
-			      __func__, lws_get_vhost_name(vhd->vhost),
+			      __func__, lws_get_vhost_name(ps->vhd->vhost),
 			      ps->peer);
 
 	pending_auth_free(ps);
