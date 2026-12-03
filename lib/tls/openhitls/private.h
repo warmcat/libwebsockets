@@ -80,9 +80,6 @@ struct lws_tls_client_reuse {
 
 #define LWS_OPENHITLS_HOSTNAME_VERIFY_FLAGS 0u
 
-int
-lws_openhitls_describe_cipher(struct lws *wsi);
-
 #if defined(LWS_WITH_TLS_KEYLOG)
 void
 lws_openhitls_klog_dump(HITLS_Ctx *ctx, const char *line);

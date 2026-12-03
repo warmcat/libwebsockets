@@ -33,17 +33,30 @@ int openssl_websocket_private_data_index,
  * lws convention of 0 for success.
  */
 
-int lws_openssl_describe_cipher(struct lws *wsi)
+int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
 {
-#if !defined(LWS_WITH_NO_LOGS) && !defined(USE_WOLFSSL)
-	int np = -1;
 	SSL *s = wsi->io->tls.ssl;
+	const SSL_CIPHER *c = SSL_get_current_cipher(s);
+	const char *p;
 
-	SSL_get_cipher_bits(s, &np);
-	lwsl_info("%s: %s: %s, %s, %d bits, %s\n", __func__, lws_wsi_tag(wsi),
-			SSL_get_cipher_name(s), SSL_get_cipher(s), np,
-			SSL_get_cipher_version(s));
+	p = SSL_get_version(s);
+	if (p)
+		lws_strncpy(ci->version, p, sizeof(ci->version));
+	if (c && (p = SSL_CIPHER_get_name(c)))
+		lws_strncpy(ci->cipher, p, sizeof(ci->cipher));
+
+#if defined(LWS_HAVE_SSL_get0_group_name)
+	/* OpenSSL 3.2+, which also knows the provider (eg, ML-KEM) groups */
+	p = SSL_get0_group_name(s);
+#elif defined(LWS_HAVE_SSL_get_curve_name)
+	/* BoringSSL and AWS-LC */
+	p = SSL_get_curve_name(SSL_get_curve_id(s));
+#else
+	p = NULL;
 #endif
+	if (p)
+		lws_strncpy(ci->group, p, sizeof(ci->group));
 
 	return 0;
 }

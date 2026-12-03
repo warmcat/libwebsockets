@@ -231,6 +231,18 @@ lws_tls_restrict_return(struct lws *wsi);
 void
 lws_tls_restrict_return_handshake(struct lws *wsi);
 
+/*
+ * The tls backend fills in what it can of \p ci, from the tls session of the
+ * network wsi \p wsi, which it can assume exists.  \p ci is zeroed already.
+ * Returns 0 if OK, else nonzero if it can't describe the connection at all.
+ */
+int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci);
+
+/* logs what a tls handshake that just completed on \p wsi negotiated */
+void
+lws_tls_conn_info_log(struct lws *wsi);
+
 #if defined(LWS_WITH_SCHANNEL)
 struct lws_tls_schannel_conn;
 struct lws_tls_schannel_ctx;

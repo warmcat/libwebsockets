@@ -1855,6 +1855,39 @@ lws_get_tsi(struct lws *wsi);
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_is_ssl(struct lws *wsi);
+
+#if defined(LWS_WITH_TLS)
+/**
+ * struct lws_tls_conn_info - what a tls connection negotiated
+ *
+ * The names are the ones the tls library uses, so the same thing can be
+ * spelled differently on different backends (eg, the hybrid group is
+ * "X25519MLKEM768" on OpenSSL and "X25519-MLKEM768" on GnuTLS).  A name the
+ * backend can't tell us is left as "".
+ */
+typedef struct lws_tls_conn_info {
+	char		version[16];	/**< eg, "TLSv1.3" */
+	char		cipher[64];	/**< eg, "TLS_AES_256_GCM_SHA384" */
+	char		group[40];	/**< key exchange group, eg, "X25519MLKEM768" */
+	uint8_t		pq;		/**< 1 if group is post-quantum, eg ML-KEM */
+} lws_tls_conn_info_t;
+
+/**
+ * lws_tls_conn_info() - Find out what a tls connection negotiated
+ * \param wsi:	connection to check, a stream of an h2 or h3 connection is ok
+ * \param ci:	struct to take the information
+ *
+ * Fills \p ci with the protocol version, cipher suite and key exchange
+ * group the connection's tls handshake settled on, and sets ci->pq if the
+ * group is a post-quantum one, eg, the RFC 10024 hybrid ML-KEM groups.
+ *
+ * Returns 0 if \p ci was filled, or nonzero if the connection has no tls
+ * (yet) or the tls backend can't describe it.  lws also logs this at INFO
+ * level as each tls handshake completes.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_tls_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci);
+#endif
 /**
  * lws_is_cgi() - find out if this wsi is running a cgi process
  *

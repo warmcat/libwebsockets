@@ -82,43 +82,22 @@ lws_openhitls_klog_dump(HITLS_Ctx *ctx, const char *line)
  */
 
 int
-lws_openhitls_describe_cipher(struct lws *wsi)
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
 {
-#if (_LWS_ENABLED_LOGS & LLL_INFO)
-	const HITLS_Cipher *cipher;
-	const char *desc = "";
-	const char *name = "(NONE)";
-	const char *std_name = "(NONE)";
-	uint8_t desc_buf[160] = {0};
-	int32_t version = 0;
+	const HITLS_Cipher *cipher = HITLS_GetCurrentCipher(wsi->io->tls.ssl);
+	const uint8_t *p;
 
-	if (!wsi || !wsi->io->tls.ssl) {
-		return 0;
-	}
+	if (!cipher)
+		return -1;
 
-	cipher = HITLS_GetCurrentCipher(wsi->io->tls.ssl);
-	if (!cipher) {
-		lwsl_info("%s: %s: no negotiated cipher\n", __func__,
-			  lws_wsi_tag(wsi));
-		return 0;
-	}
+	p = HITLS_CFG_GetCipherSuiteStdName(cipher);
+	if (!p)
+		p = HITLS_CFG_GetCipherSuiteName(cipher);
+	if (p)
+		lws_strncpy(ci->cipher, (const char *)p, sizeof(ci->cipher));
 
-	if (HITLS_CFG_GetCipherSuiteName(cipher)) {
-		name = (const char *)HITLS_CFG_GetCipherSuiteName(cipher);
-	}
-	if (HITLS_CFG_GetCipherSuiteStdName(cipher)) {
-		std_name = (const char *)HITLS_CFG_GetCipherSuiteStdName(cipher);
-	}
-	if (HITLS_CFG_GetDescription(cipher, desc_buf,
-				     (int32_t)sizeof(desc_buf)) == HITLS_SUCCESS &&
-	    desc_buf[0]) {
-		desc = (const char *)desc_buf;
-	}
-	(void)HITLS_CFG_GetCipherVersion(cipher, &version);
+	/* the negotiated version and group are not reported here yet */
 
-	lwsl_info("%s: %s: %s, %s, 0x%x, %s\n", __func__, lws_wsi_tag(wsi),
-		  name, std_name, (unsigned int)version, desc);
-#endif
 	return 0;
 }
 

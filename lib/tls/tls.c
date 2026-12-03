@@ -466,6 +466,49 @@ __lws_tls_restrict_gate_changed(struct lws_context *cx)
 }
 
 int
+lws_tls_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
+{
+	const char *p;
+
+	memset(ci, 0, sizeof(*ci));
+
+	wsi = lws_get_network_wsi(wsi);
+	if (!wsi || !wsi->io || !wsi->io->tls.ssl ||
+	    lws_tls_backend_conn_info(wsi, ci))
+		return -1;
+
+	/*
+	 * Each backend spells the groups its own way, but the post-quantum
+	 * ones all name their KEM: ML-KEM, or Kyber for the draft groups that
+	 * came before RFC 10024
+	 */
+	for (p = ci->group; *p && !ci->pq; p++)
+		if (!strncasecmp(p, "mlkem", 5) || !strncasecmp(p, "ml-kem", 6) ||
+		    !strncasecmp(p, "kyber", 5))
+			ci->pq = 1;
+
+	return 0;
+}
+
+void
+lws_tls_conn_info_log(struct lws *wsi)
+{
+#if (_LWS_ENABLED_LOGS & LLL_INFO)
+	lws_tls_conn_info_t ci;
+
+	if (lws_tls_conn_info(wsi, &ci))
+		return;
+
+	lwsl_wsi_info(wsi, "%s %s %s%s", ci.version[0] ? ci.version : "?",
+		      ci.cipher[0] ? ci.cipher : "?",
+		      ci.group[0] ? ci.group : "(group unknown)",
+		      ci.pq ? " (pq)" : "");
+#else
+	(void)wsi;
+#endif
+}
+
+int
 lws_tls_restrict_borrow(struct lws *wsi)
 {
 	struct lws_context *cx = wsi->a.context;

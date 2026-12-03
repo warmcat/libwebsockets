@@ -39,8 +39,6 @@
  * lws convention of 0 for success.
  */
 
-int lws_openssl_describe_cipher(struct lws *wsi);
-
 extern int openssl_websocket_private_data_index,
     openssl_SSL_CTX_private_data_index;
 
@@ -684,7 +682,6 @@ lws_tls_client_connect(struct lws *wsi, char *errbuf, size_t elen)
 #endif
 
 		lwsl_info("client connect OK\n");
-		lws_openssl_describe_cipher(wsi);
 		return LWS_SSL_CAPABLE_DONE;
 	}
 

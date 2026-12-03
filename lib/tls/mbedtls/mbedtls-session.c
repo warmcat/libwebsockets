@@ -168,6 +168,24 @@ bail:
 }
 
 int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
+{
+	struct lws_tls_conn *conn = (struct lws_tls_conn *)wsi->io->tls.ssl;
+	const char *p;
+
+	p = mbedtls_ssl_get_version(&conn->ssl);
+	if (p)
+		lws_strncpy(ci->version, p, sizeof(ci->version));
+	p = mbedtls_ssl_get_ciphersuite(&conn->ssl);
+	if (p)
+		lws_strncpy(ci->cipher, p, sizeof(ci->cipher));
+
+	/* mbedtls has no api to tell us the negotiated group */
+
+	return 0;
+}
+
+int
 lws_tls_session_is_reused(struct lws *wsi)
 {
 #if defined(LWS_WITH_CLIENT)

@@ -832,6 +832,7 @@ lws_tls_server_accept_completed(struct lws *wsi, int n)
 	switch (n) {
 	case LWS_SSL_CAPABLE_DONE:
 		lws_tls_restrict_return_handshake(wsi);
+		lws_tls_conn_info_log(wsi);
 		break;
 	case LWS_SSL_CAPABLE_ERROR:
 		lws_tls_restrict_return_handshake(wsi);

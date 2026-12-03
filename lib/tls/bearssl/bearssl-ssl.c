@@ -32,6 +32,37 @@ int lws_ssl_get_error(struct lws *wsi, int n)
 	return 0;
 }
 
+int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
+{
+	br_ssl_engine_context *eng = &wsi->io->tls.ssl->u.engine;
+	br_ssl_session_parameters sp;
+	const char *v = NULL;
+
+	switch (br_ssl_engine_get_version(eng)) {
+	case BR_TLS12:
+		v = "TLSv1.2";
+		break;
+	case BR_TLS11:
+		v = "TLSv1.1";
+		break;
+	case BR_TLS10:
+		v = "TLSv1.0";
+		break;
+	}
+	if (v)
+		lws_strncpy(ci->version, v, sizeof(ci->version));
+
+	/* bearssl has no names for its suites: the IANA number, then */
+	br_ssl_engine_get_session_parameters(eng, &sp);
+	lws_snprintf(ci->cipher, sizeof(ci->cipher), "0x%04X",
+		     (unsigned int)sp.cipher_suite);
+
+	/* bearssl can't tell us the group, and has no post-quantum ones */
+
+	return 0;
+}
+
 void
 lws_ssl_SSL_CTX_destroy(struct lws_vhost *vhost)
 {

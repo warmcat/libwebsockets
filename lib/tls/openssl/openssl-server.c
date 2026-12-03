@@ -33,8 +33,6 @@
 extern int openssl_websocket_private_data_index,
 	   openssl_SSL_CTX_private_data_index;
 
-int lws_openssl_describe_cipher(struct lws *wsi);
-
 /*
  * Which vhost is this connection actually using the SSL_CTX of?
  *
@@ -1108,8 +1106,6 @@ lws_tls_server_accept(struct lws *wsi)
 				    ir.ns.name);
 		else
 			lwsl_info("%s: no client cert CN\n", __func__);
-
-		lws_openssl_describe_cipher(wsi);
 
 		if (SSL_pending(wsi->io->tls.ssl) &&
 		    lws_dll2_is_detached(&wsi->io->tls.dll_pending_tls)) {

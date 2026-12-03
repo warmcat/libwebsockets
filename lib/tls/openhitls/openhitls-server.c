@@ -759,8 +759,6 @@ lws_tls_server_accept(struct lws *wsi)
 		else
 			lwsl_info("%s: no client cert CN\n", __func__);
 
-		lws_openhitls_describe_cipher(wsi);
-
 		if (HITLS_GetReadPendingBytes(wsi->io->tls.ssl) &&
 		    lws_dll2_is_detached(&wsi->io->tls.dll_pending_tls)) {
 			lws_dll2_add_head(&wsi->io->tls.dll_pending_tls,

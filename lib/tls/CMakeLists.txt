@@ -676,6 +676,10 @@ CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { OPENSSL_STAC
 CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return SSL_CTX_set_ecdh_auto(ctx, 1); }\n" LWS_HAVE_SSL_CTX_SET_ECDH_AUTO)
 CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return (int)SSL_CTX_set1_groups_list(ctx, \"prime256v1\"); }\n" LWS_HAVE_SSL_CTX_set1_groups_list)
 CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return (int)SSL_set_tlsext_host_name(ssl, \"hello\"); }\n" LWS_HAVE_SSL_set_tlsext_host_name)
+# the negotiated key exchange group's name, for lws_tls_conn_info(): OpenSSL
+# 3.2+, or BoringSSL / AWS-LC
+CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get0_group_name(ssl); }\n" LWS_HAVE_SSL_get0_group_name)
+CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get_curve_name(SSL_get_curve_id(ssl)); }\n" LWS_HAVE_SSL_get_curve_name)
 # a macro before OpenSSL 3, so it can't be found by CHECK_FUNCTION_EXISTS
 CHECK_C_SOURCE_COMPILES("#include <openssl/evp.h>\n#include <openssl/rsa.h>\nint main(void) { return EVP_PKEY_CTX_set_rsa_oaep_md(NULL, EVP_sha256()); }\n" LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md)
 # OpenSSL 3.5+ ML-KEM, as used by lws_genkem: the forks lack some of it
@@ -686,6 +690,8 @@ set(LWS_HAVE_SSL_EXTRA_CHAIN_CERTS ${LWS_HAVE_SSL_EXTRA_CHAIN_CERTS} PARENT_SCOP
 set(LWS_HAVE_EVP_MD_CTX_free ${LWS_HAVE_EVP_MD_CTX_free} PARENT_SCOPE)
 set(LWS_HAVE_SSL_CTX_SET_ECDH_AUTO ${LWS_HAVE_SSL_CTX_SET_ECDH_AUTO} PARENT_SCOPE)
 set(LWS_HAVE_SSL_CTX_set1_groups_list ${LWS_HAVE_SSL_CTX_set1_groups_list} PARENT_SCOPE)
+set(LWS_HAVE_SSL_get0_group_name ${LWS_HAVE_SSL_get0_group_name} PARENT_SCOPE)
+set(LWS_HAVE_SSL_get_curve_name ${LWS_HAVE_SSL_get_curve_name} PARENT_SCOPE)
 set(LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md ${LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md} PARENT_SCOPE)
 set(LWS_HAVE_OPENSSL_ML_KEM ${LWS_HAVE_OPENSSL_ML_KEM} PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}ECDSA_SIG_set0 LWS_HAVE_ECDSA_SIG_set0 PARENT_SCOPE)

@@ -2138,6 +2138,39 @@ lws_ssl_get_error(struct lws *wsi, int n)
 	return n;
 }
 
+int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
+{
+	struct lws_tls_schannel_conn *conn = wsi->io->tls.ssl;
+	SecPkgContext_ConnectionInfo sci;
+	const char *v = NULL;
+
+	memset(&sci, 0, sizeof(sci));
+	if (QueryContextAttributes(&conn->ctxt, SECPKG_ATTR_CONNECTION_INFO,
+				   &sci) != SEC_E_OK)
+		return -1;
+
+	if (sci.dwProtocol & (SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_3_SERVER))
+		v = "TLSv1.3";
+	else if (sci.dwProtocol & (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_2_SERVER))
+		v = "TLSv1.2";
+	if (v)
+		lws_strncpy(ci->version, v, sizeof(ci->version));
+
+	/*
+	 * SSPI only gives us the bulk cipher's ALG_ID and strength here, not
+	 * the suite or the key exchange group
+	 */
+	if (sci.aiCipher == CALG_AES_128 || sci.aiCipher == CALG_AES_256)
+		lws_snprintf(ci->cipher, sizeof(ci->cipher), "AES-%u",
+			     (unsigned int)sci.dwCipherStrength);
+	else
+		lws_snprintf(ci->cipher, sizeof(ci->cipher), "ALG_ID 0x%04x",
+			     (unsigned int)sci.aiCipher);
+
+	return 0;
+}
+
 	static int
 tops_fake_POLLIN_for_buffered_schannel(struct lws_context_per_thread *pt)
 {

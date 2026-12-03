@@ -802,7 +802,6 @@ enum lws_ssl_capable_status lws_tls_client_connect(struct lws *wsi,
 #endif
 
 		lwsl_info("client connect OK\n");
-		lws_openhitls_describe_cipher(wsi);
 		return LWS_SSL_CAPABLE_DONE;
 	}
 

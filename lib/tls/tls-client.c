@@ -212,6 +212,7 @@ lws_ssl_client_connect2(struct lws *wsi, char *errbuf, size_t len)
 	wsi->conmon.ciu_tls = (lws_conmon_interval_us_t)
 					(lws_now_usecs() - wsi->conmon_datum);
 #endif
+	lws_tls_conn_info_log(wsi);
 
 	return 1; /* connected */
 }

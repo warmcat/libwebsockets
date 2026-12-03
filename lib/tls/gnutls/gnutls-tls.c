@@ -1325,6 +1325,32 @@ lws_tls_session_is_reused(struct lws *wsi)
 	return (int)gnutls_session_is_resumed((gnutls_session_t)wsi->io->tls.ssl);
 }
 
+int
+lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
+{
+	gnutls_session_t s = (gnutls_session_t)wsi->io->tls.ssl;
+	const char *p;
+
+	p = gnutls_protocol_get_name(gnutls_protocol_get_version(s));
+	if (p)
+		lws_strncpy(ci->version, p, sizeof(ci->version));
+
+#if GNUTLS_VERSION_NUMBER >= 0x030703
+	/* the IANA name of the whole suite */
+	p = gnutls_ciphersuite_get(s);
+#else
+	p = gnutls_cipher_get_name(gnutls_cipher_get(s));
+#endif
+	if (p)
+		lws_strncpy(ci->cipher, p, sizeof(ci->cipher));
+
+	p = gnutls_group_get_name(gnutls_group_get(s));
+	if (p)
+		lws_strncpy(ci->group, p, sizeof(ci->group));
+
+	return 0;
+}
+
 #if !defined(LWS_WITH_TLS_SESSIONS)
 int
 lws_tls_session_dump_save(struct lws_vhost *vh, const char *host, uint16_t port,
