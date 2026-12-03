@@ -937,7 +937,8 @@ endif()
 		tls/lws-gencrypto-common.c
 		tls/chacha.c
 		tls/poly1305.c
-		tls/lws-genchacha.c)
+		tls/lws-genchacha.c
+		tls/x25519.c)
 	if (LWS_WITH_GENCRYPTO)
 		list(APPEND SOURCES
 			tls/lws-genaes-common.c

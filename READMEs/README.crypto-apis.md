@@ -67,6 +67,9 @@ combinations are acceptable by querying the parsed JW structs).
  - EdDSA (requires building with OpenSSL `LWS_WITH_OPENSSL`)
  - P256 / P384 / P521 (sic) curves
  - Ed25519 / Ed448 curves (requires building with OpenSSL `LWS_WITH_OPENSSL`)
+ - X25519 key exchange (RFC 7748), on every tls backend and without
+   `LWS_WITH_GENCRYPTO`: `lws_x25519()`, `lws_x25519_public()` and
+   `lws_x25519_new_keypair()`, always using lws's own implementation
 
 ### Generic KEM
 

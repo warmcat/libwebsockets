@@ -8,9 +8,9 @@
  * "scp " exec prefix check is also bounded by the exec command length.
  *
  * An sshd vhost and a raw client run in one process.  The client does a
- * real curve25519-sha256 key exchange using the plugin's own primitives,
- * verifies the server's signature over the exchange hash, and then drives
- * the USERAUTH states over chacha20-poly1305:
+ * real curve25519-sha256 key exchange using lws_x25519 and the plugin's
+ * own primitives, verifies the server's signature over the exchange hash,
+ * and then drives the USERAUTH states over chacha20-poly1305:
  *
  *  - with ops that accept any blob structure (a consumer without the
  *    demo's whole-blob byte-compare fence), a pubkey blob with a huge
@@ -415,11 +415,8 @@ msg_kexinit(void)
 static int
 msg_ecdh_init(void)
 {
-	lws_get_random(context, cli_eph_pri, sizeof(cli_eph_pri));
-	cli_eph_pri[0] &= 248;
-	cli_eph_pri[31] &= 127;
-	cli_eph_pri[31] |= 64;
-	crypto_scalarmult_curve25519(cli_Q_C, cli_eph_pri, basepoint);
+	if (lws_x25519_new_keypair(context, cli_eph_pri, cli_Q_C))
+		return 1;
 
 	paylen = 0;
 	pay_u8(SSH_MSG_KEX_ECDH_INIT);
@@ -559,7 +556,6 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	struct lws_genhash_ctx gh;
 	unsigned long long mlen;
 	int c, ret = 1, kbi_len;
-	uint8_t a = 0;
 
 	if (get_str(&p, end, &ks, &ks_len) ||	/* K_S, host key blob */
 	    get_str(&p, end, &qs, &qs_len) ||	/* Q_S */
@@ -585,11 +581,9 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	    q != sb + sb_len)
 		return 1;
 
-	crypto_scalarmult_curve25519(K, cli_eph_pri, qs);
+	c = lws_x25519(K, cli_eph_pri, qs);
 	lws_explicit_bzero(cli_eph_pri, sizeof(cli_eph_pri));
-	for (c = 0; c < (int)sizeof(K); c++)
-		a |= K[c];
-	if (!a)
+	if (c)
 		goto bail;
 
 	kbi_len = lws_mpint_rfc4251(kbi, K, LWS_SIZE_EC25519, 1);

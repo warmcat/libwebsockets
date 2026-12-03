@@ -563,10 +563,6 @@ struct host_keys {
 extern struct host_keys host_keys[];
 
 extern int
-crypto_scalarmult_curve25519(unsigned char *q, const unsigned char *n,
-			     const unsigned char *p);
-
-extern int
 ed25519_key_parse(uint8_t *p, size_t len, char *type, size_t type_len,
                   uint8_t *pub, uint8_t *pri);
 

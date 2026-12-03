@@ -1,12 +1,42 @@
-/* $OpenBSD: smult_curve25519_ref.c,v 1.2 2013/11/02 22:02:14 markus Exp $ */
 /*
-version 20081011
-Matthew Dempsky
-Public domain.
-Derived from public domain code by D. J. Bernstein.
-*/
+ * libwebsockets - small server side websockets and web server implementation
+ *
+ * Copyright (C) 2010 - 2026 Andy Green <andy@warmcat.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ *
+ * X25519, as specified by RFC 7748, the same whatever the TLS backend.
+ *
+ * The field arithmetic and Montgomery ladder below are the public domain
+ * reference implementation by Matthew Dempsky (version 20081011), derived
+ * from public domain code by D. J. Bernstein, as carried by OpenBSD
+ * (smult_curve25519_ref.c 1.2) and formerly by the lws ssh plugin.  It is
+ * small and slow, but its work does not depend on the secret scalar: the
+ * ladder swaps by masks, never by branching on key bits.
+ *
+ * What lws adds is the RFC 7748 handling of the inputs and output: the top
+ * bit of the peer's u-coordinate is masked off (RFC 7748 5), and an all-zero
+ * result, which only a low-order peer point can give, is reported to the
+ * caller (RFC 7748 6.1), so protocols that must abort on it can.
+ */
 
-#include <libwebsockets.h>
+#include "private-lib-core.h"
 
 static void add(unsigned int out[32],const unsigned int a[32],const unsigned int b[32])
 {
@@ -246,27 +276,61 @@ static void recip(unsigned int out[32],const unsigned int z[32])
   /* 2^255 - 21 */ mult(out,t1,z11);
 }
 
-int crypto_scalarmult_curve25519(unsigned char *q,
-  const unsigned char *n,
-  const unsigned char *p)
+static const uint8_t lws_x25519_basepoint[LWS_X25519_LEN] = { 9 };
+
+int
+lws_x25519(uint8_t *out, const uint8_t *scalar, const uint8_t *u)
 {
-  unsigned int work[96];
-  unsigned char e[32];
-  unsigned int i;
-  for (i = 0;i < 32;++i) e[i] = n[i];
-  e[0] &= 248;
-  e[31] &= 127;
-  e[31] |= 64;
-  for (i = 0;i < 32;++i) work[i] = p[i];
-  mainloop(work,e);
-  recip(work + 32,work + 32);
-  mult(work + 64,work,work + 32);
-  freeze(work + 64);
-  for (i = 0;i < 32;++i) q[i] = (unsigned char)work[64 + i];
+	unsigned int work[96];
+	unsigned char e[32];
+	unsigned int i;
+	uint8_t acc = 0;
 
-  /* our copy of the private scalar, and the result (eg, a shared secret) */
-  lws_explicit_bzero(e, sizeof(e));
-  lws_explicit_bzero(work, sizeof(work));
+	/* the scalar is clamped as RFC 7748 5 decodeScalar25519() */
+	for (i = 0; i < 32; ++i)
+		e[i] = scalar[i];
+	e[0] &= 248;
+	e[31] &= 127;
+	e[31] |= 64;
 
-  return 0;
+	/* RFC 7748 5: the u-coordinate's top bit MUST be masked off */
+	for (i = 0; i < 32; ++i)
+		work[i] = u[i];
+	work[31] &= 127;
+
+	mainloop(work, e);
+	recip(work + 32, work + 32);
+	mult(work + 64, work, work + 32);
+	freeze(work + 64);
+	for (i = 0; i < 32; ++i) {
+		out[i] = (uint8_t)work[64 + i];
+		acc |= out[i];
+	}
+
+	/* our copy of the private scalar, and the working of the result */
+	lws_explicit_bzero(e, sizeof(e));
+	lws_explicit_bzero(work, sizeof(work));
+
+	/* RFC 7748 6.1: all zero means the peer's point was low-order */
+	return acc ? 0 : -1;
+}
+
+int
+lws_x25519_public(uint8_t *pub, const uint8_t *priv)
+{
+	return lws_x25519(pub, priv, lws_x25519_basepoint);
+}
+
+int
+lws_x25519_new_keypair(struct lws_context *context, uint8_t *priv,
+		       uint8_t *pub)
+{
+	if (lws_get_random(context, priv, LWS_X25519_LEN) != LWS_X25519_LEN ||
+	    lws_x25519_public(pub, priv)) {
+		lws_explicit_bzero(priv, LWS_X25519_LEN);
+
+		return -1;
+	}
+
+	return 0;
 }

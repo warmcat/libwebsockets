@@ -26,6 +26,8 @@ int
 test_genec(struct lws_context *context);
 int
 test_genrsa(struct lws_context *context);
+int
+test_genx25519(struct lws_context *context);
 
 #if defined(LWS_WITH_MBEDTLS) && defined(LWS_WITH_TLS) && \
     defined(LWS_WITH_NETWORK) && defined(LWS_WITH_CLIENT)
@@ -68,6 +70,7 @@ int main(int argc, const char **argv)
 	result |= test_genaes(context);
 	result |= test_genec(context);
 	result |= test_genrsa(context);
+	result |= test_genx25519(context);
 
 #if defined(LWS_WITH_MBEDTLS) && defined(LWS_WITH_TLS) && \
     defined(LWS_WITH_NETWORK) && defined(LWS_WITH_CLIENT)

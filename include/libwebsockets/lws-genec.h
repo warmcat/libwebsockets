@@ -314,6 +314,58 @@ LWS_VISIBLE LWS_EXTERN int
 lws_geneddsa_hash_sign_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
 			   size_t in_len, uint8_t *sig, size_t sig_len);
 
+/* X25519 (RFC 7748) apis
+ *
+ * These are available whenever lws is built with TLS, on every TLS backend,
+ * and don't need LWS_WITH_GENCRYPTO.  Keys and results are the RFC 7748
+ * 32-byte strings, so they interoperate with any other X25519.
+ *
+ * Each side makes a keypair with lws_x25519_new_keypair() and sends the
+ * public key to the other; each then calls lws_x25519() with its own private
+ * key and the peer's public key, and both get the same 32-byte shared secret.
+ */
+
+#define LWS_X25519_LEN		32 /* private key, public key and result */
+
+/** lws_x25519() - The X25519 function of RFC 7748
+ *
+ * \param out: LWS_X25519_LEN bytes to take the result
+ * \param scalar: LWS_X25519_LEN bytes of private key (it is clamped here)
+ * \param u: LWS_X25519_LEN bytes of the peer's public key (u-coordinate)
+ *
+ * Computes X25519(scalar, u) into \p out.  With the peer's public key as
+ * \p u, the result is the shared secret.
+ *
+ * Returns 0 if OK, or -1 if the result is all zeros, which only a low-order
+ * \p u can cause (RFC 7748 6.1).  Protocols that require it (eg, SSH,
+ * RFC 8731) must then abort the exchange; \p out is all zeros in that case.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_x25519(uint8_t *out, const uint8_t *scalar, const uint8_t *u);
+
+/** lws_x25519_public() - Compute the public key for an X25519 private key
+ *
+ * \param pub: LWS_X25519_LEN bytes to take the public key
+ * \param priv: LWS_X25519_LEN bytes of private key
+ *
+ * Eg, to restore the public half of a stored private key.  Returns 0 if OK.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_x25519_public(uint8_t *pub, const uint8_t *priv);
+
+/** lws_x25519_new_keypair() - Make a random X25519 keypair
+ *
+ * \param context: your lws_context (for RNG access)
+ * \param priv: LWS_X25519_LEN bytes to take the new private key
+ * \param pub: LWS_X25519_LEN bytes to take the matching public key
+ *
+ * Returns 0 if OK, else nonzero with \p priv zeroed.  The private key is
+ * secret: scrub it with lws_explicit_bzero() when you are done with it.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_x25519_new_keypair(struct lws_context *context, uint8_t *priv,
+		       uint8_t *pub);
+
 /* Apis that apply to ECDH, ECDSA and EdDSA */
 
 LWS_VISIBLE LWS_EXTERN void

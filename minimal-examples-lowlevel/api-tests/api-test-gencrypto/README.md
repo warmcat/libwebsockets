@@ -30,6 +30,14 @@ created for its own OAEP hash and fail with the other one: OAEP encryption is
 randomized, so a round trip alone can't catch a backend that ignores the OAEP
 hash it was given and uses SHA-1 on both sides.
 
+## X25519 known answers
+
+`lws-genx25519.c` checks `lws_x25519()` against the RFC 7748 test vectors (the
+second one's peer u-coordinate has its top bit set, which X25519 must ignore),
+the iterated vector to 1000 rounds and the Alice / Bob key exchange.  It also
+checks that a low-order peer point (u = 0, u = 1, and u = 1 written as p + 1)
+is reported as an all-zero result, so protocols can refuse it.
+
 ## mbedtls cipher list mapping
 
 On the mbedtls backend only, `lws-mbedtls-cipherlist.c` creates vhosts with

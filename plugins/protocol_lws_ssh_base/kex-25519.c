@@ -314,9 +314,6 @@ hash_failed:
 	return 1;
 }
 
-
-static const unsigned char basepoint[32] = { 9 };
-
 size_t
 get_gen_server_key_25519(struct per_session_data__sshd *pss, uint8_t *b,
 			 size_t len)
@@ -367,7 +364,7 @@ lws_ssh_server_key_type(struct per_session_data__sshd *pss, char *type,
 int
 kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 {
-	uint8_t pri_key[64], temp[64], payload_sig[64 + 32], a, *lp, kbi[64],
+	uint8_t pri_key[64], temp[64], payload_sig[64 + 32], *lp, kbi[64],
 		K[LWS_SIZE_EC25519]; /* the shared secret */
 	struct lws_kex *kex = pss->kex;
 	struct lws_genhash_ctx ctx;
@@ -404,39 +401,13 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	lwsl_info("Server key type: %s\n", keyt);
 
 	/*
-	 * 1) Generate ephemeral key pair [ eph_pri_key | kex->Q_S ]
-	 * 2) Compute shared secret.
-	 * 3) Generate and sign exchange hash.
-	 *
-	 * 1) A 32 bytes private key should be generated for each new
-	 *    connection, using a secure PRNG. The following actions
-	 *    must be done on the private key:
-	 *
-	 *     mysecret[0] &= 248;
-	 *     mysecret[31] &= 127;
-	 *     mysecret[31] |= 64;
+	 * 1) Generate a fresh ephemeral X25519 key pair [ eph_pri_key | Q_S ]
+	 * 2) Compute the shared secret from it and the client's Q_C.
+	 * 3) Generate and sign the exchange hash.
 	 */
-	lws_get_random(pss->vhd->context, kex->eph_pri_key, LWS_SIZE_EC25519);
-	kex->eph_pri_key[0] &= 248;
-	kex->eph_pri_key[31] &= 127;
-	kex->eph_pri_key[31] |= 64;
-
-	/*
-	 * 2) The public key is calculated using the cryptographic scalar
-	 *    multiplication:
-	 *
-	 *     const unsigned char privkey[32];
-	 *     unsigned char pubkey[32];
-	 *
-	 *     crypto_scalarmult (pubkey, privkey, basepoint);
-	 */
-	crypto_scalarmult_curve25519(kex->Q_S, kex->eph_pri_key, basepoint);
-
-	a = 0;
-	for (r = 0; r < (int)sizeof(kex->Q_S); r++)
-		a |= kex->Q_S[r];
-	if (!a) {
-		lwsl_notice("all zero pubkey\n");
+	if (lws_x25519_new_keypair(pss->vhd->context, kex->eph_pri_key,
+				   kex->Q_S)) {
+		lwsl_notice("%s: ephemeral key generation failed\n", __func__);
 		ret = SSH_DISCONNECT_KEY_EXCHANGE_FAILED;
 		goto out;
 	}
@@ -447,15 +418,14 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	 *
 	 * X is the 32 bytes point obtained by the scalar multiplication of
 	 * the other side's public key and the local private key scalar.
+	 *
+	 * An all-zero X means the client sent a low-order point, and we must
+	 * abort (RFC 8731 3).
 	 */
-	crypto_scalarmult_curve25519(K, kex->eph_pri_key, kex->Q_C);
+	r = lws_x25519(K, kex->eph_pri_key, kex->Q_C);
 	/* the ephemeral private key has done its job */
 	lws_explicit_bzero(kex->eph_pri_key, sizeof(kex->eph_pri_key));
-
-	a = 0;
-	for (r = 0; r < (int)sizeof(K); r++)
-		a |= K[r];
-	if (!a) {
+	if (r) {
 		lwsl_notice("all zero shared secret K\n");
 		ret = SSH_DISCONNECT_KEY_EXCHANGE_FAILED;
 		goto out;
