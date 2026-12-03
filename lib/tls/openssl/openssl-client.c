@@ -1220,31 +1220,10 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 			 (unsigned long)info->ssl_client_options_clear);
 #endif
 
-	if (info->client_tls_ciphers_iana) {
-		char *p = lws_strdup(info->client_tls_ciphers_iana);
-		if (p) {
-			char *q = p;
-			while (*q) {
-				if (*q == ',')
-					*q = ':';
-				q++;
-			}
-			SSL_CTX_set_cipher_list(vh->tls.ssl_client_ctx, p);
-#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
-			SSL_CTX_set_ciphersuites(vh->tls.ssl_client_ctx, p);
-#endif
-			lws_free(p);
-		}
-	} else {
-		if (cipher_list)
-			SSL_CTX_set_cipher_list(vh->tls.ssl_client_ctx, cipher_list);
-
-#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
-		if (info->client_tls_1_3_plus_cipher_list)
-			SSL_CTX_set_ciphersuites(vh->tls.ssl_client_ctx,
-						 info->client_tls_1_3_plus_cipher_list);
-#endif
-	}
+	if (lws_openssl_conf_ciphers(vh->tls.ssl_client_ctx, vh->name,
+				     info->client_tls_ciphers_iana, cipher_list,
+				     info->client_tls_1_3_plus_cipher_list))
+		return 1;
 
 #if defined(LWS_HAVE_SSL_CTX_set1_groups_list)
 	/* restrict the groups offered to the peer, if asked to */

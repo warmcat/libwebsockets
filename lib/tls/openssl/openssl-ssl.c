@@ -33,6 +33,81 @@ int openssl_websocket_private_data_index,
  * lws convention of 0 for success.
  */
 
+/*
+ * Apply a vhost's cipher lists to its server or client SSL_CTX.
+ *
+ * \p iana is the cross-library comma-separated .tls_ciphers_iana list, which
+ * if given replaces both of the others; \p list12 is the OpenSSL cipher list
+ * for TLS1.2 and below; \p list13 the TLS1.3 ciphersuites.  Any may be NULL.
+ *
+ * OpenSSL skips the names it doesn't know and only fails a list in which
+ * nothing at all was usable.  Then the SSL_CTX keeps its default ciphers,
+ * which is not what was asked for, so like the GnuTLS and mbedtls backends
+ * we fail the vhost creation instead.  The iana list is offered to both
+ * setters, so it is only refused when neither found anything in it.
+ *
+ * Returns 0 if OK, else nonzero and the vhost creation should fail.
+ */
+
+int
+lws_openssl_conf_ciphers(SSL_CTX *ctx, const char *vhname, const char *iana,
+			 const char *list12, const char *list13)
+{
+	int ok12, ok13 = 0;
+	char *p, *q;
+
+	if (iana) {
+		p = lws_strdup(iana);
+		if (!p)
+			return 1;
+
+		for (q = p; *q; q++)
+			if (*q == ',')
+				*q = ':';
+
+		ok12 = SSL_CTX_set_cipher_list(ctx, p);
+#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
+		ok13 = SSL_CTX_set_ciphersuites(ctx, p);
+#endif
+		lws_free(p);
+		/* the setter that found nothing left an error queued */
+		lws_tls_err_describe_clear();
+
+		if (!ok12 && !ok13) {
+			lwsl_err("%s: vh %s: no usable cipher in "
+				 "tls_ciphers_iana '%s'\n", __func__, vhname,
+				 iana);
+			return 1;
+		}
+		if (!ok12)
+			lwsl_notice("%s: vh %s: tls_ciphers_iana names no "
+				    "TLS1.2 cipher, TLS1.2 keeps its default "
+				    "ciphers\n", __func__, vhname);
+
+		return 0;
+	}
+
+	if (list12 && !SSL_CTX_set_cipher_list(ctx, list12)) {
+		lwsl_err("%s: vh %s: no usable cipher in cipher list '%s'\n",
+			 __func__, vhname, list12);
+		lws_tls_err_describe_clear();
+
+		return 1;
+	}
+
+#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
+	if (list13 && !SSL_CTX_set_ciphersuites(ctx, list13)) {
+		lwsl_err("%s: vh %s: no usable ciphersuite in TLS1.3 list "
+			 "'%s'\n", __func__, vhname, list13);
+		lws_tls_err_describe_clear();
+
+		return 1;
+	}
+#endif
+
+	return 0;
+}
+
 int
 lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
 {

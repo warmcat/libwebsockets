@@ -753,7 +753,10 @@ int main(int argc, const char **argv)
 
         if ((p = lws_cmdline_option(argc, argv, "--tls13-ciphers"))) {
                 info.client_tls_1_3_plus_cipher_list = p;
+#if defined(LWS_WITH_GNUTLS)
+                /* gnutls' one priority string covers every tls version */
                 info.client_ssl_cipher_list = p;
+#endif
         }
         
         // lwsl_notice("AGY-DEBUG: minimal: before TESTCASE check, client_ssl_cipher_list is '%s'\n", info.client_ssl_cipher_list ? info.client_ssl_cipher_list : "NULL");
@@ -764,8 +767,8 @@ int main(int argc, const char **argv)
                 info.client_tls_1_3_plus_cipher_list = "NORMAL:-CIPHER-ALL:-AES-256-GCM:-AES-128-GCM:-AES-128-CCM:-AES-128-CCM-8:+CHACHA20-POLY1305";
                 info.client_ssl_cipher_list = "NORMAL:-CIPHER-ALL:-AES-256-GCM:-AES-128-GCM:-AES-128-CCM:-AES-128-CCM-8:+CHACHA20-POLY1305";
 #else
+                /* quic is tls1.3 only, the tls1.2 list doesn't apply */
                 info.client_tls_1_3_plus_cipher_list = "TLS_CHACHA20_POLY1305_SHA256";
-                info.client_ssl_cipher_list = "TLS_CHACHA20_POLY1305_SHA256";
 #endif
         }
 

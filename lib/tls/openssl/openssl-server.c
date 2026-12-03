@@ -789,29 +789,11 @@ lws_tls_vhost_backend_create_ctx(struct lws_vhost *vhost)
 	SSL_CTX_set_options(tls->ssl_ctx, SSL_OP_SINGLE_DH_USE);
 	SSL_CTX_set_options(tls->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
 
-	if (tls->cfg_tls_ciphers_iana) {
-		char *p = lws_strdup(tls->cfg_tls_ciphers_iana);
-		if (p) {
-			char *q = p;
-			while (*q) {
-				if (*q == ',')
-					*q = ':';
-				q++;
-			}
-			SSL_CTX_set_cipher_list(tls->ssl_ctx, p);
-#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
-			SSL_CTX_set_ciphersuites(tls->ssl_ctx, p);
-#endif
-			lws_free(p);
-		}
-	} else if (tls->cfg_ssl_cipher_list)
-		SSL_CTX_set_cipher_list(tls->ssl_ctx, tls->cfg_ssl_cipher_list);
-
-#if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
-	if (tls->cfg_tls1_3_plus_cipher_list)
-		SSL_CTX_set_ciphersuites(tls->ssl_ctx,
-					 tls->cfg_tls1_3_plus_cipher_list);
-#endif
+	if (lws_openssl_conf_ciphers(tls->ssl_ctx, vhost->name,
+				     tls->cfg_tls_ciphers_iana,
+				     tls->cfg_ssl_cipher_list,
+				     tls->cfg_tls1_3_plus_cipher_list))
+		return 1;
 
 #if defined(LWS_HAVE_SSL_CTX_set1_groups_list)
 	/* restrict the groups used for key exchange, if asked to */

@@ -627,6 +627,10 @@ struct lws_context_creation_info {
 	 *
 	 * For GnuTLS, this instead takes a GnuTLS Priority String.
 	 *
+	 * If the tls library can use nothing in the list, the vhost creation
+	 * fails, rather than the vhost using the library defaults.  The same
+	 * goes for the other cipher lists.
+	 *
 	 * RECOMMENDATION: For OpenSSL and mbedTLS, it's recommended to use
 	 * .tls_ciphers_iana instead. If .tls_ciphers_iana is provided, this
 	 * field is ignored for those backends.
@@ -635,7 +639,8 @@ struct lws_context_creation_info {
 	/**< VHOST: Strict IANA-formatted comma-separated list of ciphers to use.
 	 * If populated, this overrides ssl_cipher_list and provides cross-library
 	 * consistency. (e.g. "TLS_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
-	 * Note: Only supported on OpenSSL and mbedTLS backends.
+	 * Note: Only supported on OpenSSL and mbedTLS backends.  On OpenSSL,
+	 * a list naming no TLS1.2 cipher leaves TLS1.2 its default ciphers.
 	 */
 	const char *ecdh_curve;
 	/**< VHOST: Colon-separated list of TLS group names (eg,
@@ -760,6 +765,8 @@ struct lws_context_creation_info {
 	* or you can leave it as NULL to get "DEFAULT"
 	*
 	* For GnuTLS, this instead takes a GnuTLS Priority String.
+	*
+	* If the tls library can use nothing in it, the vhost creation fails.
 	*
 	* RECOMMENDATION: For OpenSSL and mbedTLS, it's recommended to use
 	* .client_tls_ciphers_iana instead. If .client_tls_ciphers_iana is provided,

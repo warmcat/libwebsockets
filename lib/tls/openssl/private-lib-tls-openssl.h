@@ -109,6 +109,10 @@ struct lws_x509_cert {
 int
 lws_gencrypto_openssl_hash_to_NID(enum lws_genhash_types hash_type);
 
+int
+lws_openssl_conf_ciphers(SSL_CTX *ctx, const char *vhname, const char *iana,
+			 const char *list12, const char *list13);
+
 const EVP_MD *
 lws_gencrypto_openssl_hash_to_EVP_MD(enum lws_genhash_types hash_type);
 
