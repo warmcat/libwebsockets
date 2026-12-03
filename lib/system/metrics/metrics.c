@@ -656,8 +656,15 @@ bail:
  * appear escaped.  The hostname comes off the wire (the client's requested
  * authority), so an unescaped " or , in it would close the value and let the
  * peer forge extra labels into the exported line.
+ *
+ * Only the client hostname and SS streamtype labels need it.
  */
 
+#if defined(LWS_WITH_CLIENT) || defined(LWS_WITH_SECURE_STREAMS)
+#define LWS_METRICS_LABEL_ESC
+#endif
+
+#if defined(LWS_METRICS_LABEL_ESC)
 static const char *
 lws_metrics_label_esc(char *dst, size_t dl, const char *src)
 {
@@ -690,12 +697,16 @@ lws_metrics_label_esc(char *dst, size_t dl, const char *src)
 
 	return dst;
 }
+#endif
 
 int
 lws_metrics_hist_bump_describe_wsi(struct lws *wsi, lws_metric_pub_t *pub,
 				   const char *name)
 {
-	char desc[192], d1[48], esc[128], *p = desc, *end = desc + sizeof(desc);
+	char desc[192], d1[48], *p = desc, *end = desc + sizeof(desc);
+#if defined(LWS_METRICS_LABEL_ESC)
+	char esc[128];
+#endif
 
 #if defined(LWS_WITH_SECURE_STREAMS)
 #if defined(LWS_WITH_SECURE_STREAMS_PROXY_API)

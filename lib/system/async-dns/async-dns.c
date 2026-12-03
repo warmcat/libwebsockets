@@ -2837,7 +2837,7 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 		if (c->results)
 			c->refcount++;
 
-#if defined(LWS_WITH_SYS_METRICS)
+#if defined(LWS_WITH_SYS_METRICS) && defined(LWS_WITH_CLIENT)
 		lws_metric_event(context->mt_adns_cache,  METRES_GO, 0);
 #endif
 
@@ -2848,7 +2848,7 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 	} else
 		lwsl_cx_info(context, "%s uncached", name);
 
-#if defined(LWS_WITH_SYS_METRICS)
+#if defined(LWS_WITH_SYS_METRICS) && defined(LWS_WITH_CLIENT)
 	lws_metric_event(context->mt_adns_cache, METRES_NOGO, 0);
 #endif
 
@@ -3231,7 +3231,10 @@ __lws_async_dns_query(struct lws_context *context, int tsi, const char *name,
 
 	lws_dll2_add_head(&q->list, &dns->waiting);
 
+#if defined(LWS_WITH_CLIENT)
+	/* the dns lookup metric is only created along with the client ones */
 	lws_metrics_caliper_bind(q->metcal, context->mt_conn_dns);
+#endif
 	q->go_nogo = METRES_NOGO;
 	/* caliper is reported in lws_adns_q_destroy */
 

@@ -129,6 +129,7 @@ rops_adoption_bind_raw_proxy(struct lws *wsi, int type,
 	return 1; /* bound */
 }
 
+#if defined(LWS_WITH_CLIENT)
 static int
 rops_client_bind_raw_proxy(struct lws *wsi,
 			   const struct lws_client_connect_info *i)
@@ -151,6 +152,7 @@ rops_client_bind_raw_proxy(struct lws *wsi,
 
 	return 0;
 }
+#endif
 
 static lws_handling_result_t
 rops_handle_POLLOUT_raw_proxy(struct lws *wsi)
@@ -175,11 +177,14 @@ static const lws_rops_t rops_table_raw_proxy[] = {
 	/*  1 */ { .handle_POLLIN	= NULL }, /* a sansIO role has none */
 	/*  2 */ { .handle_POLLOUT	= rops_handle_POLLOUT_raw_proxy },
 	/*  3 */ { .adoption_bind	= rops_adoption_bind_raw_proxy },
-	/*  4 */ { .client_bind		= rops_client_bind_raw_proxy },
-	/*  5 */ { .rx			= rops_rx_raw_proxy },
-	/*  6 */ { .rx_policy		= rops_rx_policy_raw_proxy },
-	/*  7 */ { .tx_drained		= rops_tx_drained_raw_proxy },
-	/*  8 */ { .issue_keepalive	= _lws_validity_raw_keepalive },
+	/*  4 */ { .rx			= rops_rx_raw_proxy },
+	/*  5 */ { .rx_policy		= rops_rx_policy_raw_proxy },
+	/*  6 */ { .tx_drained		= rops_tx_drained_raw_proxy },
+	/*  7 */ { .issue_keepalive	= _lws_validity_raw_keepalive },
+#if defined(LWS_WITH_CLIENT)
+	/* last, so the others' indexes are the same without it */
+	/*  8 */ { .client_bind		= rops_client_bind_raw_proxy },
+#endif
 };
 
 
@@ -208,15 +213,20 @@ const struct lws_role_ops role_ops_raw_proxy = {
 	  /* LWS_ROPS_destroy_role */
 	  /* LWS_ROPS_adoption_bind */			0x00, 0x03,
 	  /* LWS_ROPS_client_bind */
-	  /* LWS_ROPS_issue_keepalive */		0x04, 0x08,
+	  /* LWS_ROPS_issue_keepalive */
+#if defined(LWS_WITH_CLIENT)
+							0x08, 0x07,
+#else
+							0x00, 0x07,
+#endif
 	  /* LWS_ROPS_client_transport_up */
-	  /* LWS_ROPS_rx */				0x00, 0x05,
+	  /* LWS_ROPS_rx */				0x00, 0x04,
 	  /* LWS_ROPS_rx_dgram */
-	  /* LWS_ROPS_rx_policy */			0x00, 0x06,
+	  /* LWS_ROPS_rx_policy */			0x00, 0x05,
 	  /* LWS_ROPS_rx_done */			0x00,
 	  /* LWS_ROPS_tx */
 	  /* LWS_ROPS_tx_sent */			0x00, 0x00,
-	  /* LWS_ROPS_tx_drained */			0x07,
+	  /* LWS_ROPS_tx_drained */			0x06,
 					},
 
 	/* adoption_cb clnt, srv */	{ LWS_CALLBACK_RAW_PROXY_CLI_ADOPT,
