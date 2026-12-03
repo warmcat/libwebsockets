@@ -2385,6 +2385,7 @@ pad_and_encrypt(uint8_t *dest, void *ps, uint8_t *pp,
 		struct per_session_data__sshd *pss, int skip_pad)
 {
 	uint32_t n;
+	int m;
 
 	if (!skip_pad)
 		lws_pad_set_length(pss, ps, &pp, &pss->active_keys_stc);
@@ -2395,10 +2396,14 @@ pad_and_encrypt(uint8_t *dest, void *ps, uint8_t *pp,
 		return n;
 	}
 
-	lws_chacha_encrypt(&pss->active_keys_stc, pss->ssh_sequence_ctr_stc,
-			   ps, n, dest);
+	m = lws_chacha_encrypt(&pss->active_keys_stc,
+			       pss->ssh_sequence_ctr_stc, ps, n, dest);
 	/* the plaintext staging copy is not needed once it is encrypted */
 	lws_explicit_bzero(ps, n);
+	if (m) {
+		lwsl_notice("%s: encryption failed\n", __func__);
+		return 0; /* the caller drops the connection */
+	}
 	n += pss->active_keys_stc.MAC_length;
 
 	return n;
@@ -2618,6 +2623,8 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 			memcpy(ps, pss->kex->kex_r, pss->kex->kex_r_len);
 			n = (int)pad_and_encrypt(&buf[LWS_PRE], ps,
 					    ps + pss->kex->kex_r_len, pss, 1);
+			if (!n)
+				goto bail;
 			pss->kex_state = KEX_STATE_REPLIED_TO_OFFER;
 			/* afterwards, must do newkeys */
 			write_task(pss, NULL, SSH_WT_SEND_NEWKEYS);
@@ -2929,6 +2936,8 @@ pac:
 			if (!pss->vhd)
 				break;
 			n = (int)pad_and_encrypt(&buf[LWS_PRE], ps, pp, pss, 0);
+			if (!n)
+				goto bail;
 			break;
 
 drop_task:
@@ -2960,7 +2969,8 @@ bail:
 			case SSH_WT_SEND_NEWKEYS:
 				lwsl_info("Activating STC keys\n");
 				pss->active_keys_stc = pss->kex->keys_next_stc;
-				lws_chacha_activate(&pss->active_keys_stc);
+				if (lws_chacha_activate(&pss->active_keys_stc))
+					goto bail;
 				pss->kex_state = KEX_STATE_CRYPTO_INITIALIZED;
 				pss->kex->newkeys |= 1;
 				if (pss->kex->newkeys == 3)

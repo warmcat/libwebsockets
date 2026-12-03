@@ -54,6 +54,11 @@
  * been requested, must close the connection without a reply (they used to
  * be served in plaintext, with an all-zero session id signed by userauth).
  *
+ * Since the client uses the plugin's own packet cipher too, that cipher is
+ * first checked against a known answer, made by an independent
+ * implementation of OpenSSH's PROTOCOL.chacha20poly1305, so the two ends
+ * can't merely agree with each other.
+ *
  * This file is made available under the Creative Commons CC0 1.0
  * Universal Public Domain Dedication.
  */
@@ -1375,6 +1380,81 @@ void sigint_handler(int sig)
 	lws_default_loop_exit(context);
 }
 
+/*
+ * chacha20-poly1305@openssh.com known answer: a 40-byte packet, sequence
+ * number 0x12345678, encrypted and tagged by a reference implementation
+ * written from PROTOCOL.chacha20poly1305 (itself checked against the
+ * RFC 8439 ChaCha20 block and Poly1305 vectors)
+ */
+
+static const char *kat_key =
+	"030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc"
+	"e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+		  *kat_pt =
+	"00000024010e1b2835424f5c697683909daab7c4d1deebf805121f2c39465360"
+	"6d7a8794a1aebbc8",
+		  *kat_ct =
+	"08befbfd86f0b8a98658d2994e21386e0450e549bdba302ef97d0aa52f70173d"
+	"250629332638c3dee396a425b200c1136582ae52b7bc4e8c";
+#define KAT_SEQ		0x12345678
+#define KAT_PT_LEN	40
+
+static int
+packet_cipher_kat(void)
+{
+	uint8_t pt[KAT_PT_LEN], ct[KAT_PT_LEN + POLY1305_TAGLEN],
+		out[KAT_PT_LEN + POLY1305_TAGLEN];
+	struct lws_ssh_keys k;
+	int bad = 1;
+
+	memset(&k, 0, sizeof(k));
+	if (lws_hex_to_byte_array(kat_key, k.key[SSH_KEYIDX_ENC],
+				  LWS_SIZE_CHACHA256_KEY) !=
+						LWS_SIZE_CHACHA256_KEY ||
+	    lws_hex_to_byte_array(kat_pt, pt, sizeof(pt)) != sizeof(pt) ||
+	    lws_hex_to_byte_array(kat_ct, ct, sizeof(ct)) != sizeof(ct) ||
+	    lws_chacha_activate(&k))
+		goto out;
+
+	/* encrypted and tagged as OpenSSH would */
+	if (lws_chacha_encrypt(&k, KAT_SEQ, pt, sizeof(pt), out) ||
+	    memcmp(out, ct, sizeof(ct))) {
+		lwsl_err("%s: encryption differs\n", __func__);
+		goto out;
+	}
+
+	/* the length, decrypted on its own first */
+	if (lws_chachapoly_get_length(&k, KAT_SEQ, ct) != KAT_PT_LEN - 4) {
+		lwsl_err("%s: length\n", __func__);
+		goto out;
+	}
+
+	memset(out, 0, sizeof(out));
+	if (lws_chacha_decrypt(&k, KAT_SEQ, ct, sizeof(ct), out) ||
+	    memcmp(out, pt, sizeof(pt))) {
+		lwsl_err("%s: decryption differs\n", __func__);
+		goto out;
+	}
+
+	/* a wrong sequence number, or any change to the packet, is refused */
+	if (!lws_chacha_decrypt(&k, KAT_SEQ + 1, ct, sizeof(ct), out)) {
+		lwsl_err("%s: decrypted with the wrong seq\n", __func__);
+		goto out;
+	}
+	ct[2] ^= 1;
+	if (!lws_chacha_decrypt(&k, KAT_SEQ, ct, sizeof(ct), out)) {
+		lwsl_err("%s: decrypted a forged length\n", __func__);
+		goto out;
+	}
+
+	bad = 0;
+
+out:
+	lws_chacha_destroy(&k);
+
+	return bad;
+}
+
 int
 main(int argc, const char **argv)
 {
@@ -1404,6 +1484,11 @@ main(int argc, const char **argv)
 	if (!context) {
 		lwsl_err("lws init failed\n");
 		return 1;
+	}
+
+	if (packet_cipher_kat()) {
+		lwsl_err("chacha20-poly1305 known answer failed\n");
+		goto bail;
 	}
 
 	if (gen_keypair()) {

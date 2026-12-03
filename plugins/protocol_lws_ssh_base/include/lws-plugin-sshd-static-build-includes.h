@@ -6,11 +6,11 @@
 
 #define LWS_PLUGIN_STATIC
 
-#include "../crypto/chacha.c"
 #include "../crypto/ed25519.c"
 #include "../crypto/fe25519.c"
 #include "../crypto/ge25519.c"
 #include "../crypto/sc25519.c"
+#include "../chachapoly.c"
 #include "../kex-25519.c"
 #include "../sshd.c"
 #include "../telnet.c"

@@ -590,10 +590,6 @@ extern uint32_t
 lws_chachapoly_get_length(struct lws_ssh_keys *keys, uint32_t seq,
 			  const uint8_t *in4);
 
-extern void
-poly1305_auth(u_char out[POLY1305_TAGLEN], const u_char *m, size_t inlen,
-    const u_char key[POLY1305_KEYLEN]);
-
 extern int
 lws_chacha_decrypt(struct lws_ssh_keys *keys, uint32_t seq,
 		   const uint8_t *ct, uint32_t len, uint8_t *pt);

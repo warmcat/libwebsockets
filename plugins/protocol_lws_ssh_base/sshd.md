@@ -4,6 +4,8 @@
 
 The `lws-ssh-base` plugin implements a foundational SSH server protocol natively integrated within the libwebsockets event loop handling. It manages the low-level asymmetric cryptographic handshakes (e.g., KEX initialization, Elliptic Curve Diffie-Hellman), cipher negotiations, packet decryptions (like `chacha20-poly1305`), and user authorization mechanisms (like `ssh-rsa`). Other plugins, like `lws-sshd-demo`, build upon this abstract protocol by defining the interactive PTY/Shell `lws_ssh_ops` logic.
 
+It needs lws built with `LWS_WITH_GENCRYPTO`: the `chacha20-poly1305@openssh.com` packet cipher is on `lws_genchacha_stream()`, which uses the tls library's ChaCha20 where it has one.
+
 ## Per-Vhost Options (PVOs)
 
 This plugin requires operations callbacks passed through Per-Vhost Options (PVOs) during instantiation to dictate the business logic for the SSH sessions:

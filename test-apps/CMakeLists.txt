@@ -141,7 +141,8 @@ if ((LWS_ROLE_H1 OR LWS_ROLE_H2))
 				"")
 			target_compile_definitions(test-server PRIVATE LWS_BUILDING_SHARED)
 
-			if (LWS_WITH_CGI AND (LWS_WITH_PLUGINS OR LWS_WITH_PLUGINS_BUILTIN) AND LWS_WITH_TLS)
+			# imports lws-ssh-base statically, which needs gencrypto
+			if (LWS_WITH_CGI AND (LWS_WITH_PLUGINS OR LWS_WITH_PLUGINS_BUILTIN) AND LWS_WITH_TLS AND LWS_WITH_GENCRYPTO)
 			create_test_app(test-sshd "test-sshd.c"
 				""
 				""
