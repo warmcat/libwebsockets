@@ -751,12 +751,12 @@ static const lws_sa46_range_t ranges4[] = {
 	{ { 169, 254 },			16, LWS_SA46_SCOPE_LINK_LOCAL },
 	{ { 172, 16 },			12, LWS_SA46_SCOPE_PRIVATE },
 	{ { 192, 0, 0 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* IETF */
-	{ { 192, 0, 2 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 192, 0, 2 },		24, LWS_SA46_SCOPE_DOCUMENTATION },
 	{ { 192, 88, 99 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* 6to4 relay */
 	{ { 192, 168 },			16, LWS_SA46_SCOPE_PRIVATE },
 	{ { 198, 18 },			15, LWS_SA46_SCOPE_PRIVATE },   /* bench */
-	{ { 198, 51, 100 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
-	{ { 203, 0, 113 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 198, 51, 100 },		24, LWS_SA46_SCOPE_DOCUMENTATION },
+	{ { 203, 0, 113 },		24, LWS_SA46_SCOPE_DOCUMENTATION },
 	{ { 224 },			 3, LWS_SA46_SCOPE_UNUSABLE },  /* mcast, 240/4,
 									 * broadcast */
 };
@@ -771,8 +771,8 @@ static const lws_sa46_range_t ranges6[] = {
 	{ { 0x20, 0x01, 0, 2 },		48, LWS_SA46_SCOPE_PRIVATE },   /* bench */
 	{ { 0x20, 0x01, 0, 0x10 },	28, LWS_SA46_SCOPE_UNUSABLE },  /* ORCHID */
 	{ { 0x20, 0x01, 0, 0x20 },	28, LWS_SA46_SCOPE_UNUSABLE },  /* ORCHIDv2 */
-	{ { 0x20, 0x01, 0x0d, 0xb8 },	32, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
-	{ { 0x3f, 0xff },		20, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 0x20, 0x01, 0x0d, 0xb8 },	32, LWS_SA46_SCOPE_DOCUMENTATION },
+	{ { 0x3f, 0xff },		20, LWS_SA46_SCOPE_DOCUMENTATION },
 	{ { 0xfc },			 7, LWS_SA46_SCOPE_PRIVATE },   /* ULA */
 	{ { 0xfe, 0x80 },		10, LWS_SA46_SCOPE_LINK_LOCAL },
 	{ { 0xfe, 0xc0 },		10, LWS_SA46_SCOPE_PRIVATE },   /* site-local */
