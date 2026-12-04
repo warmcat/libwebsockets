@@ -601,6 +601,11 @@ Otherwise the connection attempt fails, with `LWSSSCS_UNREACHABLE`.  A
 metadata, and is not restricted.  Values the app set itself with
 `lws_ss_set_metadata()` are not restricted either.
 
+If the endpoint is a url with a path, eg, `${endpoint}` set to
+`https://mysite.com/mypath`, that path is used instead of `http_url`.  It is
+used as it is: it was expanded along with the endpoint, and a `${name}` that a
+metadata value put into it is not expanded again.
+
 ### `http_resp_map`
 
 If your server overloads the meaning of the http transport response code with

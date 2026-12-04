@@ -83,6 +83,13 @@ static leg_t legs[] = {
 	  NULL, NULL),
 	LEG("url all from metadata",	"urlw", "path", "x/../y?z=1",
 	  "GET /x/../y?z=1 HTTP/1.1", NULL),
+	/*
+	 * the endpoint is a url with a path, which is used as it is: the
+	 * ${endpoint} in it must not be expanded a second time.  The value
+	 * is made at runtime, with the test server's address and port
+	 */
+	LEG("endpoint url path",	"epurl", "endpoint", NULL,
+	  "GET /x/${endpoint} HTTP/1.1", NULL),
 #if defined(LWS_ROLE_WS)
 	LEG("ws path slot",		"ws", "uid", "alice",
 	  "GET /users/alice/feed HTTP/1.1", NULL),
@@ -102,7 +109,7 @@ static struct lws_context *cx;
 static struct lws_vhost *vh_cli;
 static struct lws *cli_wsi;
 static lws_sorted_usec_list_t sul_timeout, sul_next_leg;
-static char proxy_bind[64], proxy_ads[66], policy[4096];
+static char proxy_bind[64], proxy_ads[66], policy[4096], ep_url[128];
 static const char *server_ads = "localhost";
 static unsigned int cur_leg;
 static int failed, port;
@@ -584,8 +591,8 @@ static const struct lws_protocols protocols_srv[] = {
 };
 
 /*
- * The streamtypes, each to our test server.  Their endpoint and port are
- * filled in at runtime, so each one's %s and %d are used in turn.
+ * The streamtypes, each to our test server.  An ST() one's endpoint and port
+ * are its %s and %d, filled in at runtime.
  */
 
 #define ST(name, proto, more) \
@@ -602,6 +609,11 @@ static const char * const st_policies[] = {
 	ST("urlw", "h1", "\"http_method\":\"GET\","
 		"\"http_url\":\"${path}\","
 		"\"metadata\":[{\"path\":\"\"}]"),
+	/* the endpoint, port and path all come from the url in ${endpoint} */
+	"{\"epurl\":{\"endpoint\":\"${endpoint}\",\"port\":80,"
+		"\"protocol\":\"h1\",\"retry\":\"none\","
+		"\"http_method\":\"GET\","
+		"\"metadata\":[{\"endpoint\":\"\"}]}}",
 #if defined(LWS_ROLE_WS)
 	ST("ws", "ws", "\"http_method\":\"GET\","
 		"\"http_url\":\"users/${uid}/feed\","
@@ -642,6 +654,12 @@ main(int argc, const char **argv)
 	port = atoi(p);
 	if ((p = lws_cmdline_option(argc, argv, switches[LWS_SW_SERVER].sw)))
 		server_ads = p;
+
+	lws_snprintf(ep_url, sizeof(ep_url), "http://%s:%d/x/${endpoint}",
+		     server_ads, port);
+	for (n = 0; n < LWS_ARRAY_SIZE(legs); n++)
+		if (!legs[n].md_value)
+			legs[n].md_value = ep_url;
 
 	pp = policy;
 	pp += lws_snprintf(pp, lws_ptr_diff_size_t(end, pp),
