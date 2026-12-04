@@ -842,54 +842,71 @@ disconn:
 #endif
 
 /*
- * Expanding ${metadata} into the endpoint, we also note if any value that
- * went into it came from outside the process (an ss proxy client set it, or
- * it was captured from a response header), rather than from our own app.
+ * Policy templates take ${metadata}: the endpoint, the http url path and query,
+ * and the mqtt topics.  Expanding one, we note if any value that went into it
+ * came from outside the process (an ss proxy client set it, or it was
+ * captured from a peer), rather than from our own app.
  *
- * If the policy endpoint is exactly one "${name}", the policy hands that
- * metadata the whole endpoint, url and all (eg, __default's "${endpoint}"),
- * and only the file:// and '+' rules apply to it.  Otherwise the policy
- * wrote some of the endpoint literally, eg, "${bucket}.s3.amazonaws.com",
- * and a value from outside may only fill in its own piece of it: if it
- * could carry url structure, it could make itself the scheme, host, port or
- * userinfo, and push what the policy wrote into the path or query, eg,
- * "https://elsewhere/".  So outside values going into such an endpoint
- * may not contain any url delimiters.
+ * If the template is exactly one "${name}", the policy hands that metadata the
+ * whole thing (eg, __default's "${endpoint}"), and it is not restricted here.
+ * Otherwise the policy wrote some of it literally and left a slot for each
+ * value, eg, "${bucket}.s3.amazonaws.com", or "users/${uid}/profile", and a
+ * value from outside may only fill in its own slot.  If it could carry the
+ * template's structure with it, it could move what the policy wrote somewhere
+ * else, or reach things the policy did not offer, under the policy's
+ * credentials:
+ *
+ *  - in the endpoint, url delimiters would let it become the scheme, host,
+ *    port or userinfo, pushing what the policy wrote into the path
+ *
+ *  - in the url path, '/' or '\\' would add segments, '.' and ".." segments,
+ *    or a '%' escape of either, would climb out of the policy's path, and '?'
+ *    or '#' would push the rest of what the policy wrote into the query or
+ *    fragment; in the query, '&' would add parameters and '#' end it
+ *
+ *  - in an mqtt topic, '/' would add levels, '+' and '#' are wildcards, and a
+ *    topic starting with '$' is one of the broker's own
+ *
+ * A NUL counts in all of them: it would cut off the rest of the template,
+ * including whatever the policy wrote after the slot.
  */
 
-typedef struct lws_ss_ep_exp {
-	lws_ss_handle_t		*h;
-	const char		*structural; /* name of outside md with url
-					      * delimiters, or NULL */
-	char			whole;	     /* endpoint is one "${name}" */
-	char			from_outside;
-} lws_ss_ep_exp_t;
-
 static int
-lws_ss_endpoint_is_whole_subst(const char *ep)
+lws_ss_template_is_whole_subst(const char *t)
 {
 	const char *e;
 
-	if (strncmp(ep, "${", 2))
+	if (strncmp(t, "${", 2))
 		return 0;
 
-	e = strchr(ep + 2, '}');
+	e = strchr(t + 2, '}');
 
 	return e && !e[1];
 }
 
-/*
- * The url delimiters (RFC3986 gen-delims, '\\' that browsers treat as '/', and
- * '%' that would start an escape), which an outside value can't bring into an
- * endpoint the policy wrote part of literally.  A NUL counts too: it would
- * cut off the rest of the expanded endpoint, including the policy's suffix
- */
-
 static int
-lws_ss_ep_value_has_url_delim(const char *v, size_t len)
+lws_ss_slot_value_refused(const lws_ss_slot_exp_t *se, const char *out,
+			  size_t pos, const char *v, size_t len)
 {
+	const char *refuse;
+
+	switch (se->slot) {
+	case LWSSS_SLOT_ENDPOINT:
+		refuse = ":/\\@?#[]%";
+		break;
+	case LWSSS_SLOT_URL_PATH:
+		/* the policy's own '?' before us puts us in the query */
+		refuse = out && memchr(out, '?', pos) ? "&#" : "/\\?#%";
+		break;
+	default: /* LWSSS_SLOT_MQTT_TOPIC */
+		if (!pos && len && *v == '$')
+			return 1;
+		refuse = "/+#";
+		break;
+	}
+
 	while (len--) {
-		if (!*v || strchr(":/\\@?#[]%", *v))
+		if (!*v || strchr(refuse, *v))
 			return 1;
 		v++;
 	}
@@ -898,23 +915,104 @@ lws_ss_ep_value_has_url_delim(const char *v, size_t len)
 }
 
 static int
-lws_ss_exp_cb_endpoint(void *priv, const char *name, char *out, size_t *pos,
-		       size_t olen, size_t *exp_ofs)
+lws_ss_exp_cb_slot(void *priv, const char *name, char *out, size_t *pos,
+		   size_t olen, size_t *exp_ofs)
 {
-	lws_ss_ep_exp_t *ee = (lws_ss_ep_exp_t *)priv;
-	lws_ss_metadata_t *hmd = lws_ss_get_handle_metadata(ee->h, name);
+	lws_ss_slot_exp_t *se = (lws_ss_slot_exp_t *)priv;
+	lws_ss_metadata_t *hmd = lws_ss_get_handle_metadata(se->h, name);
 
-	if (hmd && hmd->value_from_outside && hmd->length) {
-		ee->from_outside = 1;
+	/* a value split over refills of out is judged at its start */
 
-		if (!ee->whole && !ee->structural && hmd->value__may_own_heap &&
-		    lws_ss_ep_value_has_url_delim(
+	if (hmd && hmd->value_from_outside && hmd->length && !*exp_ofs) {
+		se->outside = hmd->name;
+
+		if (!se->whole && !se->refused && hmd->value__may_own_heap &&
+		    lws_ss_slot_value_refused(se, out, *pos,
 				(const char *)hmd->value__may_own_heap,
 				hmd->length))
-			ee->structural = hmd->name;
+			se->refused = hmd->name;
 	}
 
-	return lws_ss_exp_cb_metadata(ee->h, name, out, pos, olen, exp_ofs);
+	return lws_ss_exp_cb_metadata(se->h, name, out, pos, olen, exp_ofs);
+}
+
+/*
+ * Outside values in a url path can't contain '/', but they can still be a
+ * whole "." or ".." segment between the policy's own '/', or make one between
+ * them, eg, "${a}${b}"
+ */
+
+static int
+lws_ss_path_has_dot_segment(const char *p)
+{
+	const char *s = p;
+
+	for (;; p++) {
+		if (*p && *p != '/' && *p != '?' && *p != '#')
+			continue;
+
+		if ((p - s == 1 && s[0] == '.') ||
+		    (p - s == 2 && s[0] == '.' && s[1] == '.'))
+			return 1;
+
+		if (*p != '/')
+			return 0;
+		s = p + 1;
+	}
+}
+
+int
+lws_ss_slot_expand(lws_ss_slot_exp_t *se, const char *tmpl, char *out,
+		   size_t olen, size_t *used_out)
+{
+	size_t used_in;
+	lws_strexp_t exp;
+	int n;
+
+	se->refused = NULL;
+	se->outside = NULL;
+	se->whole = (char)lws_ss_template_is_whole_subst(tmpl);
+
+	lws_strexp_init(&exp, (void *)se, lws_ss_exp_cb_slot, out, olen);
+	n = lws_strexp_expand(&exp, tmpl, strlen(tmpl), &used_in, used_out);
+
+	if (n == LSTRX_DONE && out && se->slot == LWSSS_SLOT_URL_PATH &&
+	    se->outside && !se->whole && !se->refused &&
+	    lws_ss_path_has_dot_segment(out))
+		se->refused = se->outside;
+
+	return n;
+}
+
+/*
+ * The http-ish protocols' munge: expand the url template \p tmpl, the policy's
+ * url or the path the endpoint gave, into the request path in \p buf, which
+ * starts with the '/' they put there
+ */
+
+int
+lws_ss_munge_url_path(lws_ss_handle_t *h, const char *tmpl, char *buf,
+		      size_t len)
+{
+	lws_ss_slot_exp_t se;
+	size_t used_out;
+
+	se.h = h;
+	se.slot = LWSSS_SLOT_URL_PATH;
+
+	if (len < 2 ||
+	    lws_ss_slot_expand(&se, tmpl, buf + 1, len - 1, &used_out) !=
+								LSTRX_DONE)
+		return LWSSS_MUNGE_FAIL;
+
+	if (se.refused) {
+		lwsl_ss_warn(h, "refusing outside metadata %s leaving its "
+				"slot in the url", se.refused);
+
+		return LWSSS_MUNGE_REFUSED;
+	}
+
+	return LWSSS_MUNGE_OK;
 }
 
 /*
@@ -947,16 +1045,15 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 	const char *prot, *ipath, *ads;
 	struct lws_client_connect_info i;
 	const struct ss_pcols *ssp;
-	size_t used_in, used_out;
+	size_t used_out;
 	union lws_ss_contemp ct;
 	lws_parse_uri_t *puri = NULL;
 	lws_ss_state_return_t r;
 	int port, tls, subst, n;
 	char *path, ep[LHP_URL_LEN];
-	lws_ss_ep_exp_t ee;
+	lws_ss_slot_exp_t ee;
 	const char *dollar;
 	size_t lit = 0;
-	lws_strexp_t exp;
 	char inside_connect_prev;
 	struct lws *wsi;
 
@@ -1026,16 +1123,9 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 		lit = lws_ptr_diff_size_t(dollar, h->policy->endpoint);
 
 	ee.h = h;
-	ee.structural = NULL;
-	ee.whole = (char)(dollar && lws_ss_endpoint_is_whole_subst(
-						h->policy->endpoint));
-	ee.from_outside = 0;
-	lws_strexp_init(&exp, (void *)&ee, lws_ss_exp_cb_endpoint, ep,
-			sizeof(ep));
-
-	n = lws_strexp_expand(&exp, h->policy->endpoint,
-			      strlen(h->policy->endpoint),
-			      &used_in, &used_out);
+	ee.slot = LWSSS_SLOT_ENDPOINT;
+	n = lws_ss_slot_expand(&ee, h->policy->endpoint, ep, sizeof(ep),
+			       &used_out);
 	if (n != LSTRX_DONE) {
 		if (n == LSTRX_FILLED_OUT)
 			lwsl_ss_err(h, "endpoint does not fit in %d",
@@ -1046,7 +1136,7 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 		return LWSSSSRET_TX_DONT_SEND;
 	}
 
-	if (ee.structural) {
+	if (ee.refused) {
 		/*
 		 * A value from outside tried to bring url structure into an
 		 * endpoint the policy wrote part of.  Don't connect anywhere:
@@ -1054,7 +1144,7 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 		 * UNREACHABLE is only legal after CONNECTING
 		 */
 		lwsl_ss_warn(h, "refusing url delimiters in outside metadata "
-				"%s substituted into endpoint", ee.structural);
+				"%s substituted into endpoint", ee.refused);
 		r = lws_ss_event_helper(h, LWSSSCS_CONNECTING);
 		if (r)
 			return r;
@@ -1114,7 +1204,7 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 	 * __default streamtype's ${endpoint} to a file:// url.
 	 */
 
-	if (ee.from_outside && !strncmp(ep, "file://", 7) && lit < 7) {
+	if (ee.outside && !strncmp(ep, "file://", 7) && lit < 7) {
 		lwsl_ss_warn(h, "refusing file:// from outside metadata");
 
 		/* UNREACHABLE is only legal after CONNECTING, as above */
@@ -1194,7 +1284,7 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 		}
 	}
 
-	if (ee.from_outside && ads[0] == '+' &&
+	if (ee.outside && ads[0] == '+' &&
 	    lws_ss_endpoint_host_ofs(ep, !!puri) >= lit) {
 		lwsl_ss_warn(h, "refusing unix socket from outside metadata");
 		if (puri)
@@ -1335,8 +1425,25 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 		 * parameters the munge did not get as far as filling in.
 		 */
 
-		if (ssp->munge(h, path, h->context->max_http_header_data,
-			       &i, &ct)) {
+		n = ssp->munge(h, path, h->context->max_http_header_data,
+			       &i, &ct);
+		if (n == LWSSS_MUNGE_REFUSED) {
+			/*
+			 * An outside value would have left its slot in the url
+			 * or a topic.  As for a refused endpoint, the attempt
+			 * starts and fails
+			 */
+			lws_free(path);
+			r = lws_ss_event_helper(h, LWSSSCS_CONNECTING);
+			if (r) {
+				if (puri)
+					lws_parse_uri_destroy(&puri);
+				return r;
+			}
+
+			goto fail_out;
+		}
+		if (n) {
 			lwsl_err("%s: %s: munge failed\n", __func__,
 				 lws_ss_tag(h));
 			goto bail_path;

@@ -590,6 +590,17 @@ ${metadataname} will be replaced by the current value of the
 same metadata name.  The metadata names must be listed in the
 "metadata": [ ] section.
 
+As for the endpoint, a value from outside the process (one an SS proxy client
+set, or one captured from a server's response header) may only fill in its own
+slot in the url, or it could ask the server for anything else under the
+policy's credentials.  In the path, the value may not contain `/`, `\`, `?`,
+`#` or `%`, and the path it ends up in may not have a `.` or `..` segment;
+after the policy's own `?`, in the query, it may not contain `&` or `#`.
+Otherwise the connection attempt fails, with `LWSSSCS_UNREACHABLE`.  A
+`http_url` that is exactly one `${name}` gives the whole path and query to that
+metadata, and is not restricted.  Values the app set itself with
+`lws_ss_set_metadata()` are not restricted either.
+
 ### `http_resp_map`
 
 If your server overloads the meaning of the http transport response code with
@@ -714,6 +725,13 @@ potential expense of output latency.
 ### `mqtt_topic`
 
 Set the topic this streamtype uses for writes
+
+This, `mqtt_subscribe`, `mqtt_will_topic` and `mqtt_birth_topic` may contain
+`${metadataname}`.  A value from outside the process, eg, one an SS proxy
+client set, may only fill in its own slot in the topic: it may not contain `/`,
+`+` or `#`, nor start the topic with `$`.  Otherwise the connection attempt, or
+the publish or subscribe, fails.  A topic that is exactly one `${name}` is not
+restricted, nor are values the app set itself.
 
 ### `mqtt_subscribe`
 

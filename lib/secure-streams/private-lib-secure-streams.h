@@ -727,6 +727,44 @@ int
 lws_ss_exp_cb_metadata(void *priv, const char *name, char *out, size_t *pos,
 			size_t olen, size_t *exp_ofs);
 
+/*
+ * The kinds of policy template whose ${metadata} slots a value from outside
+ * the process may only fill in, not restructure (see lws_ss_slot_expand())
+ */
+
+typedef enum {
+	LWSSS_SLOT_ENDPOINT,
+	LWSSS_SLOT_URL_PATH,	/* the http / ws url path and query */
+	LWSSS_SLOT_MQTT_TOPIC,
+} lws_ss_slot_t;
+
+typedef struct lws_ss_slot_exp {
+	lws_ss_handle_t		*h;		/* set by caller */
+	lws_ss_slot_t		slot;		/* set by caller */
+
+	const char		*refused;	/* name of the outside metadata
+						 * that would leave its slot,
+						 * or NULL */
+	const char		*outside;	/* name of an outside metadata
+						 * that went in, or NULL */
+	char			whole;		/* template is one "${name}" */
+} lws_ss_slot_exp_t;
+
+/*
+ * Expand \p tmpl, a template of kind se->slot, into \p out as
+ * lws_strexp_expand() does (out may be NULL to measure).  Returns the
+ * lws_strexp_expand() result, and on return se->refused is set if an outside
+ * value would have brought the template's structure into its slot: the
+ * caller must not use the expansion then.
+ */
+int
+lws_ss_slot_expand(lws_ss_slot_exp_t *se, const char *tmpl, char *out,
+		   size_t olen, size_t *used_out);
+
+int
+lws_ss_munge_url_path(lws_ss_handle_t *h, const char *tmpl, char *buf,
+		      size_t len);
+
 int
 _lws_ss_set_metadata(lws_ss_metadata_t *omd, const char *name,
 		     const void *value, size_t len);
@@ -804,6 +842,13 @@ lws_ss_assert_extant(struct lws_context *cx, int tsi, struct lws_ss_handle *h);
 #endif
 
 #if defined(LWS_WITH_SECURE_STREAMS)
+/* what a secstream_protocol_connect_munge_t returns */
+enum {
+	LWSSS_MUNGE_OK		= 0,
+	LWSSS_MUNGE_FAIL	= 1, /* can't compose the connection */
+	LWSSS_MUNGE_REFUSED	= 2, /* outside metadata would leave its slot */
+};
+
 typedef int (* const secstream_protocol_connect_munge_t)(lws_ss_handle_t *h,
 		char *buf, size_t len, struct lws_client_connect_info *i,
 		union lws_ss_contemp *ct);
