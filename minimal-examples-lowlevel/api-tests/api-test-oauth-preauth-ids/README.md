@@ -16,9 +16,16 @@ device with that `id`.
 |3|an admin listener connects|it is told of both devices, with different ids, and not of `ATTK-0002`|
 |4|the admin identifies the impostor's entry by its id|only the impostor is told to identify|
 |5|the impostor leaves|the admin is told that id left|
+|6|admins connect from a registered app's page, another page, and with a revoked session epoch|only the app's page is told of the waiting device|
+|7|the feed revokes the admin's sessions|both listeners are closed|
+
+A listener is shown every waiting device's `user_code`, so it must be an
+admin's live session from a page that may listen.  The test serves the
+waiting room an `lws-auth-feed` of its own, with the admin's session epoch and
+one registered app, and the waiting room waits for its snapshot before step 1.
 
 The plugin is built into the test, with a throwaway HS256 key standing in for
-the auth server's, which the test also signs the admin's session cookie with.
+the auth server's, which the test also signs the admins' session cookies with.
 
 ## Switches
 

@@ -28,6 +28,13 @@
  * user_code the admin is looking at, even if another device claims the same
  * serial; and a device announces once, so it can't change what it showed
  * after it was identified.
+ *
+ * A listener is shown every waiting device's user_code, the secret an
+ * approval turns on, so it must be an admin's live session, from a page that
+ * may ask for it: the auth server's own, or with the auth feed (see
+ * ../lws-auth-feed-client.h), a registered app's, where lws-login's widget
+ * shows the waiting devices.  The feed also tells us when a session is
+ * revoked, and a listener whose session is goes.
  */
 
 #if !defined (LWS_PLUGIN_STATIC)
@@ -43,6 +50,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include "../lws-auth-feed-client.h"
+
 struct vhd_oauth_preauth {
 	lws_pthread_mutex(lock) /* the lists, and the devices' announcements */
 	struct lws_context *context;
@@ -54,6 +63,10 @@ struct vhd_oauth_preauth {
 	unsigned int max_devices;
 	unsigned int max_devices_per_peer;
 	uint32_t next_id; /* under lock */
+
+	/* our subscription to the auth server's lws-auth-feed, if any */
+	const char *auth_api_url;
+	lws_auth_feed_client_t feed;
 };
 
 struct pss_oauth_preauth {
@@ -62,6 +75,9 @@ struct pss_oauth_preauth {
 	struct lws *wsi;
 
 	int is_listener;
+	/* a listener's session */
+	uint64_t uid;
+	uint64_t sec;
 	/* these, set before we are listed, are under vhd->lock after */
 	uint32_t id; /* a device's, what the listeners know it by */
 	char peer[LWS_HOST_KEY_LEN]; /* lws_get_peer_host_key() */
@@ -320,6 +336,167 @@ preauth_json_str(const char *in, size_t len, const char *name, char *out,
 	return 1;
 }
 
+/*
+ * The origins of the registered redirect_uris, comma-separated, for
+ * lws_http_origin_check(): the pages lws-login's widget may show the waiting
+ * devices on.  Call holding the feed's lock, with a current snapshot.
+ */
+static void
+__preauth_registered_origins(const lws_auth_feed_t *snap, char *buf,
+			     size_t len)
+{
+	size_t o = 0;
+
+	buf[0] = '\0';
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&snap->ruris)) {
+		const char *p = lws_container_of(d, lws_auth_feed_ruris_t,
+						 list)->uris, *e, *a;
+		size_t ol;
+
+		while (p && *p) {
+			while (*p == ' ' || *p == ',' || *p == '\r' ||
+			       *p == '\n')
+				p++;
+			e = p + strcspn(p, ",");
+			a = strstr(p, "://");
+			if (a && a < e) {
+				/* scheme://authority, without the path */
+				a += 3;
+				a += strcspn(a, "/?#, \r\n");
+				if (a > e)
+					a = e;
+				ol = lws_ptr_diff_size_t(a, p);
+				if (o + ol + 2 > len) {
+					lwsl_warn("%s: too many registered "
+						  "origins\n", __func__);
+					return;
+				}
+				if (o)
+					buf[o++] = ',';
+				memcpy(buf + o, p, ol);
+				o += ol;
+				buf[o] = '\0';
+			}
+			p = e;
+		}
+	} lws_end_foreach_dll(d);
+}
+
+/*
+ * Is the upgrade an admin's, who may be shown the waiting devices?  Notes its
+ * session in pss if so.  The request headers are still there.
+ */
+static int
+preauth_listener_ok(struct vhd_oauth_preauth *vhd, struct lws *wsi,
+		    struct pss_oauth_preauth *pss)
+{
+	const lws_auth_feed_user_t *u;
+	const lws_auth_feed_t *snap;
+	struct lws_jwt_auth_info ai;
+	struct lws_jwt_auth *ja;
+	char origins[2048];
+	int ok = 0;
+
+	if (!vhd->jwk.kty)
+		return 0;
+
+	/* only the auth server's session tokens */
+	memset(&ai, 0, sizeof(ai));
+	ai.jwk		= &vhd->jwk;
+	ai.cookie_name	= vhd->cookie_name;
+	ai.purpose	= LWS_JWT_AUTH_PURPOSE_SSO;
+
+	ja = lws_jwt_auth_create_via_info(wsi, &ai, NULL);
+	/*
+	 * lws_jwt_auth_create() documents that when no presented occurrence
+	 * of the cookie is live, it hands back the first that merely
+	 * *verified*, so "the caller decides what an expired token means
+	 * (check lws_jwt_auth_get_exp())".  Here it means nothing: a listener
+	 * is the admin of the pairing waiting room and is immediately shown
+	 * every pending device's user_code, which is the secret an RFC 8628
+	 * approval turns on.  Require a live token, as protocol_lws_login.c
+	 * and the auth server both do.
+	 */
+	if (!ja)
+		return 0;
+	if (lws_jwt_auth_get_exp(ja) <= (uint64_t)lws_now_secs() ||
+	    !lws_jwt_auth_get_uid(ja) ||
+	    lws_jwt_auth_query_grant(ja, "admin") < 1)
+		goto bail;
+
+	pss->uid = lws_jwt_auth_get_uid(ja);
+	pss->sec = lws_jwt_auth_get_sec(ja);
+
+	/*
+	 * The browser sends the session cookie with an upgrade from any page
+	 * on a same-site host, so the page must be one that may listen: ours,
+	 * or with the feed, a registered app's.  With the feed, the session
+	 * must also not be revoked; with no current snapshot to tell, nobody
+	 * listens.
+	 */
+	origins[0] = '\0';
+	if (lws_auth_feed_client_enabled(&vhd->feed)) {
+		lws_auth_feed_client_lock(&vhd->feed); /* ++++++++++++ feed */
+		snap = __lws_auth_feed_client_current(&vhd->feed);
+		u = snap ? __lws_auth_feed_client_user(&vhd->feed, pss->uid) :
+			   NULL;
+		if (u && u->sec == pss->sec)
+			__preauth_registered_origins(snap, origins,
+						     sizeof(origins));
+		lws_auth_feed_client_unlock(&vhd->feed); /* ---------- feed */
+		if (!u || u->sec != pss->sec) {
+			lwsl_wsi_notice(wsi, "listener refused: %s",
+					snap ? "session revoked" :
+					       "no current auth feed");
+			goto bail;
+		}
+	}
+
+	if (lws_http_origin_check(wsi, origins[0] ? origins : NULL,
+				  LWS_HOC_REQUIRE_ORIGIN)) {
+		lwsl_wsi_notice(wsi, "listener refused: Origin is not ours "
+				"or a registered app's");
+		goto bail;
+	}
+
+	ok = 1;
+
+bail:
+	lws_jwt_auth_destroy(&ja);
+
+	return ok;
+}
+
+/*
+ * The auth feed's adopted hook: a listener whose session the new snapshot
+ * revokes goes
+ */
+static void
+preauth_feed_adopted(void *priv)
+{
+	struct vhd_oauth_preauth *vhd = (struct vhd_oauth_preauth *)priv;
+	const lws_auth_feed_user_t *u;
+
+	lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
+	lws_auth_feed_client_lock(&vhd->feed); /* +++++++++++++++++++ feed */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->listeners)) {
+		struct pss_oauth_preauth *lpss = lws_container_of(d,
+					struct pss_oauth_preauth, list);
+
+		u = __lws_auth_feed_client_user(&vhd->feed, lpss->uid);
+		if (!u || u->sec != lpss->sec) {
+			lwsl_wsi_notice(lpss->wsi, "listener's session "
+					"revoked");
+			preauth_hand(lpss, PREAUTH_OP_EVICT, NULL);
+		}
+	} lws_end_foreach_dll(d);
+	lws_auth_feed_client_unlock(&vhd->feed); /* ----------------- feed */
+	lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
+}
+
 /* a listener's JSON about an announced device: call holding vhd->lock */
 static void
 preauth_joined_json(const struct pss_oauth_preauth *dpss, char *buf,
@@ -353,8 +530,13 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 	struct pss_oauth_preauth *pss = (struct pss_oauth_preauth *)user;
 	struct vhd_oauth_preauth *vhd = (struct vhd_oauth_preauth *)
 			lws_protocol_vh_priv_get(lws_get_vhost(wsi), lws_get_protocol(wsi));
+	lws_auth_feed_client_t *f = lws_auth_feed_client_from_wsi(wsi);
 	char peerip[LWS_PEER_DESC_LEN];
 	int refused;
+
+	/* our subscription to the auth feed is a client link of ours */
+	if (f)
+		return lws_auth_feed_client_callback(f, wsi, reason, in, len);
 
 	switch (reason) {
 	case LWS_CALLBACK_PROTOCOL_INIT:
@@ -389,6 +571,8 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 					vhd->max_devices = (unsigned int)atoi(pvo->value);
 				if (!strcmp(pvo->name, "max-devices-per-peer"))
 					vhd->max_devices_per_peer = (unsigned int)atoi(pvo->value);
+				if (!strcmp(pvo->name, "auth-api-url"))
+					vhd->auth_api_url = pvo->value;
 				if (!strcmp(pvo->name, "jwt-jwk")) {
 					if (pvo->value[0] == '{' || lws_jwk_load(&vhd->jwk, pvo->value, NULL, NULL)) {
 						if (lws_jwk_import(&vhd->jwk, NULL, NULL, pvo->value, strlen(pvo->value))) {
@@ -399,6 +583,33 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 				pvo = pvo->next;
 			}
 		}
+
+		/*
+		 * The auth feed, if we have the secret and where to subscribe:
+		 * without it, only the auth server's own pages may listen, and
+		 * nothing tells us when a listener's session is revoked
+		 */
+		lws_auth_feed_client_init(&vhd->feed, vhd->context, vhd->vhost,
+					  vhd->auth_api_url, "lws-oauth-preauth");
+		vhd->feed.adopted	= preauth_feed_adopted;
+		vhd->feed.priv		= vhd;
+		if (lws_auth_feed_client_pvos(&vhd->feed,
+				(const struct lws_protocol_vhost_options *)in))
+			return -1;
+		if (lws_auth_feed_client_enabled(&vhd->feed) &&
+		    !vhd->auth_api_url) {
+			lwsl_vhost_err(vhd->vhost, "auth-feed-secret needs "
+				       "auth-api-url, the auth server's base "
+				       "url, to subscribe to");
+			return -1;
+		}
+		lws_auth_feed_client_start(&vhd->feed);
+		break;
+
+	case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
+		/* who it is, while the request headers are still here */
+		if (vhd && pss)
+			pss->is_listener = preauth_listener_ok(vhd, wsi, pss);
 		break;
 
 	case LWS_CALLBACK_ESTABLISHED:
@@ -408,42 +619,6 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 		pss->serial[0] = '\0';
 		pss->name[0] = '\0';
 		pss->user_code[0] = '\0';
-
-		/* Determine role */
-		pss->is_listener = 0;
-		if (vhd->jwk.kty) {
-			struct lws_jwt_auth_info ai;
-			struct lws_jwt_auth *ja;
-
-			/* only the auth server's session tokens */
-			memset(&ai, 0, sizeof(ai));
-			ai.jwk		= &vhd->jwk;
-			ai.cookie_name	= vhd->cookie_name;
-			ai.purpose	= LWS_JWT_AUTH_PURPOSE_SSO;
-
-			ja = lws_jwt_auth_create_via_info(wsi, &ai, NULL);
-			/*
-			 * lws_jwt_auth_create() documents that when no
-			 * presented occurrence of the cookie is live, it hands
-			 * back the first that merely *verified*, so "the caller
-			 * decides what an expired token means (check
-			 * lws_jwt_auth_get_exp())".  Here it means nothing: a
-			 * listener is the admin of the pairing waiting room and
-			 * is immediately shown every pending device's user_code,
-			 * which is the secret an RFC 8628 approval turns on.
-			 * Require a live token, as protocol_lws_login.c and the
-			 * auth server both do.
-			 */
-			if (ja && lws_jwt_auth_get_exp(ja) >
-					  (uint64_t)lws_now_secs() &&
-			    lws_jwt_auth_get_uid(ja) > 0) {
-				if (lws_jwt_auth_query_grant(ja, "admin") > 0)
-					pss->is_listener = 1;
-			}
-
-			if (ja)
-				lws_jwt_auth_destroy(&ja);
-		}
 
 		peerip[0] = '\0';
 		/* for the logs: who he is, with every layer if more than one */
@@ -625,6 +800,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:
 		if (vhd) {
+			lws_auth_feed_client_destroy(&vhd->feed);
 			lws_jwk_destroy(&vhd->jwk);
 			lws_pthread_mutex_destroy(&vhd->lock);
 		}
