@@ -30,7 +30,9 @@ url or a `+` Unix Domain Socket address.  And if the policy endpoint
 is more than a single `${name}`, eg, `${bucket}.mysite.com`, it can't
 contain url delimiters (`:` `/` `\` `@` `?` `#` `[` `]` `%`), so it
 can't replace the parts the policy wrote: see `endpoint` in
-`lib/secure-streams/README.md`.
+`lib/secure-streams/README.md`.  In the same way, such a value may only fill
+in its own slot in a policy `http_url` or mqtt topic, not add path segments,
+query parameters or topic levels: see `http_url` and `mqtt_topic` there.
 
 ## Who can use a Secure Streams proxy
 

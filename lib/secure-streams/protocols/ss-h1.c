@@ -1561,8 +1561,7 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 			   union lws_ss_contemp *ct)
 {
 	const char *pbasis = h->policy->u.http.url;
-	size_t used_in, used_out;
-	lws_strexp_t exp;
+	int n;
 
 	/* i.path on entry is used to override the policy urlpath if not "" */
 
@@ -1596,14 +1595,9 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 
 	buf[0] = '/';
 
-	lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata, buf + 1, len - 1);
-
-	if (lws_strexp_expand(&exp, pbasis, strlen(pbasis),
-			      &used_in, &used_out) != LSTRX_DONE)
-		return 1;
-
-	if (used_out + 1 < len - 1)
-		buf[used_out + 1] = '\0';
+	n = lws_ss_munge_url_path(h, pbasis, buf, len);
+	if (n)
+		return n;
 
 	{
 		char lp[64];

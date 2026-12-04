@@ -24,6 +24,44 @@
 
 #include <private-lib-core.h>
 
+/*
+ * Expand a policy template with ${metadata} in it.  If it's a topic, a value
+ * from outside the process may only fill in its own slot, not add levels or
+ * wildcards (see lws_ss_slot_expand()).  Returns an LWSSS_MUNGE_ code.
+ */
+
+static int
+ss_mqtt_expand(lws_ss_handle_t *h, int topic, const char *tmpl, char *out,
+	       size_t olen, size_t *used_out)
+{
+	lws_ss_slot_exp_t se;
+	size_t used_in;
+	lws_strexp_t exp;
+
+	if (!topic) {
+		lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata, out,
+				olen);
+
+		return lws_strexp_expand(&exp, tmpl, strlen(tmpl), &used_in,
+					 used_out) == LSTRX_DONE ?
+					LWSSS_MUNGE_OK : LWSSS_MUNGE_FAIL;
+	}
+
+	se.h = h;
+	se.slot = LWSSS_SLOT_MQTT_TOPIC;
+	if (lws_ss_slot_expand(&se, tmpl, out, olen, used_out) != LSTRX_DONE)
+		return LWSSS_MUNGE_FAIL;
+
+	if (se.refused) {
+		lwsl_ss_warn(h, "refusing outside metadata %s leaving its slot "
+				"in topic %s", se.refused, tmpl);
+
+		return LWSSS_MUNGE_REFUSED;
+	}
+
+	return LWSSS_MUNGE_OK;
+}
+
 static void
 secstream_mqtt_shadow_free(lws_ss_handle_t *h)
 {
@@ -75,8 +113,7 @@ secstream_mqtt_cleanup(lws_ss_handle_t *h)
 static int
 secstream_mqtt_subscribe(struct lws *wsi)
 {
-	size_t used_in, used_out, topic_limit;
-	lws_strexp_t exp;
+	size_t used_out, topic_limit;
 	char* expbuf;
 	lws_ss_handle_t *h = (lws_ss_handle_t *)lws_get_opaque_user_data(wsi);
 
@@ -91,16 +128,13 @@ secstream_mqtt_subscribe(struct lws *wsi)
 	if (!h->policy->u.mqtt.subscribe || wsi->mqtt->done_subscribe)
 		return 0;
 
-	lws_strexp_init(&exp, (void*)h, lws_ss_exp_cb_metadata, NULL,
-			topic_limit);
 	/*
 	 * Expand with no output first to calculate the size of
 	 * expanded string then, allocate new buffer and expand
 	 * again with the buffer
 	 */
-	if (lws_strexp_expand(&exp, h->policy->u.mqtt.subscribe,
-			      strlen(h->policy->u.mqtt.subscribe), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, h->policy->u.mqtt.subscribe, NULL,
+			   topic_limit, &used_out)) {
 		lwsl_err(
 			"%s, failed to expand MQTT subscribe"
 			" topic with no output\n",
@@ -117,12 +151,8 @@ secstream_mqtt_subscribe(struct lws *wsi)
 		return 1;
 	}
 
-	lws_strexp_init(&exp, (void*)h, lws_ss_exp_cb_metadata, expbuf,
-			used_out + 1);
-
-	if (lws_strexp_expand(&exp, h->policy->u.mqtt.subscribe,
-			      strlen(h->policy->u.mqtt.subscribe), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, h->policy->u.mqtt.subscribe, expbuf,
+			   used_out + 1, &used_out)) {
 		lwsl_err("%s, failed to expand MQTT subscribe topic\n",
 			 __func__);
 		lws_free(expbuf);
@@ -193,8 +223,7 @@ secstream_mqtt_publish(struct lws *wsi, uint8_t *buf, size_t buf_len,
 			int f)
 {
 	lws_ss_handle_t *h = (lws_ss_handle_t *)lws_get_opaque_user_data(wsi);
-	size_t used_in, used_out, topic_limit;
-	lws_strexp_t exp;
+	size_t used_out, topic_limit;
 	char *expbuf;
 	lws_mqtt_publish_param_t mqpp;
 
@@ -205,11 +234,7 @@ secstream_mqtt_publish(struct lws *wsi, uint8_t *buf, size_t buf_len,
 
 	memset(&mqpp, 0, sizeof(mqpp));
 
-	lws_strexp_init(&exp, h, lws_ss_exp_cb_metadata, NULL,
-			topic_limit);
-
-	if (lws_strexp_expand(&exp, topic, strlen(topic), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, topic, NULL, topic_limit, &used_out)) {
 		lwsl_err("%s, failed to expand MQTT publish"
 			 " topic with no output\n", __func__);
 		return 1;
@@ -221,11 +246,7 @@ secstream_mqtt_publish(struct lws *wsi, uint8_t *buf, size_t buf_len,
 		return 1;
 	}
 
-	lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata, expbuf,
-			used_out + 1);
-
-	if (lws_strexp_expand(&exp, topic, strlen(topic), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, topic, expbuf, used_out + 1, &used_out)) {
 		lws_free(expbuf);
 		return 1;
 	}
@@ -360,11 +381,8 @@ secstream_mqtt_resend(struct lws *wsi, uint8_t *buf) {
 static char *
 expand_metadata(lws_ss_handle_t *h, const char* str, const char* post, size_t max_len)
 {
-	lws_strexp_t exp;
 	char *expbuf = NULL;
-	size_t used_in = 0, used_out = 0, post_len = 0;
-
-	memset(&exp, 0, sizeof(exp));
+	size_t used_out = 0, post_len = 0;
 
 	if (post)
 		post_len = strlen(post);
@@ -372,11 +390,7 @@ expand_metadata(lws_ss_handle_t *h, const char* str, const char* post, size_t ma
 	if (post_len > max_len)
 		return NULL;
 
-	lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata, NULL,
-			max_len - post_len);
-
-	if (lws_strexp_expand(&exp, str, strlen(str), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, str, NULL, max_len - post_len, &used_out)) {
 		lwsl_err("%s, failed to expand %s", __func__, str);
 
 		return NULL;
@@ -389,11 +403,8 @@ expand_metadata(lws_ss_handle_t *h, const char* str, const char* post, size_t ma
 		return NULL;
 	}
 
-	lws_strexp_init(&exp, (void*)h, lws_ss_exp_cb_metadata, expbuf,
-			used_out + 1 + post_len);
-
-	if (lws_strexp_expand(&exp, str, strlen(str), &used_in,
-			      &used_out) != LSTRX_DONE) {
+	if (ss_mqtt_expand(h, 1, str, expbuf, used_out + 1 + post_len,
+			   &used_out)) {
 		lwsl_err("%s, failed to expand str_exp %s\n", __func__, str);
 		lws_free(expbuf);
 
@@ -1077,6 +1088,13 @@ enum {
 };
 
 static int
+ss_mqtt_source_is_topic(int n)
+{
+	return n != SSCMM_STRSUB_WILL_MESSAGE &&
+	       n != SSCMM_STRSUB_BIRTH_MESSAGE;
+}
+
+static int
 secstream_connect_munge_mqtt(lws_ss_handle_t *h, char *buf, size_t len,
 			     struct lws_client_connect_info *i,
 			     union lws_ss_contemp *ct)
@@ -1090,11 +1108,10 @@ secstream_connect_munge_mqtt(lws_ss_handle_t *h, char *buf, size_t len,
 		h->policy->u.mqtt.birth_topic,
 		h->policy->u.mqtt.birth_message
 	};
-	size_t used_in, olen[6] = { 0, 0, 0, 0, 0, 0 }, tot = 0;
-	lws_strexp_t exp;
+	size_t olen[6] = { 0, 0, 0, 0, 0, 0 }, tot = 0;
 	char *ps[6];
 	uint8_t *p = NULL;
-	int n = -1;
+	int n = -1, r;
 	size_t blen;
 	lws_system_blob_t *b = NULL;
 
@@ -1194,13 +1211,13 @@ secstream_connect_munge_mqtt(lws_ss_handle_t *h, char *buf, size_t len,
 		if (!sources[n])
 			continue;
 
-		lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata,
-				NULL, (size_t)-1);
-		if (lws_strexp_expand(&exp, sources[n], strlen(sources[n]),
-				      &used_in, &olen[n]) != LSTRX_DONE) {
-			lwsl_err("%s: failed to subsitute %s\n", __func__,
-					sources[n]);
-			return 1;
+		r = ss_mqtt_expand(h, ss_mqtt_source_is_topic(n), sources[n],
+				   NULL, (size_t)-1, &olen[n]);
+		if (r) {
+			if (r == LWSSS_MUNGE_FAIL)
+				lwsl_err("%s: failed to subsitute %s\n",
+					 __func__, sources[n]);
+			return r;
 		}
 		tot += olen[n] + 1;
 	}
@@ -1221,16 +1238,15 @@ secstream_connect_munge_mqtt(lws_ss_handle_t *h, char *buf, size_t len,
 
 	p = h->u.mqtt.heap_baggage;
 	for (n = 0; n < (int)LWS_ARRAY_SIZE(sources); n++) {
-		lws_strexp_init(&exp, (void *)h, lws_ss_exp_cb_metadata,
-				(char *)p, (size_t)-1);
 		if (!sources[n]) {
 			ps[n] = NULL;
 			continue;
 		}
 		ps[n] = (char *)p;
-		if (lws_strexp_expand(&exp, sources[n], strlen(sources[n]),
-				      &used_in, &olen[n]) != LSTRX_DONE)
-			return 1;
+		r = ss_mqtt_expand(h, ss_mqtt_source_is_topic(n), sources[n],
+				   (char *)p, (size_t)-1, &olen[n]);
+		if (r)
+			return r;
 
 		p += olen[n] + 1;
 	}
