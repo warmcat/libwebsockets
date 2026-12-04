@@ -50,6 +50,11 @@
  *          never the proxy, and one whose last element is not an address is
  *          refused.
  *
+ *  ssoredir: /api/sso_exchange hands a logged-in session's token only for a
+ *          registered app: "<app>/.lws-login-sso" names the app, but the
+ *          suffix with more after it that climbs out of the app, or a uri
+ *          too long to check whole, is refused.
+ *
  *  device: /api/device_auth gives each host, an IPv4 address or IPv6 /64, only
  *          a few pending device codes, so one client asking over and over
  *          can't hold all of them and keep everyone else from pairing.
@@ -2467,6 +2472,95 @@ limits_strikes(const char *from)
 }
 
 /*
+ * ssoredir: what /api/sso_exchange takes as the app to hand a session to
+ * (VULN-020)
+ */
+
+static int
+sso_exchange_for(const char *own, const char *csrf, const char *ruri)
+{
+	char enc[1536], b[2048];
+
+	lws_urlencode(enc, ruri, (int)sizeof(enc));
+	lws_snprintf(b, sizeof(b), "redirect_uri=%s&csrf_token=%s", enc, csrf);
+	req_origin = own;
+
+	return req_full(JAR_AUTH, port_auth, "/api/sso_exchange", b);
+}
+
+static int
+scenario_ssoredir(void)
+{
+	char own[160], csrf[128], b[512], app[256], ruri[1024];
+	static const char * const refused[] = {
+		"/.lws-login-sso/../../elsewhere",
+		"/.lws-login-sso/%2e%2e/%2e%2e/elsewhere",
+	};
+	size_t n;
+
+	lws_snprintf(own, sizeof(own), "https://%s:%d", server, port_auth);
+	/* the BFF's registered callback */
+	lws_snprintf(app, sizeof(app), "https://%s:%d/oauth/callback", server,
+		     port_app);
+
+	/* (1) a session on the auth server */
+
+	req_origin = own;
+	if (req_full(JAR_AUTH, port_auth, "/api/status", NULL) ||
+	    status != 200 ||
+	    json_str(body, "csrf_token", csrf, sizeof(csrf)) || !csrf[0])
+		return fail("ssoredir", "/api/status answered %u with no csrf",
+			    status);
+
+	lws_snprintf(b, sizeof(b), "username=%s&password=%s&csrf_token=%s",
+		     SEED_USER, SEED_PASSWORD, csrf);
+	req_origin = own;
+	if (req_full(JAR_AUTH, port_auth, "/api/login", b) || status != 200)
+		return fail("ssoredir", "/api/login answered %u", status);
+
+	/* (2) the registered app, and its lws-login SSO landing */
+
+	if (sso_exchange_for(own, csrf, app) || status != 200 ||
+	    !strstr(body, "\"token\""))
+		return fail("ssoredir", "sso_exchange for %s answered %u",
+			    app, status);
+
+	lws_snprintf(ruri, sizeof(ruri), "%s/.lws-login-sso", app);
+	if (sso_exchange_for(own, csrf, ruri) || status != 200)
+		return fail("ssoredir", "sso_exchange for %s answered %u",
+			    ruri, status);
+
+	/*
+	 * (3) the landing with more after it that climbs out of the app.  A
+	 * path under the app is still the app's, as for any redirect_uri
+	 */
+
+	for (n = 0; n < LWS_ARRAY_SIZE(refused); n++) {
+		lws_snprintf(ruri, sizeof(ruri), "%s%s", app, refused[n]);
+		if (sso_exchange_for(own, csrf, ruri) || status != 400)
+			return fail("ssoredir", "sso_exchange for %s answered "
+				    "%u, wanted 400", ruri, status);
+	}
+
+	/* (4) one too long to check whole, though it starts right */
+
+	n = (size_t)lws_snprintf(ruri, sizeof(ruri), "%s/", app);
+	while (n < 600)
+		ruri[n++] = 'x';
+	lws_strncpy(ruri + n, "/../../elsewhere", sizeof(ruri) - n);
+	if (sso_exchange_for(own, csrf, ruri) || status != 400)
+		return fail("ssoredir", "sso_exchange for a %d-byte uri "
+			    "answered %u, wanted 400", (int)strlen(ruri),
+			    status);
+
+	lwsl_user("PASS: ssoredir: the registered app and its SSO landing get "
+		  "the token, the landing with more after it, or a uri too long "
+		  "to check, do not\n");
+
+	return 0;
+}
+
+/*
  * device: one host's share of the pending device codes (VULN-021).  The
  * device asks with no Origin, as a server-side client does
  */
@@ -3699,6 +3793,8 @@ main(int argc, const char **argv)
 		bad = scenario_xff();
 	else if (!strcmp(test, "bans"))
 		bad = scenario_bans();
+	else if (!strcmp(test, "ssoredir"))
+		bad = scenario_ssoredir();
 	else if (!strcmp(test, "device"))
 		bad = scenario_device();
 	else if (!strcmp(test, "limits"))

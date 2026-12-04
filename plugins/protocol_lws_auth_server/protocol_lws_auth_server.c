@@ -26,6 +26,7 @@
 #include <time.h>
 
 #include "../lws-auth-feed.h"
+#include "../lws-auth-redirect.h"
 
 /* auth_peer_is_own(): close() for the UDP source-address probe */
 #if !defined(WIN32)
@@ -1913,69 +1914,6 @@ auth_admin_ws_origin_ok(struct lws *wsi)
 }
 
 /*
- * The browser resolves the redirect_uri it is sent to by the WHATWG URL
- * rules: in the path, "%2e" in any case is a '.', a '\' is a '/' for http(s),
- * and tab / CR / LF are dropped.  Read the path the way it will, and refuse
- * one with a ".." segment, which would leave the registered path prefix;
- * anything that would need its bytes dropped is refused outright.  An
- * escaped '/' ("%2f") is taken as a '/' as well, since the page it reaches
- * may decode it.
- */
-static int
-auth_redirect_uri_unsafe(const char *uri)
-{
-	const char *p = strstr(uri, "://");
-	int dots = 0, seg = 1; /* dots so far in a segment that is all dots */
-
-	/*
-	 * The authority is compared with the registration as it is.  A "://"
-	 * after the first '/', '?' or '#' is not the scheme's, and then there
-	 * is no authority: all of it is read as a path
-	 */
-	if (p && lws_ptr_diff_size_t(p, uri) == strcspn(uri, "/?#")) {
-		p += 3;
-		while (*p && *p != '/' && *p != '\\' && *p != '?' && *p != '#') {
-			if ((unsigned char)*p <= ' ' || *p == 0x7f)
-				return 1;
-			p++;
-		}
-	} else
-		p = uri;
-
-	while (1) {
-		char c = *p;
-
-		if (c && ((unsigned char)c <= ' ' || c == 0x7f))
-			return 1;
-
-		if (c == '%' && p[1] == '2' && (p[2] == 'e' || p[2] == 'E')) {
-			c = '.';
-			p += 2;
-		} else if (c == '%' && p[1] == '2' && (p[2] == 'f' || p[2] == 'F')) {
-			c = '/';
-			p += 2;
-		} else if (c == '\\')
-			c = '/';
-
-		if (!c || c == '/' || c == '?' || c == '#') {
-			/* the segment that just ended */
-			if (seg && dots == 2)
-				return 1;
-			if (!c || c == '?' || c == '#')
-				return 0;
-
-			dots = 0;
-			seg = 1;
-		} else if (c == '.')
-			dots++;
-		else
-			seg = 0;
-
-		p++;
-	}
-}
-
-/*
  * An admin's edit of an account's grants, "service:level, service:level",
  * with ',' or ';' between them and whitespace allowed anywhere around the
  * parts.  It used to be split by hand, keeping whatever surrounded the
@@ -2085,56 +2023,6 @@ auth_parse_grants_edit(const char *in, auth_grant_edit_t *g, int max)
 	return n;
 }
 
-/*
- * Is redirect_uri under one of the comma-separated registered uris?  The
- * scheme and authority compare case-insensitively, the path exactly, and
- * the registered part must end at a path, query or fragment boundary of
- * redirect_uri.
- */
-static int
-auth_redirect_uri_listed(const char *redirect_uri, const char *uris)
-{
-	const char *p = uris;
-
-	while (p && *p) {
-		const char *comma, *ps;
-		size_t len, alen;
-		char next;
-
-		while (*p == ' ' || *p == '\r' || *p == '\n')
-			p++;
-		comma = strchr(p, ',');
-		len = comma ? lws_ptr_diff_size_t(comma, p) : strlen(p);
-		while (len && (p[len - 1] == ' ' || p[len - 1] == '\r' ||
-			       p[len - 1] == '\n'))
-			len--;
-		while (len && p[len - 1] == '/')
-			len--;
-
-		if (len) {
-			/* where the registration's path starts, if it has one */
-			ps = strstr(p, "://");
-			ps = ps && ps < p + len ? ps + 3 : p;
-			while (ps < p + len && *ps != '/' && *ps != '?' &&
-			       *ps != '#')
-				ps++;
-			alen = lws_ptr_diff_size_t(ps, p);
-
-			if (!strncasecmp(redirect_uri, p, alen) &&
-			    !strncmp(redirect_uri + alen, ps, len - alen)) {
-				next = redirect_uri[len];
-				if (next == '\0' || next == '/' || next == '?' ||
-				    next == '#')
-					return 1;
-			}
-		}
-
-		p = comma ? comma + 1 : NULL;
-	}
-
-	return 0;
-}
-
 static int
 auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 			 const char *client_id, const char *redirect_uri)
@@ -2144,7 +2032,7 @@ auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 	int valid = 0;
 
 	if (!redirect_uri || !redirect_uri[0] ||
-	    auth_redirect_uri_unsafe(redirect_uri))
+	    lws_auth_redirect_uri_unsafe(redirect_uri))
 		return 0;
 
 	if (client_id && client_id[0]) {
@@ -2153,7 +2041,7 @@ auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 			if (sqlite3_step(stmt) == SQLITE_ROW) {
 				uris = (const char *)sqlite3_column_text(stmt, 0);
 				if (uris)
-					valid = auth_redirect_uri_listed(
+					valid = lws_auth_redirect_uri_listed(
 							redirect_uri, uris);
 			} else {
 				lwsl_info("%s: no oauth_clients row for client_id='%s'\n",
@@ -2166,7 +2054,7 @@ auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 			while (!valid && sqlite3_step(stmt) == SQLITE_ROW) {
 				uris = (const char *)sqlite3_column_text(stmt, 0);
 				if (uris)
-					valid = auth_redirect_uri_listed(
+					valid = lws_auth_redirect_uri_listed(
 							redirect_uri, uris);
 			}
 			sqlite3_finalize(stmt);
@@ -2632,6 +2520,31 @@ auth_session_resolve(struct lws *wsi, struct per_vhost_data__auth_server *vhd,
 	return uid;
 }
 
+/*
+ * The app /api/sso_exchange hands a session to is at the redirect_uri, unless
+ * the login started on lws-login's own SSO landing in it, "<app>/.lws-login-sso":
+ * then the app is the path above it.  Only a last path segment of exactly that
+ * is taken off, and all the rest is what gets checked: a uri too long for out
+ * is refused, rather than checked cut short.
+ */
+static int
+auth_sso_app_uri(const char *uri, char *out, size_t len)
+{
+	static const char sfx[] = "/.lws-login-sso";
+	size_t ul = strlen(uri), pe = strcspn(uri, "?#"), sl = sizeof(sfx) - 1;
+
+	if (ul >= len)
+		return 1;
+
+	if (pe >= sl && !strncmp(uri + pe - sl, sfx, sl)) {
+		memcpy(out, uri, pe - sl);
+		memcpy(out + pe - sl, uri + pe, ul - pe + 1);
+	} else
+		memcpy(out, uri, ul + 1);
+
+	return 0;
+}
+
 static int
 lws_auth_api_sso_exchange(struct lws *wsi, struct per_vhost_data__auth_server *vhd,
 			  struct per_session_data__auth_server *pss)
@@ -2656,11 +2569,9 @@ lws_auth_api_sso_exchange(struct lws *wsi, struct per_vhost_data__auth_server *v
 	const char *redirect_uri = lws_spa_get_string(pss->spa, EP_REDIRECT_URI);
 	if (redirect_uri && redirect_uri[0]) {
 		char alt_uri[512];
-		lws_strncpy(alt_uri, redirect_uri, sizeof(alt_uri));
-		char *sfx = strstr(alt_uri, "/.lws-login-sso");
-		if (sfx) *sfx = '\0';
 
-		if (!auth_verify_redirect_uri(vhd, NULL, alt_uri)) {
+		if (auth_sso_app_uri(redirect_uri, alt_uri, sizeof(alt_uri)) ||
+		    !auth_verify_redirect_uri(vhd, NULL, alt_uri)) {
 			pss->http_response_code = HTTP_STATUS_BAD_REQUEST;
 			len = lws_snprintf(pl + LWS_PRE, sizeof(pl) - LWS_PRE, "{\"error\":\"Untrusted redirect URI\"}");
 			lwsl_wsi_notice(wsi, "denied: untrusted redirect_uri "

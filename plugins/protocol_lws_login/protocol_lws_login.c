@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "../lws-auth-feed.h"
+#include "../lws-auth-redirect.h"
 
 #define LWS_AUTH_MAX_COOKIE_LEN LWS_SSO_MAX_COOKIE
 
@@ -2597,41 +2598,20 @@ static int
 __auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
 {
 	const lws_auth_feed_t *snap = __lws_login_feed_current(vhd);
-	int valid = 0;
 
-	if (!redirect_uri || !redirect_uri[0] || !snap)
+	if (!snap)
 		return 0;
 
-	if ((char *)strstr(redirect_uri, "../") ||
-	    (char *)strstr(redirect_uri, "..%2F") ||
-	    (char *)strstr(redirect_uri, "..%2f"))
-		return 0;
+	/* judged as the auth server judges it, see ../lws-auth-redirect.h */
 
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&snap->ruris)) {
-		const char *uris = lws_container_of(d, lws_auth_feed_ruris_t,
-						    list)->uris;
-		const char *p = uris;
-
-		while (!valid && p && *p) {
-			while (*p == ' ' || *p == '\r' || *p == '\n') p++;
-			const char *comma = strchr(p, ',');
-			size_t len = comma ? lws_ptr_diff_size_t(comma, p) : strlen(p);
-			while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\r' || p[len - 1] == '\n')) len--;
-			while (len > 0 && p[len - 1] == '/') len--;
-			if (len > 0 && !strncasecmp(redirect_uri, p, len)) {
-				char next = redirect_uri[len];
-
-				if (next == '\0' || next == '/' || next == '?' || next == '#')
-					valid = 1;
-			}
-			p = comma ? comma + 1 : NULL;
-		}
-		if (valid)
-			break;
+		if (lws_auth_redirect_uri_ok(redirect_uri, lws_container_of(d,
+					lws_auth_feed_ruris_t, list)->uris))
+			return 1;
 	} lws_end_foreach_dll(d);
 
-	return valid;
+	return 0;
 }
 
 static int

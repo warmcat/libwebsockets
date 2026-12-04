@@ -336,6 +336,15 @@ if (requirements)
 		endif()
 
 		#
+		# (d1b1) /api/sso_exchange hands the session's token to a
+		# registered app, or its lws-login SSO landing, and refuses
+		# the landing with more after it, or a uri too long to check.
+		#
+		add_test(NAME lwsws-oauth-ssoredir
+			 COMMAND ${SAMP} -t ssoredir --h1 ${ARGS_COMMON})
+		list(APPEND mytests lwsws-oauth-ssoredir)
+
+		#
 		# (d1b2) /api/device_auth gives each host, an IPv4 address or
 		# IPv6 /64, only a few of the pending device codes.  Each run
 		# is a fresh /64.  Once only, over h1.
