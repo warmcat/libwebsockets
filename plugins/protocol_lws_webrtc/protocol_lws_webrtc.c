@@ -1152,40 +1152,17 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 		if (lws_sa46_parse_numeric_address(ip_str, &sa46) < 0)
 			return -1;
 
-		if (sa46.sa4.sin_family == AF_INET) {
-			uint32_t a4 = ntohl(sa46.sa4.sin_addr.s_addr);
-			if (a4 == 0 || (a4 >> 24) == 127 || (a4 >> 28) >= 14 ||
-                            (a4 >> 24) == 10 || /* 10.0.0.0/8 */
-                            (a4 >> 20) == 2753 || /* 172.16.0.0/12 */
-                            (a4 >> 16) == 49320 || /* 192.168.0.0/16 */
-                            (a4 >> 16) == 43518) { /* 169.254.0.0/16 */
-				webrtc_pss_log(pss, "Rejecting invalid ICE candidate IP %s\n", ip_str);
-				return 0;
-			}
-		} else {
-			const uint8_t *a6 = sa46.sa6.sin6_addr.s6_addr;
-			static const uint8_t in6addr_any[16] = {0};
-			static const uint8_t in6addr_loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-			
-			int is_mapped = 0;
-			static const uint8_t v4mapped[12] = { 0,0,0,0,0,0,0,0,0,0,0xff,0xff };
-			if (!memcmp(a6, v4mapped, 12)) {
-				uint32_t a4 = ntohl(*(uint32_t *)&a6[12]);
-				if (a4 == 0 || (a4 >> 24) == 127 || (a4 >> 28) >= 14 ||
-				    (a4 >> 24) == 10 || /* 10.0.0.0/8 */
-				    (a4 >> 20) == 2753 || /* 172.16.0.0/12 */
-				    (a4 >> 16) == 49320 || /* 192.168.0.0/16 */
-				    (a4 >> 16) == 43518) { /* 169.254.0.0/16 */
-					is_mapped = 1;
-				}
-			}
-			if (is_mapped || !memcmp(a6, in6addr_any, 16) || !memcmp(a6, in6addr_loopback, 16) || a6[0] == 0xff ||
-			    (a6[0] == 0xfe && (a6[1] & 0xc0) == 0x80) || /* fe80::/10 Link-Local */
-			    (a6[0] & 0xfe) == 0xfc) { /* fc00::/7 Unique-Local */
-				webrtc_pss_log(pss, "Rejecting invalid ICE candidate IPv6 %s\n", ip_str);
-				return 0;
-			}
+		/*
+		 * We send a STUN request to whatever the peer names, so it
+		 * must be a global address: not our own host, link or private
+		 * network, nor anywhere that isn't a unicast peer at all
+		 */
+		if (lws_sa46_scope(&sa46) != LWS_SA46_SCOPE_GLOBAL) {
+			webrtc_pss_log(pss, "Rejecting non-global ICE candidate "
+				       "%s\n", ip_str);
+			return 0;
 		}
+
 		sa46_sockport(&sa46, htons((uint16_t)port));
 		webrtc_peer_set(pss, &sa46);
 
