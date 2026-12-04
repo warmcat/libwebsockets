@@ -568,8 +568,8 @@ extip_router_v6_suffixed(struct vhd_extip_router *vhd,
 	out->sa6.sin6_family = AF_INET6;
 	for (n = 0; n < 16; n++) {
 		int pb = plen - (n * 8);
-		uint8_t m = pb >= 8 ? 0xff : (pb > 0 ? (uint8_t)(0xff00 >> pb) :
-						       0);
+		uint8_t m = (uint8_t)(pb >= 8 ? 0xff :
+				      (pb > 0 ? 0xff00 >> pb : 0));
 
 		out->sa6.sin6_addr.s6_addr[n] = (uint8_t)(
 			(pfx->sa6.sin6_addr.s6_addr[n] & m) |
