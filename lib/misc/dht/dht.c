@@ -159,68 +159,82 @@ lws_dht_capture_announce(struct lws_dht_ctx *ctx, lws_dht_hash_t *hash,
 		ctx->capture_announce_cb(ctx, hash, fromaddr, prt);
 }
 
+/* the scope of a sockaddr, see lws_sa46_scope() */
+static lws_sa46_scope_t
+lws_dht_ads_scope(const struct sockaddr *sa)
+{
+	lws_sockaddr46 sa46;
+
+	memset(&sa46, 0, sizeof(sa46));
+	switch (sa->sa_family) {
+	case AF_INET:
+		sa46.sa4 = *(const struct sockaddr_in *)sa;
+		break;
+#if defined(LWS_WITH_IPV6)
+	case AF_INET6:
+		sa46.sa6 = *(const struct sockaddr_in6 *)sa;
+		break;
+#endif
+	default:
+		return LWS_SA46_SCOPE_UNUSABLE;
+	}
+
+	return lws_sa46_scope(&sa46);
+}
+
 /*
- * An address that is not on the public internet: loopback, RFC 1918 and
- * RFC 6598 private ranges, link-local and IPv6 ULA.  Such a peer is refused
- * unless the dht was created with allow_private_ads, and is exempt from the
- * BEP42 id check (BEP42 only binds public addresses).
+ * An address that is not on the public internet, but could be a peer on our
+ * host or network: loopback, link-local or private (see lws_sa46_scope(),
+ * which also sees through NAT64 and 6to4 to the IPv4 address they lead to).
+ * Such a peer is refused unless the dht was created with allow_private_ads,
+ * and is exempt from the BEP42 id check (BEP42 only binds public addresses).
  */
 int
 lws_dht_ads_is_private(const struct sockaddr *sa)
 {
-	switch (sa->sa_family) {
-	case AF_INET: {
-		const uint8_t *a = (const uint8_t *)
-				&((const struct sockaddr_in *)sa)->sin_addr;
+	lws_sa46_scope_t s = lws_dht_ads_scope(sa);
 
-		return a[0] == 127 || a[0] == 10 ||
-		       (a[0] == 172 && (a[1] & 0xf0) == 16) ||
-		       (a[0] == 192 && a[1] == 168) ||
-		       (a[0] == 169 && a[1] == 254) ||
-		       (a[0] == 100 && (a[1] & 0xc0) == 64);
-	}
-	case AF_INET6: {
-		const uint8_t *a = (const uint8_t *)
-				&((const struct sockaddr_in6 *)sa)->sin6_addr;
-
-		return (a[0] & 0xfe) == 0xfc ||
-		       (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) ||
-		       (!memcmp(a, zeroes, 15) && a[15] == 1);
-	}
-	default:
-		return 0;
-	}
+	return s == LWS_SA46_SCOPE_LOOPBACK || s == LWS_SA46_SCOPE_LINK_LOCAL ||
+	       s == LWS_SA46_SCOPE_PRIVATE;
 }
 
+/*
+ * An address no node of ours may be at, so we neither talk to it nor keep or
+ * pass on a node said to be there.
+ *
+ * With allow_private_ads, for a LAN or tests on loopback, private ones may
+ * be, and documentation ones count as public: tests use them for public hosts
+ * that are never reached.  Otherwise neither may.
+ */
 int
 is_martian(const struct lws_dht_ctx *ctx, const struct sockaddr *sa)
 {
-	if (lws_dht_ads_is_private(sa) && !ctx->allow_private_ads)
+	lws_sa46_scope_t s = lws_dht_ads_scope(sa);
+
+	if (s == LWS_SA46_SCOPE_UNUSABLE ||
+	    (s != LWS_SA46_SCOPE_GLOBAL && !ctx->allow_private_ads))
 		return 1;
 
-	switch(sa->sa_family) {
-		case AF_INET: {
-			struct sockaddr_in *sin = (struct sockaddr_in*)sa;
-			const uint8_t *address = (const uint8_t*)&sin->sin_addr;
+	switch (sa->sa_family) {
+	case AF_INET:
+		return ((const struct sockaddr_in *)sa)->sin_port == 0;
 
-			return sin->sin_port == 0 ||
-				(address[0] == 0) ||
-				((address[0] & 0xE0) == 0xE0);
-			}
-		case AF_INET6: {
-			struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)sa;
-			const uint8_t *address = (const uint8_t*)&sin6->sin6_addr;
+	case AF_INET6: {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+		const uint8_t *a = (const uint8_t *)&sin6->sin6_addr;
 
-			return sin6->sin6_port == 0 ||
-				(address[0] == 0xFF) ||
-				(address[0] == 0xFE && (address[1] & 0xC0) == 0x80) ||
-				(memcmp(address, zeroes, 15) == 0 &&
-				(address[15] == 0 || address[15] == 1)) ||
-				(memcmp(address, v4prefix, 12) == 0);
-		}
+		/*
+		 * A node's address carries no zone, so an IPv6 link-local
+		 * one can't be sent to; and an IPv4 node is listed as one,
+		 * not as IPv4-mapped IPv6
+		 */
+		return sin6->sin6_port == 0 ||
+		       s == LWS_SA46_SCOPE_LINK_LOCAL ||
+		       !memcmp(a, v4prefix, 12);
+	}
 
-		default:
-			break;
+	default:
+		break;
 	}
 
 	return 0;

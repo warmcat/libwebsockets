@@ -85,7 +85,7 @@ the one running instance.
 | `dht-port` | The port the DHT node should bind to. | `NULL` |
 | `dht-sponge-max-kb` | How much the sponge may hold of copies of zones the node does not serve, see "The Sponge"; `0` for no sponge. | `65536` |
 | `dht-sponge-min-free-pct` | The sponge takes nothing in, and evicts, while the store's filesystem has less than this percentage free. | `10` |
-| `dht-allow-private` | `"1"` admits peers on private, loopback or link-local addresses (a LAN deployment, or local testing); by default only public addresses are kept. | `"0"` |
+| `dht-allow-private` | `"1"` admits peers on private, loopback or link-local addresses, and takes documentation addresses as stand-ins for public hosts (a LAN deployment, or local testing); by default only public addresses are kept. | `"0"` |
 | `dht-fallback-nodes` | Comma-separated list of fallback bootstrapping nodes (e.g. `1.2.3.4:443,5.6.7.8:443`). | `NULL` |
 | `dht-jwk` | Path to the JSON Web Key (JWK) used specifically for DHT participation authentication. | `NULL` |
 | `dht-storage-path` | Path indicating where DHT data objects should be persisted locally. | `NULL` |

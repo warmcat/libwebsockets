@@ -403,9 +403,11 @@ struct lws_dht_error_info {
  * \param ipv6: enable IPv6
  * \param legacy: if set, on wire: no multihash, 20-byte assumed
  * \param allow_private_ads: if set, peers at private, loopback or link-local
- *	addresses are admitted to the routing table and exempt from the BEP42
- *	id check (for a LAN deployment, or tests on loopback); by default such
- *	peers are refused, as any node on the public internet should
+ *	addresses (see lws_sa46_scope()) are admitted to the routing table and
+ *	exempt from the BEP42 id check, and ones at documentation addresses
+ *	count as public, since tests use those for public hosts that are never
+ *	reached (for a LAN deployment, or tests on loopback); by default all of
+ *	those are refused, as any node on the public internet should
  * \param aux: 0 (sha1), or MULTIHASH_TYPE_...
  * \param iface: interface to bind to
  * \param blacklist_cb: (optional) user blacklist cb
