@@ -1181,6 +1181,62 @@ auth_peer_strikes(struct per_vhost_data__auth_server *vhd, const char *ip)
 
 /* the ip_bans list is walked for every inbound request: keep it bounded */
 #define AUTH_SERVER_MAX_BANS 512
+
+/*
+ * The bans are kept in vhd->ip_bans, soonest to run out first, and the same
+ * ones in the bans table, so they outlive a restart.  Both are bounded by
+ * AUTH_SERVER_MAX_BANS: a ban the list lets go of, because it ran out or to
+ * make room, leaves the table too, or a restart would bring back every ban
+ * there ever was.
+ */
+
+static auth_server_ban_t *
+auth_ban_find(struct per_vhost_data__auth_server *vhd, const char *key)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->ip_bans)) {
+		auth_server_ban_t *b = lws_container_of(d, auth_server_ban_t,
+							list);
+
+		if (!strcmp(b->ip, key))
+			return b;
+	} lws_end_foreach_dll(d);
+
+	return NULL;
+}
+
+static void
+auth_ban_forget(struct per_vhost_data__auth_server *vhd, auth_server_ban_t *b)
+{
+	sqlite3_stmt *stmt;
+
+	if (sqlite3_prepare_v2(vhd->db, "DELETE FROM bans WHERE ip = ?", -1,
+			       &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, b->ip, -1, SQLITE_STATIC);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+
+	lws_dll2_remove(&b->list);
+	free(b);
+}
+
+/* forget the bans that have run out, which are at the head */
+static void
+auth_bans_expire(struct per_vhost_data__auth_server *vhd, uint64_t now)
+{
+	struct lws_dll2 *d;
+
+	while ((d = lws_dll2_get_head(&vhd->ip_bans))) {
+		auth_server_ban_t *b = lws_container_of(d, auth_server_ban_t,
+							list);
+
+		if (now <= b->banned_until)
+			break;
+		auth_ban_forget(vhd, b);
+	}
+}
+
 /* hosts with live strikes we remember, see auth_strike_add() */
 #define AUTH_SERVER_MAX_HOST_STRIKES 1024
 /* names that are not accounts with live strikes we remember */
@@ -1316,41 +1372,29 @@ auth_host_strike(struct per_vhost_data__auth_server *vhd, struct lws *wsi,
 		 * list: it is walked linearly for every inbound HTTP request,
 		 * so appending a fresh entry on every re-ban (and never
 		 * sweeping) let a distributed attacker set our resident memory
-		 * and our per-request CPU cost.  Sweep anything already aged
-		 * out as we pass it.
+		 * and our per-request CPU cost.  Every ban is for the same
+		 * time, so a new or renewed one goes at the tail, and the one
+		 * at the head, that runs out soonest, makes room.
 		 */
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->ip_bans)) {
-			auth_server_ban_t *b = lws_container_of(d,
-						auth_server_ban_t, list);
+		auth_bans_expire(vhd, now);
 
-			if (!strcmp(b->ip, key)) {
-				ban = b;
-				break;
-			}
-			if (now > b->banned_until) {
-				lws_dll2_remove(&b->list);
-				free(b);
-			}
-		} lws_end_foreach_dll_safe(d, d1);
-
-		if (!ban) {
+		ban = auth_ban_find(vhd, key);
+		if (ban)
+			lws_dll2_remove(&ban->list);
+		else {
 			if (lws_dll2_count(&vhd->ip_bans) >=
-						AUTH_SERVER_MAX_BANS) {
-				auth_server_ban_t *b = lws_container_of(
+						AUTH_SERVER_MAX_BANS)
+				auth_ban_forget(vhd, lws_container_of(
 					lws_dll2_get_head(&vhd->ip_bans),
-					auth_server_ban_t, list);
+					auth_server_ban_t, list));
 
-				lws_dll2_remove(&b->list);
-				free(b);
-			}
 			ban = malloc(sizeof(*ban));
 			if (!ban)
 				return;
 			memset(ban, 0, sizeof(*ban));
 			lws_strncpy(ban->ip, key, sizeof(ban->ip));
-			lws_dll2_add_tail(&ban->list, &vhd->ip_bans);
 		}
+		lws_dll2_add_tail(&ban->list, &vhd->ip_bans);
 
 		ban->banned_until = now + (24 * 3600); /* 24 hours */
 
@@ -3330,6 +3374,8 @@ static const char * const auth_sweep_sql[] = {
 		"password_recovery WHERE expires <= ?1 LIMIT ?2)",
 	"DELETE FROM registrations WHERE rowid IN (SELECT rowid FROM "
 		"registrations WHERE expires <= ?1 LIMIT ?2)",
+	"DELETE FROM bans WHERE rowid IN (SELECT rowid FROM "
+		"bans WHERE banned_until <= ?1 LIMIT ?2)",
 };
 
 /*
@@ -3388,6 +3434,75 @@ auth_db_end(struct per_vhost_data__auth_server *vhd, int ok)
 	sqlite3_exec(vhd->db, "ROLLBACK", NULL, NULL, NULL);
 
 	return 1;
+}
+
+/*
+ * At init, the live bans from the table, at most AUTH_SERVER_MAX_BANS of
+ * them, the ones that run longest.  A ban recorded on a whole IPv6 address
+ * before bans were per /64 carries over to its /64, and several such rows
+ * become the one ban.  Then the table is rewritten to hold just those.
+ */
+static void
+auth_bans_load(struct per_vhost_data__auth_server *vhd)
+{
+	uint64_t now = (uint64_t)time(NULL);
+	char key[AUTH_HOST_KEY_LEN];
+	auth_server_ban_t *ban;
+	sqlite3_stmt *stmt;
+	const char *bip;
+
+	if (auth_db_begin(vhd))
+		return;
+
+	/* longest first, so each is added at the head */
+
+	if (sqlite3_prepare_v2(vhd->db, "SELECT ip, banned_until FROM bans "
+			       "WHERE banned_until > ? ORDER BY banned_until "
+			       "DESC", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite_int64)now);
+		while (lws_dll2_count(&vhd->ip_bans) < AUTH_SERVER_MAX_BANS &&
+		       sqlite3_step(stmt) == SQLITE_ROW) {
+			bip = (const char *)sqlite3_column_text(stmt, 0);
+			if (!bip)
+				continue;
+			auth_host_key(bip, key, sizeof(key));
+			if (auth_ban_find(vhd, key))
+				continue; /* it already has a longer one */
+
+			ban = malloc(sizeof(*ban));
+			if (!ban)
+				break;
+			memset(ban, 0, sizeof(*ban));
+			lws_strncpy(ban->ip, key, sizeof(ban->ip));
+			ban->banned_until = (uint64_t)
+					sqlite3_column_int64(stmt, 1);
+			lws_dll2_add_head(&ban->list, &vhd->ip_bans);
+		}
+		sqlite3_finalize(stmt);
+	}
+
+	auth_db_run(vhd->db, "DELETE FROM bans", 0, NULL);
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->ip_bans)) {
+		ban = lws_container_of(d, auth_server_ban_t, list);
+
+		if (sqlite3_prepare_v2(vhd->db, "INSERT INTO bans (ip, "
+				       "banned_until) VALUES (?, ?)", -1,
+				       &stmt, NULL) == SQLITE_OK) {
+			sqlite3_bind_text(stmt, 1, ban->ip, -1, SQLITE_STATIC);
+			sqlite3_bind_int64(stmt, 2,
+					   (sqlite_int64)ban->banned_until);
+			sqlite3_step(stmt);
+			sqlite3_finalize(stmt);
+		}
+	} lws_end_foreach_dll(d);
+
+	auth_db_end(vhd, 1);
+
+	if (lws_dll2_count(&vhd->ip_bans))
+		lwsl_vhost_notice(vhd->vhost, "%s: %d active bans",
+				  __func__, (int)lws_dll2_count(&vhd->ip_bans));
 }
 
 /*
@@ -3500,6 +3615,8 @@ auth_sweep_cb(lws_sorted_usec_list_t *sul)
 	struct per_vhost_data__auth_server *vhd = lws_container_of(sul,
 			struct per_vhost_data__auth_server, sul_sweep);
 	int more = auth_sweep_expired(vhd, AUTH_SWEEP_ROWS);
+
+	auth_bans_expire(vhd, (uint64_t)time(NULL));
 
 	lws_sul_schedule(vhd->context, 0, &vhd->sul_sweep, auth_sweep_cb,
 			 more ? LWS_US_PER_SEC :
@@ -5072,42 +5189,8 @@ callback_auth_server(struct lws *wsi, enum lws_callback_reasons reason,
 		}
 #endif
 
-		/* Populate persistent bans from DB */
-		{
-			sqlite3_stmt *stmt;
-			uint64_t now = (uint64_t)time(NULL);
-			if (sqlite3_prepare_v2(vhd->db, "SELECT ip, banned_until FROM bans WHERE banned_until > ?", -1, &stmt, NULL) == SQLITE_OK) {
-				sqlite3_bind_int64(stmt, 1, (sqlite_int64)now);
-				while (sqlite3_step(stmt) == SQLITE_ROW) {
-					const char *bip = (const char *)
-						sqlite3_column_text(stmt, 0);
-					auth_server_ban_t *ban;
-
-					if (!bip)
-						continue;
-					ban = malloc(sizeof(*ban));
-					if (!ban) break;
-					memset(ban, 0, sizeof(*ban));
-					/*
-					 * a ban recorded on a whole IPv6
-					 * address before bans were per /64
-					 * carries over to its /64
-					 */
-					auth_host_key(bip, ban->ip,
-						      sizeof(ban->ip));
-					ban->banned_until = (uint64_t)sqlite3_column_int64(stmt, 1);
-					lws_dll2_add_tail(&ban->list, &vhd->ip_bans);
-					lwsl_notice("Loaded active ban for %s\n", ban->ip);
-				}
-				sqlite3_finalize(stmt);
-			}
-			/* Sweeper for expired bans */
-			if (sqlite3_prepare_v2(vhd->db, "DELETE FROM bans WHERE banned_until <= ?", -1, &stmt, NULL) == SQLITE_OK) {
-				sqlite3_bind_int64(stmt, 1, (sqlite_int64)now);
-				sqlite3_step(stmt);
-				sqlite3_finalize(stmt);
-			}
-		}
+		/* the bans that outlive a restart */
+		auth_bans_load(vhd);
 
 		/*
 		 * Everything that expired while we were not running goes now,
@@ -5179,47 +5262,25 @@ callback_auth_server(struct lws *wsi, enum lws_callback_reasons reason,
 
 			/* Rapid ban-check, on the host's key */
 			auth_host_key(peer, key, sizeof(key));
+			auth_server_ban_t *b = auth_ban_find(vhd, key);
 			int is_banned = 0;
-			lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, lws_dll2_get_head(&vhd->ip_bans)) {
-				auth_server_ban_t *b = lws_container_of(d, auth_server_ban_t, list);
-				if (!strcmp(b->ip, key)) {
-					if (now > b->banned_until) {
-						/* expired, sweep it */
-						lws_dll2_remove(&b->list);
-						free(b);
-						/* database sweep occurs below lazily, or we could explicitly: */
-						sqlite3_stmt *st;
-						if (sqlite3_prepare_v2(vhd->db, "DELETE FROM bans WHERE ip = ?", -1, &st, NULL) == SQLITE_OK) {
-							sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
-							sqlite3_step(st);
-							sqlite3_finalize(st);
-						}
-					} else if (auth_peer_is_own(peer)) {
-						/*
-						 * A ban recorded before own-address
-						 * strikes were exempted (or raced in
-						 * from another vhost): our own
-						 * address must never be blocked,
-						 * sweep it exactly like an expired
-						 * one rather than enforce it.
-						 */
-						lws_dll2_remove(&b->list);
-						free(b);
-						sqlite3_stmt *st;
-						if (sqlite3_prepare_v2(vhd->db, "DELETE FROM bans WHERE ip = ?", -1, &st, NULL) == SQLITE_OK) {
-							sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
-							sqlite3_step(st);
-							sqlite3_finalize(st);
-						}
-						lwsl_wsi_notice(wsi, "discarded stale "
-							"ban on own address %s",
-							peer);
-					} else {
-						is_banned = 1;
-					}
-					break;
-				}
-			} lws_end_foreach_dll_safe(d, d1);
+
+			if (b && now > b->banned_until)
+				/* it ran out */
+				auth_ban_forget(vhd, b);
+			else if (b && auth_peer_is_own(peer)) {
+				/*
+				 * A ban recorded before own-address strikes
+				 * were exempted (or raced in from another
+				 * vhost): our own address must never be
+				 * blocked, forget it like one that ran out
+				 * rather than enforce it.
+				 */
+				auth_ban_forget(vhd, b);
+				lwsl_wsi_notice(wsi, "discarded stale ban on "
+						"own address %s", peer);
+			} else if (b)
+				is_banned = 1;
 
 			if (is_banned) {
 				lwsl_wsi_notice(wsi, "Banned %s (%s) blocked",

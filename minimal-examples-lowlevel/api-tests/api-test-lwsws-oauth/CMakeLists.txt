@@ -148,6 +148,17 @@ if (requirements)
 		#      or an older installed plugin could be the one loaded
 		#  -c  our generated config dir
 		#
+		#
+		# Before lwsws starts: bans in its db as an older auth server
+		# left them, for the bans scenario to see what it made of them
+		#
+		add_test(NAME pb_lwsws_oauth
+			 COMMAND ${SAMP} -t preban --db ${OAUTH_AUTH_DB})
+		set_tests_properties(pb_lwsws_oauth PROPERTIES
+				     WORKING_DIRECTORY ${OAUTH_DIR}
+				     FIXTURES_SETUP lwsws_oauth
+				     TIMEOUT 60)
+
 		add_test(NAME st_lwsws_oauth COMMAND
 			${CMAKE_SOURCE_DIR}/scripts/ctest-background.sh
 					lwsws_oauth
@@ -161,6 +172,7 @@ if (requirements)
 				     WORKING_DIRECTORY ${OAUTH_DIR}
 				     ENVIRONMENT "SAI_LIST_PORT=${PORT_OAUTH}"
 				     FIXTURES_SETUP lwsws_oauth
+				     DEPENDS pb_lwsws_oauth
 				     TIMEOUT 120)
 		set_tests_properties(ki_lwsws_oauth PROPERTIES
 				     FIXTURES_CLEANUP lwsws_oauth)
@@ -331,6 +343,16 @@ if (requirements)
 		add_test(NAME lwsws-oauth-device
 			 COMMAND ${SAMP} -t device --h1 ${ARGS_COMMON})
 		list(APPEND mytests lwsws-oauth-device)
+
+		#
+		# (d1b3) the bans the auth server found in its db at start, that
+		# pb_lwsws_oauth planted: it keeps no more than its list holds,
+		# the longest running, one per host, and its db only those.
+		#
+		add_test(NAME lwsws-oauth-bans
+			 COMMAND ${SAMP} -t bans --h1 ${ARGS_COMMON}
+				 --db ${OAUTH_AUTH_DB})
+		list(APPEND mytests lwsws-oauth-bans)
 
 		#
 		# (d1c) the login limiter keys strikes and bans on an IPv6

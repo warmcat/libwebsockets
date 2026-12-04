@@ -54,6 +54,12 @@
  *          a few pending device codes, so one client asking over and over
  *          can't hold all of them and keep everyone else from pairing.
  *
+ *  bans:  the bans an auth server finds in its db when it starts, put there
+ *          by the preban fixture step before lwsws started: more of them than
+ *          it keeps, several per-address rows of one IPv6 /64, and some that
+ *          ran out.  It must keep only the ones that run longest, the /64's
+ *          as one ban, and leave its db holding just those.
+ *
  *  limits: the login limiter's strikes and ban land on an IPv6 client's whole
  *          /64, not one address of it, and wrong authenticator codes count
  *          against the account.  A completed login forgives its account's
@@ -2538,6 +2544,199 @@ scenario_device(void)
 	return 0;
 }
 
+/*
+ * preban, a fixture step before lwsws starts, and bans, which looks at what
+ * the auth server made of them.  The bans table is as an older auth server
+ * left it, with more live bans than AUTH_SERVER_MAX_BANS, and bans on single
+ * addresses of one IPv6 /64, from before bans were per /64.
+ */
+
+#define PREBAN_V4		600	/* 100.64.<i / 256>.<i % 256> */
+#define PREBAN_KEPT		512	/* AUTH_SERVER_MAX_BANS */
+#define PREBAN_V6_PFX		"2001:db8:ffff:1::"
+#define PREBAN_V6		4	/* PREBAN_V6_PFX<1..4> */
+#define PREBAN_EXPIRED		5	/* 100.65.0.<1..5> */
+/* the live bans are one too many for PREBAN_KEPT, the /64 being one */
+#define PREBAN_DROPPED		(PREBAN_V4 + 1 - PREBAN_KEPT)
+
+static int
+db_count(sqlite3 *db, const char *sql)
+{
+	sqlite3_stmt *stmt;
+	int n = -1;
+
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return -1;
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		n = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	return n;
+}
+
+static int
+scenario_preban(void)
+{
+	sqlite3_int64 now = (sqlite3_int64)time(NULL), until;
+	char ip[64];
+	sqlite3_stmt *stmt;
+	sqlite3 *db = NULL;
+	int n, r = 1;
+
+	if (!db_path)
+		return fail("preban", "--db is required");
+
+	if (sqlite3_open(db_path, &db) != SQLITE_OK) {
+		fail("preban", "unable to open %s: %s", db_path,
+		     sqlite3_errmsg(db));
+		goto bail;
+	}
+
+	/* the auth server's bans table, as it is made */
+	if (sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS bans ("
+			     "ip TEXT UNIQUE PRIMARY KEY, "
+			     "banned_until INTEGER);"
+			     "BEGIN", NULL, NULL, NULL) != SQLITE_OK ||
+	    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO bans (ip, "
+			       "banned_until) VALUES (?, ?)", -1, &stmt,
+			       NULL) != SQLITE_OK) {
+		fail("preban", "%s", sqlite3_errmsg(db));
+		goto bail;
+	}
+
+	for (n = 0; n < PREBAN_V4 + PREBAN_V6 + PREBAN_EXPIRED; n++) {
+		if (n < PREBAN_V4) {
+			/* the later, the longer it runs */
+			lws_snprintf(ip, sizeof(ip), "100.64.%d.%d", n / 256,
+				     n % 256);
+			until = now + 3600 + n;
+		} else if (n < PREBAN_V4 + PREBAN_V6) {
+			/* longer than any, even one made while we run */
+			lws_snprintf(ip, sizeof(ip), PREBAN_V6_PFX "%d",
+				     n - PREBAN_V4 + 1);
+			until = now + 48 * 3600 - n;
+		} else {
+			lws_snprintf(ip, sizeof(ip), "100.65.0.%d",
+				     n - PREBAN_V4 - PREBAN_V6 + 1);
+			until = now - 10;
+		}
+
+		sqlite3_bind_text(stmt, 1, ip, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(stmt, 2, until);
+		if (sqlite3_step(stmt) != SQLITE_DONE) {
+			fail("preban", "%s", sqlite3_errmsg(db));
+			sqlite3_finalize(stmt);
+			goto bail;
+		}
+		sqlite3_reset(stmt);
+	}
+	sqlite3_finalize(stmt);
+
+	if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+		fail("preban", "%s", sqlite3_errmsg(db));
+		goto bail;
+	}
+
+	lwsl_user("PASS: preban: %d live and %d expired bans planted\n",
+		  PREBAN_V4 + PREBAN_V6, PREBAN_EXPIRED);
+	r = 0;
+
+bail:
+	sqlite3_close(db);
+
+	return r;
+}
+
+static int
+scenario_bans(void)
+{
+	char sql[256], from[64];
+	sqlite3 *db = NULL;
+	int n, r = 1;
+
+	if (!db_path)
+		return fail("bans", "--db is required");
+
+	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) !=
+								SQLITE_OK) {
+		fail("bans", "unable to open %s: %s", db_path,
+		     sqlite3_errmsg(db));
+		goto bail;
+	}
+	sqlite3_busy_timeout(db, SEED_BUSY_TIMEOUT_MS);
+
+	/*
+	 * (1) the db holds no more than the auth server keeps, and nothing
+	 * that ran out.  Other scenarios' bans may have pushed out more of
+	 * the planted ones since, but never added to the total
+	 */
+
+	n = db_count(db, "SELECT COUNT(*) FROM bans");
+	if (n < 1 || n > PREBAN_KEPT) {
+		fail("bans", "the db holds %d bans, wanted 1 to %d", n,
+		     PREBAN_KEPT);
+		goto bail;
+	}
+
+	lws_snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM bans WHERE "
+		     "banned_until <= %llu", (unsigned long long)time(NULL));
+	if ((n = db_count(db, sql))) {
+		fail("bans", "the db still holds %d bans that ran out", n);
+		goto bail;
+	}
+
+	/* (2) the planted bans that run shortest made room for the rest */
+
+	lws_snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM bans WHERE ip "
+		     "IN ('100.64.0.0', '100.64.0.%d')", PREBAN_DROPPED - 1);
+	if ((n = db_count(db, sql))) {
+		fail("bans", "%d of the shortest planted bans are still there",
+		     n);
+		goto bail;
+	}
+
+	/* (3) the /64's per-address bans are now one, on the /64 */
+
+	if (db_count(db, "SELECT COUNT(*) FROM bans WHERE ip LIKE '"
+			 PREBAN_V6_PFX "%' AND ip NOT LIKE '%/64'") ||
+	    db_count(db, "SELECT COUNT(*) FROM bans WHERE ip LIKE "
+			 "'2001:db8:ffff:1:%/64'") != 1) {
+		fail("bans", "the planted /64 is not exactly one ban on it");
+		goto bail;
+	}
+
+	/* (4) and it holds: any address in the /64 is dropped unanswered */
+
+	lws_snprintf(from, sizeof(from), PREBAN_V6_PFX "99");
+	req_xff = from;
+	req_deadline_secs = 3;
+	if (!req_full(JAR_AUTH, port_auth, "/api/status", NULL) && status) {
+		fail("bans", "%s in the banned /64 got an answer %u", from,
+		     status);
+		goto bail;
+	}
+
+	/* (5) while one of the bans let go of is answered again */
+
+	req_xff = "100.64.0.0";
+	if (req_full(JAR_AUTH, port_auth, "/api/status", NULL) ||
+	    status != 200) {
+		fail("bans", "100.64.0.0, whose ban made room, answered %u",
+		     status);
+		goto bail;
+	}
+
+	lwsl_user("PASS: bans: the auth server kept the %d longest bans it "
+		  "found, the /64 as one, and its db holds only those\n",
+		  PREBAN_KEPT);
+	r = 0;
+
+bail:
+	sqlite3_close(db);
+
+	return r;
+}
+
 static int
 scenario_limits(void)
 {
@@ -3454,9 +3653,9 @@ main(int argc, const char **argv)
 	if (lws_cmdline_option(argc, argv, "--h3"))
 		alpn = "h3";
 
-	if (!strcmp(test, "seed")) {
-		/* no context needed: this one only touches the db */
-		bad = scenario_seed();
+	if (!strcmp(test, "seed") || !strcmp(test, "preban")) {
+		/* no context needed: these only touch the db */
+		bad = test[0] == 's' ? scenario_seed() : scenario_preban();
 		lwsl_user("Completed: %s\n", bad ? "FAIL" : "PASS");
 
 		return bad;
@@ -3498,6 +3697,8 @@ main(int argc, const char **argv)
 		bad = scenario_csrf();
 	else if (!strcmp(test, "xff"))
 		bad = scenario_xff();
+	else if (!strcmp(test, "bans"))
+		bad = scenario_bans();
 	else if (!strcmp(test, "device"))
 		bad = scenario_device();
 	else if (!strcmp(test, "limits"))
