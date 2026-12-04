@@ -708,6 +708,27 @@ ssh_transport_up(struct per_session_data__sshd *pss)
 	return pss->active_keys_cts.valid;
 }
 
+/*
+ * RFC4253 6: a message is the payload of exactly one packet.  pss->pos is one
+ * past the packet byte the parser just consumed, so the packet is used up when
+ * it reaches msg_len + 5.  States before and between packets don't count.
+ */
+static int
+ssh_packet_consumed(struct per_session_data__sshd *pss)
+{
+	switch (pss->parser_state) {
+	case SSH_INITIALIZE_TRANSIENT:
+	case SSHS_IDSTRING:
+	case SSHS_IDSTRING_CR:
+	case SSHS_MSG_LEN:
+		return 0;
+	default:
+		break;
+	}
+
+	return pss->pos == pss->msg_len + 5;
+}
+
 static int
 lws_ssh_parse_plaintext(struct per_session_data__sshd *pss, uint8_t *p, size_t len)
 {
@@ -819,14 +840,21 @@ again:
 				lwsl_notice("SSH_MSG_DISCONNECT\n");
 				state_get_u32(pss, SSHS_NVC_DISCONNECT_REASON);
 				break;
+			/*
+			 * RFC4253 11.2 - 11.4: nothing for us to act on, but
+			 * the payload still has to be skipped as a whole
+			 */
 			case SSH_MSG_IGNORE:
-				lwsl_notice("SSH_MSG_IGNORE\n");
+				lwsl_info("SSH_MSG_IGNORE\n");
+				pss->parser_state = SSH_KEX_STATE_SKIP;
 				break;
 			case SSH_MSG_UNIMPLEMENTED:
 				lwsl_notice("SSH_MSG_UNIMPLEMENTED\n");
+				pss->parser_state = SSH_KEX_STATE_SKIP;
 				break;
 			case SSH_MSG_DEBUG:
 				lwsl_notice("SSH_MSG_DEBUG\n");
+				pss->parser_state = SSH_KEX_STATE_SKIP;
 				break;
 			case SSH_MSG_SERVICE_REQUEST:
 				lwsl_info("SSH_MSG_SERVICE_REQUEST\n");
@@ -835,6 +863,7 @@ again:
 				break;
 			case SSH_MSG_SERVICE_ACCEPT:
 				lwsl_notice("SSH_MSG_ACCEPT\n");
+				pss->parser_state = SSH_KEX_STATE_SKIP;
 				break;
 
 			case SSH_MSG_KEXINIT:
@@ -1190,14 +1219,8 @@ again:
 			break;
 
 		case SSH_KEX_STATE_SKIP:
-			if (pss->pos - 4 < pss->msg_len) {
-				p++;
-				break;
-			}
-			lwsl_debug("skip done pos %d, msg_len %d len=%ld, \n",
-				       pss->pos, pss->msg_len, (long)len);
-			pss->parser_state = SSHS_MSG_LEN;
-			pss->ctr = 0;
+			/* the end of the packet completes it, below */
+			p++;
 			break;
 
 		case SSHS_MSG_EAT_PADDING:
@@ -1703,8 +1726,10 @@ again:
 			pss->ch_temp->peer_window_est = LWS_SSH_INITIAL_WINDOW;
 			pss->ch_temp->server_ch = (uint32_t)pss->next_ch_num++;
 			/*
-			 * add us to channel list... leave as ch_temp
-			 * as write task needs it and will NULL down
+			 * The channel goes on the list, and the confirmation
+			 * task holds it from here; ch_temp is only scratch for
+			 * the message being parsed, and the next CHANNEL_OPEN
+			 * may reuse it before the confirmation is written
 			 */
 			lwsl_info("creating new session ch\n");
 			lws_dll2_add_head(&pss->ch_temp->list, &pss->ch_list);
@@ -1712,6 +1737,7 @@ again:
 				pss->vhd->ops->channel_create(pss->wsi,
 						&pss->ch_temp->priv);
 			write_task(pss, pss->ch_temp, SSH_WT_CH_OPEN_CONF);
+			pss->ch_temp = NULL;
 			pss->parser_state = SSHS_MSG_EAT_PADDING;
 			break;
 
@@ -2240,10 +2266,10 @@ chrq_fail:
 
 ch_fail:
 			/*
-			 * CHANNEL_OPEN failed.  ch_temp may be a channel that
-			 * is already linked on ch_list and referenced by
-			 * queued write tasks (it is only cleared when
-			 * CH_OPEN_CONF is rendered), and freeing that with a
+			 * CHANNEL_OPEN failed.  ch_temp may still name a
+			 * channel that is linked on ch_list and referenced by
+			 * queued write tasks (a CHANNEL_REQUEST leaves the
+			 * channel it was for there), and freeing that with a
 			 * bare free() left the list and the tasks pointing
 			 * into freed memory, and double-freed it at close.
 			 * Only a channel that was never linked may be freed
@@ -2284,6 +2310,26 @@ ua_fail_silently:
 		}
 
 		pss->pos++;
+
+		if (!ssh_packet_consumed(pss))
+			continue;
+
+		/*
+		 * The packet is used up, so the message must be complete too.
+		 * Otherwise the packet ended partway through a message, and
+		 * the parser would complete it from whatever bytes come next,
+		 * which once the transport is encrypted are not covered by
+		 * this packet's MAC, and are not even decrypted.
+		 */
+		if (pss->parser_state != SSH_KEX_STATE_SKIP) {
+			lwsl_notice("%s: msg %d truncated by its packet "
+				    "(state %d)\n", __func__, pss->msg_id,
+				    pss->parser_state);
+			goto bail;
+		}
+
+		pss->parser_state = SSHS_MSG_LEN;
+		pss->ctr = 0;
 	}
 
 	return 0;
@@ -2358,6 +2404,15 @@ parse(struct per_session_data__sshd *pss, uint8_t *p, size_t len)
 			/* the decrypted packet does not outlive its parsing */
 			lws_explicit_bzero(pt, pss->pa_pos);
 			if (r)
+				goto bail;
+
+			/*
+			 * The parser must end each packet at a message
+			 * boundary, or the next bytes would be parsed as the
+			 * rest of the message below, raw, rather than
+			 * assembled and decrypted as the next packet
+			 */
+			if (pss->parser_state != SSHS_MSG_LEN)
 				goto bail;
 
 			pss->pa_pos = 0;
@@ -2539,6 +2594,16 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 			ssh_destroy_channel(pss, lws_container_of(
 					lws_dll2_get_head(&pss->ch_list),
 					struct lws_ssh_channel, list));
+
+		/*
+		 * A CHANNEL_OPEN the connection ended in the middle of left
+		 * its channel allocated but not yet linked on ch_list; one
+		 * that was linked went with the list above, which also
+		 * cleared ch_temp if it named it
+		 */
+		if (pss->ch_temp && lws_dll2_is_detached(&pss->ch_temp->list))
+			free(pss->ch_temp);
+		pss->ch_temp = NULL;
 
 		lws_chacha_destroy(&pss->active_keys_cts);
 		lws_chacha_destroy(&pss->active_keys_stc);
@@ -2726,16 +2791,15 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 			goto pac;
 
 		case SSH_WT_CH_OPEN_CONF:
-			/* ch_temp is cleared by ch_fail and by
-			 * ssh_destroy_channel(), either of which can happen
-			 * between this task being queued and rendered */
-			if (!pss->ch_temp)
+			/* ssh_destroy_channel() clears the task's channel if
+			 * it goes away before this is rendered */
+			if (!ch)
 				goto drop_task;
 			pp = ps + 5;
 			*pp++ = SSH_MSG_CHANNEL_OPEN_CONFIRMATION;
-			lws_p32(pp, pss->ch_temp->sender_ch);
+			lws_p32(pp, ch->sender_ch);
 			pp += 4;
-			lws_p32(pp, pss->ch_temp->server_ch);
+			lws_p32(pp, ch->server_ch);
 			pp += 4;
 			/* tx initial window size towards us */
 			lws_p32(pp, LWS_SSH_INITIAL_WINDOW);
@@ -2744,8 +2808,6 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 			lws_p32(pp, 800);
 			pp += 4;
 			lwsl_info("SSH_WT_CH_OPEN_CONF\n");
-			/* it's on the linked-list */
-			pss->ch_temp = NULL;
 			goto pac;
 
 		case SSH_WT_CH_FAILURE:

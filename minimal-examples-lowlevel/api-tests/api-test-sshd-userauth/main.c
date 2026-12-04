@@ -54,6 +54,23 @@
  * been requested, must close the connection without a reply (they used to
  * be served in plaintext, with an all-zero session id signed by userauth).
  *
+ * A message is the payload of exactly one packet (RFC4253 6):
+ *
+ *  - IGNORE, DEBUG and UNIMPLEMENTED, then a SERVICE_REQUEST, in one
+ *    write, must get the SERVICE_ACCEPT (the parser used to read the
+ *    payload of the first three as further message ids, and close),
+ *  - after the authenticated phases above, an encrypted CHANNEL_OPEN whose
+ *    packet ends after the channel type, the rest of the message following
+ *    unencrypted, must close the connection at the end of that packet
+ *    (the parser used to stay mid-message and finish it from the following
+ *    bytes, which no MAC covers, opening the channel or, when a pending
+ *    confirmation had cleared the parser's scratch channel, writing through
+ *    NULL),
+ *  - two CHANNEL_OPENs in one write must each be confirmed with their own
+ *    channel numbers (the confirmations were rendered from the parser's
+ *    scratch channel, so both named the second channel, or the first was
+ *    dropped).
+ *
  * Since the client uses the plugin's own packet cipher too, that cipher is
  * first checked against a known answer, made by an independent
  * implementation of OpenSSH's PROTOCOL.chacha20poly1305, so the two ends
@@ -80,6 +97,7 @@ enum scenario {
 	SC_PREKEX_SERVICE,	/* SERVICE_REQUEST before the kex */
 	SC_PREKEX_USERAUTH,	/* USERAUTH_REQUEST before the kex */
 	SC_USERAUTH_WRONG_SVC,	/* USERAUTH_REQUEST, no ssh-userauth service */
+	SC_IGNORED_MSGS,	/* IGNORE, DEBUG, UNIMPLEMENTED are skipped */
 
 	SC_COUNT
 };
@@ -97,9 +115,11 @@ enum cli_state {
 	ST_CLI_UAF_SIG_JUNK,	/* genuine pubkey, trailing junk in sig blob */
 	ST_CLI_UA_SUCCESS,	/* genuine sig, expecting success */
 	ST_CLI_CH_CONFIRM,	/* expecting CHANNEL_OPEN_CONFIRMATION */
+	ST_CLI_CH_CONFIRM2,	/* ... and the second channel's */
 	ST_CLI_CH_FAIL,		/* expecting CHANNEL_FAILURE for exec "x" */
 	ST_CLI_EMPTY_SVC_ACCEPT,/* SERVICE_ACCEPT for the empty service name */
 	ST_CLI_WRONG_SVC_ACCEPT,/* SERVICE_ACCEPT for "ssh-connection" */
+	ST_CLI_IGNORED_SVC_ACCEPT,/* SERVICE_ACCEPT after the skipped msgs */
 	ST_CLI_EXPECT_CLOSE,	/* the server must close us now */
 	ST_CLI_DONE,		/* scenario passed, we are closing */
 };
@@ -322,25 +342,17 @@ poke_u32(uint8_t *p, uint32_t v)
  * Wrap the assembled payload in pay[] into an SSH binary packet appended
  * to any unsent tx in txbuf, ready to write.  Once our NEWKEYS is sent, it
  * is encrypted with chacha20-poly1305@openssh.com.
+ *
+ * pac_done_pad() takes the padding length to use, so a packet can end
+ * exactly where the payload does; pac_done() pads as RFC4253 6 asks.
  */
 static int
-pac_done(void)
+pac_done_pad(uint32_t pad)
 {
 	uint8_t pkt[sizeof(pay) + 32], *o = txbuf + LWS_PRE + txlen;
-	uint32_t pad, msg_len, aligned;
+	uint32_t msg_len;
 
-	msg_len = 1 + paylen;		/* padding length byte + payload */
-
-	/*
-	 * RFC4253 6 wants the packet a multiple of 8, and >= 4 bytes of
-	 * padding; with chacha20-poly1305 the encrypted length field is not
-	 * counted
-	 */
-	aligned = cli_keys_cts.valid ? msg_len : 4 + msg_len;
-	pad = 8 - (aligned & 7);
-	if (pad < 4)
-		pad += 8;
-	msg_len += pad;
+	msg_len = 1 + paylen + pad;	/* padding length byte, payload, pad */
 
 	if (4 + msg_len + POLY1305_TAGLEN > sizeof(pkt) ||
 	    4 + msg_len + POLY1305_TAGLEN > sizeof(txbuf) - LWS_PRE - txlen)
@@ -362,6 +374,39 @@ pac_done(void)
 	}
 
 	cli_seq_tx++;
+
+	return 0;
+}
+
+static int
+pac_done(void)
+{
+	uint32_t pad, aligned;
+
+	/*
+	 * RFC4253 6 wants the packet a multiple of 8, and >= 4 bytes of
+	 * padding; with chacha20-poly1305 the encrypted length field is not
+	 * counted
+	 */
+	aligned = 1 + paylen;
+	if (!cli_keys_cts.valid)
+		aligned += 4;
+	pad = 8 - (aligned & 7);
+	if (pad < 4)
+		pad += 8;
+
+	return pac_done_pad(pad);
+}
+
+/* append bytes to the tx as they are, outside any packet */
+
+static int
+tx_raw(const void *p, uint32_t len)
+{
+	if (len > sizeof(txbuf) - LWS_PRE - txlen)
+		return 1;
+	memcpy(txbuf + LWS_PRE + txlen, p, len);
+	txlen += len;
 
 	return 0;
 }
@@ -450,6 +495,28 @@ msg_ignore(void)
 }
 
 static int
+msg_debug(void)
+{
+	paylen = 0;
+	pay_u8(SSH_MSG_DEBUG);
+	pay_u8(0);			/* always_display */
+	pay_cstr("debug me");
+	pay_cstr("");			/* language tag */
+
+	return pac_done();
+}
+
+static int
+msg_unimplemented(void)
+{
+	paylen = 0;
+	pay_u8(SSH_MSG_UNIMPLEMENTED);
+	pay_u32(0x5a);			/* sequence number it refers to */
+
+	return pac_done();
+}
+
+static int
 msg_disconnect(uint32_t reason, uint32_t desc_len, const char *lang)
 {
 	paylen = 0;
@@ -500,12 +567,12 @@ msg_userauth_genuine(void)
 }
 
 static int
-msg_channel_open(void)
+msg_channel_open(uint32_t our_ch)
 {
 	paylen = 0;
 	pay_u8(SSH_MSG_CHANNEL_OPEN);
 	pay_cstr("session");
-	pay_u32(0x5a5a1234);		/* our channel number */
+	pay_u32(our_ch);		/* our channel number */
 	pay_u32(0x100000);		/* initial window */
 	pay_u32(0x4000);		/* max packet */
 
@@ -695,6 +762,17 @@ cli_kex_done(void)
 		if (msg_service_request("ssh-connection"))
 			return test_fail("tx prep");
 		cli_state = ST_CLI_WRONG_SVC_ACCEPT;
+		break;
+
+	case SC_IGNORED_MSGS:
+		/*
+		 * RFC4253 11.2 - 11.4: these must be skipped whole, payload
+		 * and all, so the SERVICE_REQUEST after them is understood
+		 */
+		if (msg_ignore() || msg_debug() || msg_unimplemented() ||
+		    msg_service_request("ssh-userauth"))
+			return test_fail("tx prep");
+		cli_state = ST_CLI_IGNORED_SVC_ACCEPT;
 		break;
 
 	default:
@@ -889,8 +967,13 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		 * next string the server allocates (the exec command
 		 * below) used to orphan it
 		 */
+		/*
+		 * Two channels opened in one write: each confirmation must
+		 * carry its own channel's numbers, in order
+		 */
 		if (msg_userauth_genuine() || msg_userauth_genuine() ||
-		    msg_channel_open())
+		    msg_channel_open(0x5a5a1234) ||
+		    msg_channel_open(0x5a5a1235))
 			return test_fail("tx prep");
 		cli_state = ST_CLI_CH_CONFIRM;
 		return cli_send_next();
@@ -902,6 +985,16 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		if (pl_len < 8 || peek_u32(pl) != 0x5a5a1234)
 			return test_fail("bad CHANNEL_OPEN_CONFIRMATION");
 		server_ch = peek_u32(pl + 4);
+		cli_state = ST_CLI_CH_CONFIRM2;
+		return 0;
+
+	case ST_CLI_CH_CONFIRM2:
+		if (msg != SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+			return test_fail("expected 2nd CHANNEL_OPEN_CONFIRMATION");
+
+		if (pl_len < 8 || peek_u32(pl) != 0x5a5a1235 ||
+		    peek_u32(pl + 4) == server_ch)
+			return test_fail("bad 2nd CHANNEL_OPEN_CONFIRMATION");
 
 		/*
 		 * phase 7: a 1-byte exec command.  ops.exec refuses it, and
@@ -917,10 +1010,27 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		if (msg != SSH_MSG_CHANNEL_FAILURE)
 			return test_fail("expected CHANNEL_FAILURE");
 
-		/* all phases of this scenario completed, close and move on */
+		/*
+		 * phase 8: an encrypted, MACed packet with no padding that
+		 * holds a CHANNEL_OPEN only as far as its channel type.  The
+		 * three u32s that complete the message follow it unencrypted.
+		 * The server must close at the end of the packet, rather than
+		 * open a channel from bytes no MAC covers.
+		 */
+		paylen = 0;
+		pay_u8(SSH_MSG_CHANNEL_OPEN);
+		pay_cstr("session");
+		{
+			uint8_t rest[12];
 
-		cli_state = ST_CLI_DONE;
-		return 1;
+			poke_u32(rest, 0x5a5a1236);	/* our channel number */
+			poke_u32(rest + 4, 0x100000);	/* initial window */
+			poke_u32(rest + 8, 0x4000);	/* max packet */
+			if (pac_done_pad(0) || tx_raw(rest, sizeof(rest)))
+				return test_fail("tx prep");
+		}
+		cli_state = ST_CLI_EXPECT_CLOSE;
+		return cli_send_next();
 
 	case ST_CLI_EMPTY_SVC_ACCEPT:
 		/* the empty service name completed as a string */
@@ -947,6 +1057,13 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		cli_state = ST_CLI_EXPECT_CLOSE;
 		return cli_send_next();
 
+	case ST_CLI_IGNORED_SVC_ACCEPT:
+		if (msg != SSH_MSG_SERVICE_ACCEPT)
+			return test_fail("expected SERVICE_ACCEPT (ignored msgs)");
+
+		cli_state = ST_CLI_DONE;
+		return 1;
+
 	default:
 		return test_fail("unexpected message");
 	}
@@ -962,6 +1079,7 @@ static const enum cli_state scenario_first_state[] = {
 	[SC_PREKEX_SERVICE]	= ST_CLI_EXPECT_CLOSE,
 	[SC_PREKEX_USERAUTH]	= ST_CLI_EXPECT_CLOSE,
 	[SC_USERAUTH_WRONG_SVC]	= ST_CLI_KEX_KEXINIT,
+	[SC_IGNORED_MSGS]	= ST_CLI_KEX_KEXINIT,
 };
 
 /*
@@ -977,6 +1095,7 @@ cli_first_msgs(void)
 	case SC_USERAUTH:
 	case SC_DISCONNECT_EMPTY:
 	case SC_USERAUTH_WRONG_SVC:
+	case SC_IGNORED_MSGS:
 		/* these scenarios start once the key exchange completes */
 		return msg_kexinit();
 
@@ -1165,6 +1284,7 @@ cli_closed(void)
 		case SC_KEXINIT_REPEAT:
 		case SC_PREKEX_SERVICE:
 		case SC_PREKEX_USERAUTH:
+		case SC_USERAUTH:
 		case SC_USERAUTH_WRONG_SVC:
 			if (disc_count) {
 				test_fail("unexpected disconnect_reason");

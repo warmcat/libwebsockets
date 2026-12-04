@@ -1,8 +1,9 @@
 # lws-api-test-sshd-userauth
 
 Fences the F-056 security fixes in the sshd plugin's USERAUTH handling,
-the G-284 / G-285 fixes in its pre-auth transport parser, and G-286: the
-services run only on the transport the key exchange sets up.
+the G-284 / G-285 fixes in its pre-auth transport parser, G-286: the
+services run only on the transport the key exchange sets up, and that each
+message is parsed from exactly one packet.
 
 Both the public key blob and the signature blob sent with a
 `SSH_MSG_USERAUTH_REQUEST` are walked with attacker-chosen inner lengths;
@@ -34,19 +35,27 @@ signature over the exchange hash, and drives the USERAUTH states over
    channel is opened, two more genuinely signed requests are sent after
    the success: they are silently ignored (RFC4252 5.1), and must not leak
    their signature allocations (G-303, LSan reports them otherwise).
+   The session channel is opened together with a second one in the same
+   write, and each `CHANNEL_OPEN_CONFIRMATION` must carry its own
+   channel's numbers.
+4. finally, an encrypted `CHANNEL_OPEN` in a packet with no padding that
+   ends right after the channel type, followed by the three `uint32`s that
+   complete the message, unencrypted: the server must close the connection
+   at the end of that packet, rather than open a channel from bytes no MAC
+   covers.
 
 Three further scenarios, each on a fresh connection, fence the pre-auth
 transport parser:
 
-4. a second `KEXINIT` while the first key exchange is in progress: the
+5. a second `KEXINIT` while the first key exchange is in progress: the
    server must close the connection, rather than orphan its copy of the
    first one (RFC4253 7.1); that a single `KEXINIT` is accepted is shown by
    the scenarios that complete a key exchange,
-5. a `DISCONNECT` with a 1000-byte description and language tag `"en"`,
+6. a `DISCONNECT` with a 1000-byte description and language tag `"en"`,
    followed by an `IGNORE` in the same write: the `disconnect_reason` op
    must be called exactly once with both strings intact, and the server
    must close the connection without acting on the packet that follows,
-6. after the key exchange, a `SERVICE_REQUEST` for an empty service name
+7. after the key exchange, a `SERVICE_REQUEST` for an empty service name
    must be accepted (an empty string completes, rather than swallowing the
    following bytes), then a `DISCONNECT` with empty description and
    language tag must reach the op once and close the connection.
@@ -54,11 +63,17 @@ transport parser:
 And three more fence G-286, each of which must close the connection
 without any reply:
 
-7. a `SERVICE_REQUEST` for `ssh-userauth` before any key exchange,
-8. a `USERAUTH_REQUEST` before any key exchange (it used to be judged in
+8. a `SERVICE_REQUEST` for `ssh-userauth` before any key exchange,
+9. a `USERAUTH_REQUEST` before any key exchange (it used to be judged in
    plaintext, its signature made over an all-zero session id),
-9. after the key exchange, a `USERAUTH_REQUEST` following an accepted
+10. after the key exchange, a `USERAUTH_REQUEST` following an accepted
    `SERVICE_REQUEST` for a service other than `ssh-userauth`.
+
+And one more checks messages with nothing to act on are skipped whole:
+
+11. after the key exchange, `IGNORE`, `DEBUG` and `UNIMPLEMENTED`, then a
+    `SERVICE_REQUEST`, all in one write: the `SERVICE_ACCEPT` must come
+    back (their payloads used to be read as further message ids).
 
 The test exits 0 if all the expectations held.
 
