@@ -265,6 +265,47 @@ LWS_VISIBLE LWS_EXTERN int
 lws_sa46_on_net(const lws_sockaddr46 *sa46a, const lws_sockaddr46 *sa46_net,
 			int net_len);
 
+/**
+ * lws_sa46_scope_t - how far an address reaches, narrowest first
+ *
+ * The values are ordered, so a scope can be compared with another: a scope
+ * less than another's is narrower.
+ */
+typedef enum {
+	LWS_SA46_SCOPE_UNUSABLE,
+	/**< never a unicast peer's: unspecified, multicast, broadcast,
+	 * reserved, documentation, discard, or not IPv4 / IPv6 at all */
+	LWS_SA46_SCOPE_LOOPBACK,
+	/**< this host: 127/8, ::1 */
+	LWS_SA46_SCOPE_LINK_LOCAL,
+	/**< this link: 169.254/16, fe80::/10 */
+	LWS_SA46_SCOPE_PRIVATE,
+	/**< a private network: RFC 1918, RFC 6598 shared (CGNAT) space,
+	 * benchmarking (198.18/15, 2001:2::/48), ULA fc00::/7, deprecated
+	 * site-local fec0::/10, local-use NAT64 64:ff9b:1::/48 */
+	LWS_SA46_SCOPE_GLOBAL,
+	/**< anything else that the IANA special-purpose registries leave as
+	 * global unicast */
+} lws_sa46_scope_t;
+
+/**
+ * lws_sa46_scope() - how far an address reaches
+ *
+ * \param sa46: the address, AF_INET or AF_INET6
+ *
+ * Classifies the address by the IANA IPv4 and IPv6 special-purpose address
+ * registries.  An IPv6 address that carries an IPv4 one, IPv4-mapped
+ * (::ffff:0:0/96), NAT64 (64:ff9b::/96) or 6to4 (2002::/16), has the scope
+ * of the IPv4 address it carries, since that is where it leads.  IPv6 outside
+ * 2000::/3 and the ranges above is not assigned for unicast, and is unusable.
+ *
+ * Use it before sending anything to an address somebody else chose, eg, a
+ * peer's ICE candidate or a server's preferred_address: a global peer has no
+ * business directing us at our own host or network.
+ */
+LWS_VISIBLE LWS_EXTERN lws_sa46_scope_t
+lws_sa46_scope(const lws_sockaddr46 *sa46);
+
 /*
  * lws_parse_numeric_address() - converts numeric ipv4 or ipv6 to byte address
  *
