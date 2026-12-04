@@ -394,7 +394,8 @@ static const char *schema_init =
 	"  user_code VARCHAR,"
 	"  uid INTEGER,"
 	"  expires INTEGER,"
-	"  status INTEGER"
+	"  status INTEGER,"
+	"  host VARCHAR"
 	");"
 	"CREATE TABLE IF NOT EXISTS devices ("
 	"  device_id VARCHAR PRIMARY KEY,"
@@ -2580,11 +2581,37 @@ generate_user_code(struct lws_context *cx, char *out)
 	out[9] = '\0';
 }
 
+/* device codes waiting to be approved, for everyone, and for one host */
+#define AUTH_SERVER_MAX_DEVICE_CODES		1024
+#define AUTH_SERVER_MAX_DEVICE_CODES_PER_HOST	4
+
+static int
+auth_device_codes_pending(struct per_vhost_data__auth_server *vhd,
+			  const char *host)
+{
+	sqlite3_stmt *stmt;
+	int pending = 0;
+
+	if (sqlite3_prepare_v2(vhd->db, host ?
+			"SELECT COUNT(*) FROM device_codes WHERE host = ?" :
+			"SELECT COUNT(*) FROM device_codes",
+			       -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	if (host)
+		sqlite3_bind_text(stmt, 1, host, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		pending = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	return pending;
+}
+
 static int
 lws_auth_api_device_auth(struct lws *wsi, struct per_vhost_data__auth_server *vhd,
 			 struct per_session_data__auth_server *pss)
 {
-	char pl[1024 + LWS_PRE];
+	char pl[1024 + LWS_PRE], host[AUTH_HOST_KEY_LEN];
 	int len;
 	char device_code[65];
 	char user_code[16];
@@ -2592,7 +2619,7 @@ lws_auth_api_device_auth(struct lws *wsi, struct per_vhost_data__auth_server *vh
 	sqlite3_stmt *stmt;
 	uint64_t now = (uint64_t)time(NULL);
 	uint64_t expires = now + (15 * 60); /* 15 minutes to pair */
-	int pending = 0;
+	int pending;
 
 	/*
 	 * This endpoint is a bare unauthenticated POST -- no session, no CSRF
@@ -2602,6 +2629,11 @@ lws_auth_api_device_auth(struct lws *wsi, struct per_vhost_data__auth_server *vh
 	 * table every device_token poll scans.  Reap what has expired, then
 	 * refuse to mint more than a sane number of simultaneously pending
 	 * codes: a real deployment has a handful in flight at a time.
+	 *
+	 * Each host, an IPv4 address or IPv6 /64 (see auth_host_key()), only
+	 * gets a small share of those, or one client asking over and over
+	 * would hold all of them for their 15 minutes, and nobody else could
+	 * pair a device.
 	 */
 	if (sqlite3_prepare_v2(vhd->db, "DELETE FROM device_codes WHERE "
 			       "expires <= ?", -1, &stmt, NULL) == SQLITE_OK) {
@@ -2610,14 +2642,20 @@ lws_auth_api_device_auth(struct lws *wsi, struct per_vhost_data__auth_server *vh
 		sqlite3_finalize(stmt);
 	}
 
-	if (sqlite3_prepare_v2(vhd->db, "SELECT COUNT(*) FROM device_codes",
-			       -1, &stmt, NULL) == SQLITE_OK) {
-		if (sqlite3_step(stmt) == SQLITE_ROW)
-			pending = sqlite3_column_int(stmt, 0);
-		sqlite3_finalize(stmt);
+	auth_host_key(pss->client_addr, host, sizeof(host));
+
+	pending = auth_device_codes_pending(vhd, host);
+	if (pending >= AUTH_SERVER_MAX_DEVICE_CODES_PER_HOST) {
+		lwsl_wsi_notice(wsi, "%s: %s already has %d device codes "
+				"pending, refusing", __func__, host, pending);
+		pss->http_response_code = HTTP_STATUS_SERVICE_UNAVAILABLE;
+		len = lws_snprintf(pl + LWS_PRE, sizeof(pl) - LWS_PRE,
+				   "{\"error\":\"slow_down\"}");
+		goto send;
 	}
 
-	if (pending >= 1024) {
+	pending = auth_device_codes_pending(vhd, NULL);
+	if (pending >= AUTH_SERVER_MAX_DEVICE_CODES) {
 		lwsl_wsi_warn(wsi, "%s: %d device codes already pending, "
 			      "refusing", __func__, pending);
 		pss->http_response_code = HTTP_STATUS_SERVICE_UNAVAILABLE;
@@ -2630,10 +2668,11 @@ lws_auth_api_device_auth(struct lws *wsi, struct per_vhost_data__auth_server *vh
 	lws_hex_from_byte_array(rnd, 32, device_code, 65);
 	generate_user_code(vhd->context, user_code);
 
-	if (sqlite3_prepare_v2(vhd->db, "INSERT INTO device_codes (device_code, user_code, uid, expires, status) VALUES (?, ?, 0, ?, 0)", -1, &stmt, NULL) == SQLITE_OK) {
+	if (sqlite3_prepare_v2(vhd->db, "INSERT INTO device_codes (device_code, user_code, uid, expires, status, host) VALUES (?, ?, 0, ?, 0, ?)", -1, &stmt, NULL) == SQLITE_OK) {
 		sqlite3_bind_text(stmt, 1, device_code, -1, SQLITE_STATIC);
 		sqlite3_bind_text(stmt, 2, user_code, -1, SQLITE_STATIC);
 		sqlite3_bind_int64(stmt, 3, (sqlite_int64)expires);
+		sqlite3_bind_text(stmt, 4, host, -1, SQLITE_STATIC);
 		sqlite3_step(stmt);
 		sqlite3_finalize(stmt);
 	}
@@ -4807,6 +4846,8 @@ callback_auth_server(struct lws *wsi, enum lws_callback_reasons reason,
 		 * older schema (harmless failure when they already exist) */
 		sqlite3_exec(vhd->db, "ALTER TABLE users ADD COLUMN session_epoch INTEGER DEFAULT 0;", NULL, NULL, NULL);
 		sqlite3_exec(vhd->db, "ALTER TABLE users ADD COLUMN totp_last INTEGER DEFAULT 0;", NULL, NULL, NULL);
+		/* ... and who asked for a device code, see device_auth */
+		sqlite3_exec(vhd->db, "ALTER TABLE device_codes ADD COLUMN host VARCHAR;", NULL, NULL, NULL);
 
 #if !defined(WIN32)
 		{
