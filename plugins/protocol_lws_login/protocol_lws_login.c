@@ -24,7 +24,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "../lws-auth-feed.h"
+#include "../lws-auth-feed-client.h"
 #include "../lws-auth-redirect.h"
 
 #define LWS_AUTH_MAX_COOKIE_LEN LWS_SSO_MAX_COOKIE
@@ -35,42 +35,7 @@ struct login_whitelist {
 	int                     net_len;
 };
 
-#define LWS_LOGIN_FEED_MAGIC	0x6c466565u
-/* a snapshot bigger than this is not one we will hold */
-#define LWS_LOGIN_FEED_MAX	(16u * 1024u * 1024u)
-
 struct vhd_login;
-
-/* our subscription to the auth server's lws-auth-feed */
-struct lws_login_feed {
-	uint32_t		magic; /* tells its wsi from the side channel's */
-	struct vhd_login	*vhd;
-	struct lws		*wsi;
-	lws_sorted_usec_list_t	sul;
-	uint16_t		retry_count;
-	char			secret[LWS_AUTH_FEED_SECRET_MAX + 1];
-
-	/* the snapshot arriving */
-	struct lejp_ctx		ctx;
-	lws_struct_args_t	args;
-	size_t			rx;
-	char			parsing;
-
-	/* the newest snapshot that arrived whole, and its indexes */
-	struct lwsac		*ac;
-	lws_auth_feed_t		*snap;
-	lws_auth_feed_user_t	**users;	/* by uid */
-	lws_auth_feed_grant_t	**grants;	/* by uid */
-	lws_auth_feed_device_t	**devices;	/* by did */
-	size_t			n_users;
-	size_t			n_grants;
-	size_t			n_devices;
-
-	lws_usec_t		down_since;	/* 0 while the link is up;
-						 * vhd->lock */
-	unsigned int		grace_secs;
-	char			fail_closed;
-};
 
 /*
  * A key tokens are verified with.  The auth feed may replace the current one
@@ -148,12 +113,9 @@ struct vhd_login {
 	unsigned int		renewals_max;
 	unsigned int		renewals_max_per_host;
 
-	struct lws_login_feed	feed;
+	/* our subscription to the auth server's lws-auth-feed */
+	lws_auth_feed_client_t	feed;
 };
-
-static int
-lws_login_feed_callback(struct lws_login_feed *f, struct lws *wsi,
-			enum lws_callback_reasons reason, void *in, size_t len);
 
 struct pss_login {
 	struct lws_jwt_auth     *ja;
@@ -1550,12 +1512,11 @@ callback_lws_login_client(struct lws *wsi, enum lws_callback_reasons reason,
 			  void *user, void *in, size_t len)
 {
 	struct pending_login_refresh *ps = (struct pending_login_refresh *)lws_wsi_user(wsi);
-	struct lws_login_feed *f = (struct lws_login_feed *)
-					lws_get_opaque_user_data(wsi);
+	lws_auth_feed_client_t *f = lws_auth_feed_client_from_wsi(wsi);
 
 	/* only the auth feed's link has opaque user data */
-	if (f && f->magic == LWS_LOGIN_FEED_MAGIC)
-		return lws_login_feed_callback(f, wsi, reason, in, len);
+	if (f)
+		return lws_auth_feed_client_callback(f, wsi, reason, in, len);
 
 	switch (reason) {
 	case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
@@ -1985,414 +1946,34 @@ lws_login_jwt_expired(struct lws *wsi, struct lws_jwt_auth **pja)
  * callback_lws_login_client()).
  */
 
-static const uint32_t lws_login_feed_backoff_ms[] = {
-	1000, 2000, 5000, 10000, 30000
-};
-
-static const lws_retry_bo_t lws_login_feed_retry = {
-	.retry_ms_table			= lws_login_feed_backoff_ms,
-	.retry_ms_table_count		= LWS_ARRAY_SIZE(lws_login_feed_backoff_ms),
-	.conceal_count			= LWS_RETRY_CONCEAL_ALWAYS,
-	/* the link is quiet until something changes: ping it */
-	.secs_since_valid_ping		= 30,
-	.secs_since_valid_hangup	= 45,
-	.jitter_percent			= 20,
-};
-
-static void
-lws_login_feed_connect(lws_sorted_usec_list_t *sul);
-
-static void
-lws_login_feed_abandon_rx(struct lws_login_feed *f)
-{
-	if (f->parsing)
-		lejp_destruct(&f->ctx);
-	f->parsing = 0;
-	lwsac_free(&f->args.ac);
-}
-
-static void
-lws_login_feed_lost(struct lws_login_feed *f, const char *why)
-{
-	lws_login_feed_abandon_rx(f);
-	f->wsi = NULL;
-
-	/* we are going too, there's nothing to reconnect for */
-	if (lws_context_is_being_destroyed(f->vhd->context))
-		return;
-
-	lws_pthread_mutex_lock(&f->vhd->lock); /* ++++++++++++++++++++++ vhd */
-	if (!f->down_since)
-		f->down_since = lws_now_usecs();
-	lws_pthread_mutex_unlock(&f->vhd->lock); /* -------------------- vhd */
-
-	lwsl_vhost_warn(f->vhd->vhost, "auth feed from %s: %s, %s", f->vhd->auth_api_url, why,
-			f->snap ? "judging tokens by the last snapshot until "
-				  "it is back" :
-			(f->fail_closed ? "no snapshot yet, refusing every "
-					  "session" :
-					  "no snapshot yet, tokens are only "
-					  "checked for signature and expiry"));
-
-	lws_retry_sul_schedule(f->vhd->context, 0, &f->sul,
-			       &lws_login_feed_retry, lws_login_feed_connect,
-			       &f->retry_count);
-}
-
-static void
-lws_login_feed_connect(lws_sorted_usec_list_t *sul)
-{
-	struct lws_login_feed *f = lws_container_of(sul, struct lws_login_feed,
-						    sul);
-	struct vhd_login *vhd = f->vhd;
-	struct lws_client_connect_info i;
-	lws_parse_uri_t *puri;
-
-	puri = lws_parse_uri_create(vhd->auth_api_url);
-	if (!puri || !puri->host[0] || !puri->port) {
-		/* this can't change without a restart */
-		lwsl_vhost_err(vhd->vhost, "auth-api-url '%s' is not an "
-			       "absolute http(s) URL: the auth feed can't be "
-			       "reached", vhd->auth_api_url);
-		lws_parse_uri_destroy(&puri);
-		return;
-	}
-
-	memset(&i, 0, sizeof(i));
-	i.context		= vhd->context;
-	i.vhost			= vhd->vhost;
-	i.address		= puri->host;
-	i.port			= puri->port;
-	i.ssl_connection	= !strcmp(puri->scheme, "http") ? 0 :
-								LCCSCF_USE_SSL;
-	i.path			= "/";
-	i.host			= i.address;
-	i.origin		= i.address;
-	i.protocol		= LWS_AUTH_FEED_PROTOCOL;
-	/* a ws upgrade, which is h1 */
-	i.alpn			= "http/1.1";
-	i.local_protocol_name	= "lws_login_client";
-	i.retry_and_idle_policy	= &lws_login_feed_retry;
-	i.opaque_user_data	= f;
-	i.pwsi			= &f->wsi;
-
-	if (!lws_client_connect_via_info(&i))
-		lws_login_feed_lost(f, "unable to start connecting");
-
-	lws_parse_uri_destroy(&puri);
-}
-
-static int
-lws_login_feed_cmp_user(const void *a, const void *b)
-{
-	const lws_auth_feed_user_t *u1 = *(const lws_auth_feed_user_t **)a,
-				   *u2 = *(const lws_auth_feed_user_t **)b;
-
-	return u1->uid < u2->uid ? -1 : u1->uid > u2->uid;
-}
-
-static int
-lws_login_feed_cmp_grant(const void *a, const void *b)
-{
-	const lws_auth_feed_grant_t *g1 = *(const lws_auth_feed_grant_t **)a,
-				    *g2 = *(const lws_auth_feed_grant_t **)b;
-
-	return g1->uid < g2->uid ? -1 : g1->uid > g2->uid;
-}
-
-static int
-lws_login_feed_cmp_device(const void *a, const void *b)
-{
-	const lws_auth_feed_device_t *d1 = *(const lws_auth_feed_device_t **)a,
-				     *d2 = *(const lws_auth_feed_device_t **)b;
-
-	return strcmp(d1->did, d2->did);
-}
-
 /*
- * An array of pointers to the n members of list owner o, sorted by cmp,
- * allocated in ac.  NULL if it could not be allocated.
- */
-static void *
-lws_login_feed_index(struct lwsac **ac, lws_dll2_owner_t *o, size_t ofs,
-		     size_t *n, int (*cmp)(const void *, const void *))
-{
-	void **arr;
-	size_t m = 0;
-
-	*n = (size_t)lws_dll2_count(o);
-	arr = lwsac_use_zero(ac, (*n + 1) * sizeof(void *), 4096);
-	if (!arr)
-		return NULL;
-
-	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(o)) {
-		arr[m++] = (uint8_t *)d - ofs;
-	} lws_end_foreach_dll(d);
-
-	qsort(arr, *n, sizeof(void *), cmp);
-
-	return arr;
-}
-
-/*
- * The snapshot that has just arrived whole replaces the one we had.  Returns
- * 0 if it was adopted.
+ * The auth feed's adopt hook: the key tokens are signed with, from the
+ * snapshot that is about to be adopted, unless jwt-jwk pinned one: then the
+ * auth server can't change it by telling us another
  */
 static int
-lws_login_feed_adopt(struct lws_login_feed *f)
+lws_login_feed_adopt(void *priv, const lws_auth_feed_t *s)
 {
-	struct vhd_login *vhd = f->vhd;
-	lws_auth_feed_t *s = (lws_auth_feed_t *)f->args.dest;
-	struct lws_login_key *k = NULL;
-	lws_auth_feed_device_t **devices;
-	struct lwsac *old;
-	lws_auth_feed_grant_t **grants;
-	lws_auth_feed_user_t **users;
-	size_t nu, ng, nd;
+	struct vhd_login *vhd = (struct vhd_login *)priv;
+	struct lws_login_key *k;
 
-	users = lws_login_feed_index(&f->args.ac, &s->users,
-				     offsetof(lws_auth_feed_user_t, list), &nu,
-				     lws_login_feed_cmp_user);
-	grants = lws_login_feed_index(&f->args.ac, &s->grants,
-				      offsetof(lws_auth_feed_grant_t, list),
-				      &ng, lws_login_feed_cmp_grant);
-	devices = lws_login_feed_index(&f->args.ac, &s->devices,
-				       offsetof(lws_auth_feed_device_t, list),
-				       &nd, lws_login_feed_cmp_device);
-	if (!users || !grants || !devices)
-		return 1;
-
-	/*
-	 * The key tokens are signed with, unless jwt-jwk pinned one: then the
-	 * auth server can't change it by telling us another
-	 */
-	if (!vhd->jwk_pinned && s->jwk) {
-		k = calloc(1, sizeof(*k));
-		if (!k)
-			return 1;
-		if (lws_jwk_import(&k->jwk, NULL, NULL, s->jwk,
-				   strlen(s->jwk)) ||
-		    (k->jwk.private_key &&
-		     lws_login_jwk_drop_private(&k->jwk))) {
-			lws_jwk_destroy(&k->jwk);
-			free(k);
-			lwsl_vhost_err(vhd->vhost, "auth feed snapshot has an "
-				       "unusable jwk");
-			return 1;
-		}
-		lws_login_key_set(vhd, k);
-	}
-
-	/*
-	 * Other threads judge tokens by the snapshot holding the lock, so
-	 * the old one is theirs no longer once it is replaced under it
-	 */
-	lws_pthread_mutex_lock(&vhd->lock); /* +++++++++++++++++++++++++ vhd */
-	old		= f->ac;
-	f->ac		= f->args.ac;
-	f->snap		= s;
-	f->users	= users;
-	f->grants	= grants;
-	f->devices	= devices;
-	f->n_users	= nu;
-	f->n_grants	= ng;
-	f->n_devices	= nd;
-	lws_pthread_mutex_unlock(&vhd->lock); /* ----------------------- vhd */
-
-	f->args.ac	= NULL;
-	lwsac_free(&old);
-
-	lwsl_vhost_notice(vhd->vhost, "auth feed snapshot: %u accounts, %u "
-			  "grants, %u devices", (unsigned int)nu,
-			  (unsigned int)ng, (unsigned int)nd);
-
-	return 0;
-}
-
-static int
-lws_login_feed_rx(struct lws_login_feed *f, struct lws *wsi, const void *in,
-		  size_t len)
-{
-	int m;
-
-	if (lws_is_first_fragment(wsi)) {
-		lws_login_feed_abandon_rx(f);
-		memset(&f->args, 0, sizeof(f->args));
-		f->args.map_st[0]		= lsm_auth_feed_schema;
-		f->args.map_entries_st[0]	= LWS_ARRAY_SIZE(
-							lsm_auth_feed_schema);
-		f->args.ac_block_size		= 4096;
-		lws_struct_json_init_parse(&f->ctx, NULL, &f->args);
-		f->parsing	= 1;
-		f->rx		= 0;
-	}
-
-	if (!f->parsing)
-		return -1;
-
-	f->rx += len;
-	if (f->rx > LWS_LOGIN_FEED_MAX) {
-		lwsl_vhost_err(f->vhd->vhost, "auth feed snapshot is larger "
-			       "than %u bytes", LWS_LOGIN_FEED_MAX);
-		return -1;
-	}
-
-	m = lejp_parse(&f->ctx, (const uint8_t *)in, (int)len);
-	if (m < 0 && m != LEJP_CONTINUE) {
-		lwsl_vhost_err(f->vhd->vhost, "auth feed snapshot unparseable: "
-			       "%s", lejp_error_to_string(m));
-		return -1;
-	}
-
-	if (!lws_is_final_fragment(wsi))
+	if (vhd->jwk_pinned || !s->jwk)
 		return 0;
 
-	if (m < 0 || !f->args.dest) {
-		lwsl_vhost_err(f->vhd->vhost, "auth feed snapshot incomplete");
-		return -1;
+	k = calloc(1, sizeof(*k));
+	if (!k)
+		return 1;
+	if (lws_jwk_import(&k->jwk, NULL, NULL, s->jwk, strlen(s->jwk)) ||
+	    (k->jwk.private_key && lws_login_jwk_drop_private(&k->jwk))) {
+		lws_jwk_destroy(&k->jwk);
+		free(k);
+		lwsl_vhost_err(vhd->vhost, "auth feed snapshot has an unusable "
+			       "jwk");
+		return 1;
 	}
-
-	lejp_destruct(&f->ctx);
-	f->parsing = 0;
-
-	if (lws_login_feed_adopt(f)) {
-		lwsac_free(&f->args.ac);
-		return -1;
-	}
+	lws_login_key_set(vhd, k);
 
 	return 0;
-}
-
-static int
-lws_login_feed_callback(struct lws_login_feed *f, struct lws *wsi,
-			enum lws_callback_reasons reason, void *in, size_t len)
-{
-	switch (reason) {
-	case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
-		unsigned char **p = (unsigned char **)in, *end = (*p) + len;
-		char auth[8 + LWS_AUTH_FEED_SECRET_MAX + 1];
-		int n;
-
-		n = lws_snprintf(auth, sizeof(auth), "Bearer %s", f->secret);
-		n = lws_add_http_header_by_token(wsi,
-				WSI_TOKEN_HTTP_AUTHORIZATION,
-				(unsigned char *)auth, n, p, end);
-		lws_explicit_bzero(auth, sizeof(auth));
-
-		return n ? -1 : 0;
-	}
-
-	case LWS_CALLBACK_CLIENT_ESTABLISHED:
-		lwsl_vhost_notice(f->vhd->vhost, "auth feed from %s connected",
-				  f->vhd->auth_api_url);
-		f->retry_count	= 0;
-		lws_pthread_mutex_lock(&f->vhd->lock); /* ++++++++++++++ vhd */
-		f->down_since	= 0;
-		lws_pthread_mutex_unlock(&f->vhd->lock); /* ------------ vhd */
-		break;
-
-	case LWS_CALLBACK_CLIENT_RECEIVE:
-		if (lws_login_feed_rx(f, wsi, in, len)) {
-			lws_login_feed_abandon_rx(f);
-			return -1;
-		}
-		break;
-
-	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
-		lws_login_feed_lost(f, in ? (const char *)in :
-					    "connection failed");
-		break;
-
-	case LWS_CALLBACK_CLIENT_CLOSED:
-		lws_login_feed_lost(f, "link closed");
-		break;
-
-	default:
-		break;
-	}
-
-	return 0;
-}
-
-/*
- * The snapshot we may judge tokens by, or NULL.  With auth-feed-fail-closed,
- * one older than auth-feed-grace-secs, ie, with the link down for longer
- * than that, doesn't count; otherwise the last one does however old, since
- * it still knows every revocation up to when the link went down.  Call
- * holding vhd->lock, which the snapshot is only good for the while of.
- */
-static const lws_auth_feed_t *
-__lws_login_feed_current(struct vhd_login *vhd)
-{
-	struct lws_login_feed *f = &vhd->feed;
-
-	if (!f->snap)
-		return NULL;
-
-	if (f->fail_closed && f->down_since &&
-	    lws_now_usecs() - f->down_since >
-			(lws_usec_t)f->grace_secs * LWS_US_PER_SEC)
-		return NULL;
-
-	return f->snap;
-}
-
-static const lws_auth_feed_user_t *
-lws_login_feed_user(struct lws_login_feed *f, uint64_t uid)
-{
-	size_t lo = 0, hi = f->n_users;
-
-	while (lo < hi) {
-		size_t mid = lo + ((hi - lo) / 2);
-
-		if (f->users[mid]->uid == uid)
-			return f->users[mid];
-		if (f->users[mid]->uid < uid)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-
-	return NULL;
-}
-
-/* the index of the first of uid's grants, or n_grants if it has none */
-static size_t
-lws_login_feed_grants(struct lws_login_feed *f, uint64_t uid)
-{
-	size_t lo = 0, hi = f->n_grants;
-
-	while (lo < hi) {
-		size_t mid = lo + ((hi - lo) / 2);
-
-		if (f->grants[mid]->uid < uid)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-
-	return lo < f->n_grants && f->grants[lo]->uid == uid ? lo :
-							       f->n_grants;
-}
-
-static const lws_auth_feed_device_t *
-lws_login_feed_device(struct lws_login_feed *f, const char *did)
-{
-	size_t lo = 0, hi = f->n_devices;
-
-	while (lo < hi) {
-		size_t mid = lo + ((hi - lo) / 2);
-		int c = strcmp(f->devices[mid]->did, did);
-
-		if (!c)
-			return f->devices[mid];
-		if (c < 0)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-
-	return NULL;
 }
 
 /*
@@ -2413,17 +1994,17 @@ lws_login_feed_device(struct lws_login_feed *f, const char *did)
  *
  * With no auth-feed-secret, there is no feed and only the signature and exp
  * vouch for the token.  With one but no snapshot to judge by (see
- * __lws_login_feed_current()), the same goes, unless auth-feed-fail-closed
+ * __lws_auth_feed_client_current()), the same goes, unless auth-feed-fail-closed
  * says to refuse every token instead.
  *
  * lws_login_jwt_stale_why() returns why the token is stale, or NULL if it is
  * still good, judging it holding vhd->lock; lws_login_jwt_stale() returns 1 (and destroys *pja, NULLing it)
  * when the token is stale.
  */
+/* call holding the feed's lock */
 static const char *
-__lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
+__lws_login_feed_stale_why(lws_auth_feed_client_t *f, struct lws_jwt_auth *ja)
 {
-	struct lws_login_feed *f = &vhd->feed;
 	const lws_auth_feed_device_t *dev;
 	const lws_auth_feed_user_t *u;
 	size_t n, count = 0;
@@ -2432,14 +2013,11 @@ __lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 
 	uid = lws_jwt_auth_get_uid(ja);
 
-	if (!f->secret[0])
-		return NULL;
-
-	if (!__lws_login_feed_current(vhd))
+	if (!__lws_auth_feed_client_current(f))
 		return f->fail_closed ? "no current auth feed snapshot, and "
 					"auth-feed-fail-closed" : NULL;
 
-	u = lws_login_feed_user(f, uid);
+	u = __lws_auth_feed_client_user(f, uid);
 	if (!u)
 		return "user is gone";
 	if (u->sec != lws_jwt_auth_get_sec(ja))
@@ -2447,13 +2025,13 @@ __lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 
 	did = lws_jwt_auth_get_did(ja);
 	if (did && did[0]) {
-		dev = lws_login_feed_device(f, did);
+		dev = __lws_auth_feed_client_device(f, did);
 		if (!dev || dev->uid != uid)
 			return "device revoked";
 	}
 
 	/* the token must carry exactly the grants the records hold now */
-	for (n = lws_login_feed_grants(f, uid);
+	for (n = __lws_auth_feed_client_grants(f, uid);
 	     n < f->n_grants && f->grants[n]->uid == uid; n++) {
 		if (!f->grants[n]->svc ||
 		    lws_jwt_auth_query_grant(ja, f->grants[n]->svc) !=
@@ -2466,6 +2044,22 @@ __lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
 		return "grants changed";
 
 	return NULL;
+}
+
+static const char *
+__lws_login_jwt_stale_why(struct vhd_login *vhd, struct lws_jwt_auth *ja)
+{
+	lws_auth_feed_client_t *f = &vhd->feed;
+	const char *why;
+
+	if (!lws_auth_feed_client_enabled(f))
+		return NULL;
+
+	lws_auth_feed_client_lock(f); /* +++++++++++++++++++++++++++++ feed */
+	why = __lws_login_feed_stale_why(f, ja);
+	lws_auth_feed_client_unlock(f); /* --------------------------- feed */
+
+	return why;
 }
 
 /* the snapshot is judged by holding vhd->lock, the reason is a constant */
@@ -2599,21 +2193,29 @@ lws_login_target_sane(const char *t)
 static int
 __auth_verify_redirect_uri(struct vhd_login *vhd, const char *redirect_uri)
 {
-	const lws_auth_feed_t *snap = __lws_login_feed_current(vhd);
+	lws_auth_feed_client_t *f = &vhd->feed;
+	const lws_auth_feed_t *snap;
+	int valid = 0;
 
-	if (!snap)
-		return 0;
+	lws_auth_feed_client_lock(f); /* +++++++++++++++++++++++++++++ feed */
+	snap = __lws_auth_feed_client_current(f);
 
 	/* judged as the auth server judges it, see ../lws-auth-redirect.h */
 
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			      lws_dll2_get_head(&snap->ruris)) {
-		if (lws_auth_redirect_uri_ok(redirect_uri, lws_container_of(d,
-					lws_auth_feed_ruris_t, list)->uris))
-			return 1;
-	} lws_end_foreach_dll(d);
+	if (snap)
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				      lws_dll2_get_head(&snap->ruris)) {
+			if (lws_auth_redirect_uri_ok(redirect_uri,
+					lws_container_of(d,
+						lws_auth_feed_ruris_t,
+						list)->uris)) {
+				valid = 1;
+				break;
+			}
+		} lws_end_foreach_dll(d);
+	lws_auth_feed_client_unlock(f); /* --------------------------- feed */
 
-	return 0;
+	return valid;
 }
 
 static int
@@ -3038,22 +2640,14 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 		 * The auth feed, if we have the secret to subscribe with:
 		 * without it nothing tells us about revocations
 		 */
-		vhd->feed.magic		= LWS_LOGIN_FEED_MAGIC;
-		vhd->feed.vhd		= vhd;
-		vhd->feed.grace_secs	= 300;
-		if (!lws_pvo_get_str(in, "auth-feed-secret", &cp) &&
-		    lws_auth_feed_secret_load(cp, vhd->feed.secret,
-					      sizeof(vhd->feed.secret))) {
-			lwsl_err("%s: auth-feed-secret must be %d to %d "
-				 "printable characters, or a file holding "
-				 "them\n", __func__, LWS_AUTH_FEED_SECRET_MIN,
-				 LWS_AUTH_FEED_SECRET_MAX);
+		lws_auth_feed_client_init(&vhd->feed, vhd->context,
+					  vhd->vhost, vhd->auth_api_url,
+					  "lws_login_client");
+		vhd->feed.adopt		= lws_login_feed_adopt;
+		vhd->feed.priv		= vhd;
+		if (lws_auth_feed_client_pvos(&vhd->feed,
+				(const struct lws_protocol_vhost_options *)in))
 			return -1;
-		}
-		if (!lws_pvo_get_str(in, "auth-feed-fail-closed", &cp))
-			vhd->feed.fail_closed = (char)!!atoi(cp);
-		if (!lws_pvo_get_str(in, "auth-feed-grace-secs", &cp))
-			vhd->feed.grace_secs = (unsigned int)atoi(cp);
 
 		/*
 		 * The key tokens are signed with: pinned by jwt-jwk, or else
@@ -3062,7 +2656,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!lws_pvo_get_str(in, "jwt-jwk", &cp)) {
 			if (lws_login_key_pin(vhd, cp))
 				return -1;
-		} else if (!vhd->feed.secret[0]) {
+		} else if (!lws_auth_feed_client_enabled(&vhd->feed)) {
 			lwsl_err("%s: needs jwt-jwk, or auth-feed-secret to "
 				 "learn the key from the auth server\n",
 				 __func__);
@@ -3116,9 +2710,8 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 					"records from its feed, see "
 					"auth-feed-secret");
 
-		if (vhd->feed.secret[0])
-			lws_sul_schedule(vhd->context, 0, &vhd->feed.sul,
-					 lws_login_feed_connect, 1);
+		if (lws_auth_feed_client_enabled(&vhd->feed))
+			lws_auth_feed_client_start(&vhd->feed);
 		else
 			lwsl_vhost_warn(vhd->vhost, "no auth-feed-secret: "
 					"sessions are only checked for "
@@ -3151,19 +2744,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 			} lws_end_foreach_dll_safe(d, d1);
 			lws_login_key_put(vhd, &vhd->key);
 
-			lws_sul_cancel(&vhd->feed.sul);
-			if (vhd->feed.wsi) {
-				/* it outlives us: its callbacks must not find us */
-				lws_set_opaque_user_data(vhd->feed.wsi, NULL);
-				lws_set_timeout(vhd->feed.wsi,
-						PENDING_TIMEOUT_USER_OK,
-						LWS_TO_KILL_ASYNC);
-				vhd->feed.wsi = NULL;
-			}
-			lws_login_feed_abandon_rx(&vhd->feed);
-			lwsac_free(&vhd->feed.ac);
-			lws_explicit_bzero(vhd->feed.secret,
-					   sizeof(vhd->feed.secret));
+			lws_auth_feed_client_destroy(&vhd->feed);
 			lws_pthread_mutex_destroy(&vhd->lock);
 		}
 		break;
