@@ -50,6 +50,10 @@
  *          never the proxy, and one whose last element is not an address is
  *          refused.
  *
+ *  device: /api/device_auth gives each host, an IPv4 address or IPv6 /64, only
+ *          a few pending device codes, so one client asking over and over
+ *          can't hold all of them and keep everyone else from pairing.
+ *
  *  limits: the login limiter's strikes and ban land on an IPv6 client's whole
  *          /64, not one address of it, and wrong authenticator codes count
  *          against the account.  A completed login forgives its account's
@@ -2456,6 +2460,84 @@ limits_strikes(const char *from)
 	return status_strikes();
 }
 
+/*
+ * device: one host's share of the pending device codes (VULN-021).  The
+ * device asks with no Origin, as a server-side client does
+ */
+
+#define DEVICE_CODES_PER_HOST 4 /* the auth server's share for a host */
+
+static int
+device_auth_from(const char *from, char *dev_code, size_t len)
+{
+	req_xff = from;
+	req_origin = "";
+	if (req_full(JAR_DEVICE, port_auth, "/api/device_auth", "x=1"))
+		return 1;
+
+	if (status == 200 && dev_code &&
+	    json_str(body, "device_code", dev_code, len))
+		return 1;
+
+	return 0;
+}
+
+static int
+scenario_device(void)
+{
+	char pfx[48], other[48], from[64], dev_code[96], b[160];
+	uint8_t r[4];
+	int n;
+
+	/* a fresh /64 each run, since the codes outlive it */
+
+	lws_get_random(context, r, sizeof(r));
+	lws_snprintf(pfx, sizeof(pfx), "2001:db8:%x:%x::",
+		     (r[0] << 8) | r[1], (r[2] << 8) | r[3]);
+	lws_snprintf(other, sizeof(other), "2001:db8:%x:%x::1",
+		     (r[0] << 8) | r[1], ((r[2] << 8) | r[3]) ^ 1);
+
+	/* (1) the host's share, each from a different address of the /64 */
+
+	for (n = 1; n <= DEVICE_CODES_PER_HOST; n++) {
+		lws_snprintf(from, sizeof(from), "%s%d", pfx, n);
+		if (device_auth_from(from, dev_code, sizeof(dev_code)) ||
+		    status != 200)
+			return fail("device", "device_auth %d from %s answered "
+				    "%u: '%s'", n, from, status, body);
+	}
+
+	/* (2) and no more for anywhere in it */
+
+	lws_snprintf(from, sizeof(from), "%s%d", pfx, n);
+	if (device_auth_from(from, NULL, 0) || status != 503 ||
+	    !strstr(body, "slow_down"))
+		return fail("device", "device_auth %d from %s answered %u, "
+			    "wanted 503 slow_down: '%s'", n, from, status,
+			    body);
+
+	/* (3) the codes it has are still good */
+
+	lws_snprintf(b, sizeof(b), "device_code=%s", dev_code);
+	req_xff = from;
+	req_origin = "";
+	if (req_full(JAR_DEVICE, port_auth, "/api/device_token", b) ||
+	    !strstr(body, "authorization_pending"))
+		return fail("device", "a pending code's token poll answered "
+			    "%u: '%s'", status, body);
+
+	/* (4) another host still gets one */
+
+	if (device_auth_from(other, NULL, 0) || status != 200)
+		return fail("device", "device_auth from %s in the neighbouring "
+			    "/64 answered %u: '%s'", other, status, body);
+
+	lwsl_user("PASS: device: a /64 gets %d pending device codes, the next "
+		  "/64 still gets one\n", DEVICE_CODES_PER_HOST);
+
+	return 0;
+}
+
 static int
 scenario_limits(void)
 {
@@ -3416,6 +3498,8 @@ main(int argc, const char **argv)
 		bad = scenario_csrf();
 	else if (!strcmp(test, "xff"))
 		bad = scenario_xff();
+	else if (!strcmp(test, "device"))
+		bad = scenario_device();
 	else if (!strcmp(test, "limits"))
 		bad = scenario_limits();
 	else if (!strcmp(test, "rows"))

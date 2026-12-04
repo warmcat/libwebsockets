@@ -324,6 +324,15 @@ if (requirements)
 		endif()
 
 		#
+		# (d1b2) /api/device_auth gives each host, an IPv4 address or
+		# IPv6 /64, only a few of the pending device codes.  Each run
+		# is a fresh /64.  Once only, over h1.
+		#
+		add_test(NAME lwsws-oauth-device
+			 COMMAND ${SAMP} -t device --h1 ${ARGS_COMMON})
+		list(APPEND mytests lwsws-oauth-device)
+
+		#
 		# (d1c) the login limiter keys strikes and bans on an IPv6
 		# client's /64, and counts wrong authenticator codes against
 		# the account; a completed login forgives only its account's
