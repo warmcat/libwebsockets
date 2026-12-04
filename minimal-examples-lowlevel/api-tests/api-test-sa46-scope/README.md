@@ -1,7 +1,7 @@
 # lws-api-test-sa46-scope
 
-`lws_sa46_scope()` says how far an address reaches: unusable, loopback,
-link-local, private or global.  Code uses it before sending to an address
+`lws_sa46_scope()` says how far an address reaches: unusable, documentation,
+loopback, link-local, private or global.  Code uses it before sending to an address
 somebody else chose, eg, a peer's ICE candidate, a QUIC server's
 `preferred_address` or a DHT node, so the address can't lead somewhere they
 have no business directing us, like our own host or network.

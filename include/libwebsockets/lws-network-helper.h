@@ -274,7 +274,11 @@ lws_sa46_on_net(const lws_sockaddr46 *sa46a, const lws_sockaddr46 *sa46_net,
 typedef enum {
 	LWS_SA46_SCOPE_UNUSABLE,
 	/**< never a unicast peer's: unspecified, multicast, broadcast,
-	 * reserved, documentation, discard, or not IPv4 / IPv6 at all */
+	 * reserved, discard, or not IPv4 / IPv6 at all */
+	LWS_SA46_SCOPE_DOCUMENTATION,
+	/**< reserved for examples and documentation, so never a real peer's
+	 * either, but unrouted stand-ins for public hosts in tests:
+	 * 192.0.2/24, 198.51.100/24, 203.0.113/24, 2001:db8::/32, 3fff::/20 */
 	LWS_SA46_SCOPE_LOOPBACK,
 	/**< this host: 127/8, ::1 */
 	LWS_SA46_SCOPE_LINK_LOCAL,

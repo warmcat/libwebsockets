@@ -16,6 +16,7 @@
 #include <string.h>
 
 #define U	LWS_SA46_SCOPE_UNUSABLE
+#define D	LWS_SA46_SCOPE_DOCUMENTATION
 #define LO	LWS_SA46_SCOPE_LOOPBACK
 #define LL	LWS_SA46_SCOPE_LINK_LOCAL
 #define P	LWS_SA46_SCOPE_PRIVATE
@@ -48,7 +49,7 @@ static const struct {
 	{ "172.32.0.0",			G },
 	{ "192.0.0.170",		U },
 	{ "192.0.1.0",			G },
-	{ "192.0.2.1",			U },
+	{ "192.0.2.1",			D },
 	{ "192.88.99.1",		U },
 	{ "192.167.255.255",		G },
 	{ "192.168.1.1",		P },
@@ -57,8 +58,8 @@ static const struct {
 	{ "198.18.0.1",			P },
 	{ "198.19.255.255",		P },
 	{ "198.20.0.0",			G },
-	{ "198.51.100.7",		U },
-	{ "203.0.113.1",		U },
+	{ "198.51.100.7",		D },
+	{ "203.0.113.1",		D },
 	{ "223.255.255.255",		G },
 	{ "224.0.0.1",			U },
 	{ "240.0.0.1",			U },
@@ -81,14 +82,14 @@ static const struct {
 	{ "2001:3::1",			G },
 	{ "2001:10::1",			U },	/* ORCHID */
 	{ "2001:20::1",			U },	/* ORCHIDv2 */
-	{ "2001:db8::1",		U },
+	{ "2001:db8::1",		D },
 	{ "2001:4860:4860::8888",	G },
 	{ "2002:808:808::1",		G },	/* 6to4 of 8.8.8.8 */
 	{ "2002:c0a8:101::1",		P },	/* 6to4 of 192.168.1.1 */
 	{ "2002:7f00:1::1",		LO },	/* 6to4 of 127.0.0.1 */
 	{ "2a00:1450::1",		G },
 	{ "3ffe::1",			G },
-	{ "3fff::1",			U },	/* documentation */
+	{ "3fff::1",			D },
 	{ "4000::1",			U },	/* not assigned for unicast */
 	{ "5f00::1",			U },	/* SRv6 SIDs */
 	{ "fc00::1",			P },
@@ -101,7 +102,8 @@ static const struct {
 };
 
 static const char * const names[] = {
-	"unusable", "loopback", "link-local", "private", "global"
+	"unusable", "documentation", "loopback", "link-local", "private",
+	"global"
 };
 
 int
