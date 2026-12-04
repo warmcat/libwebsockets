@@ -2,7 +2,8 @@
  * lws-api-test-dht-create
  *
  * Fault-injection coverage for cleanup when DHT context creation cannot
- * allocate its random node ID.
+ * allocate its random node ID; a vhost has one dht, so creating a second on
+ * it fails and leaves the first alone; and BEP42 id derivation.
  *
  * This file is made available under the Creative Commons CC0 1.0
  * Universal Public Domain Dedication.
@@ -150,6 +151,36 @@ int main(int argc, const char **argv)
 
 	while (tracked_count)
 		free(tracked[--tracked_count]);
+
+	/*
+	 * A vhost has one dht: a second on it fails, rather than handing back
+	 * the first, made with other info, which the caller might destroy
+	 */
+	{
+		struct lws_dht_ctx *first, *second;
+
+		first = lws_dht_create(&dht_info);
+		if (!first) {
+			lwsl_err("first dht on the vhost not created\n");
+			fails++;
+		} else {
+			dht_info.name = "second";
+			second = lws_dht_create(&dht_info);
+			if (second) {
+				lwsl_err("second dht on the vhost %s\n",
+					 second == first ? "handed back the "
+					 "first" : "created");
+				fails++;
+			}
+			if (lws_dht_get_by_name(vhost,
+						"allocation-failure-test") !=
+									first) {
+				lwsl_err("first dht not kept\n");
+				fails++;
+			}
+			lws_dht_destroy(&first);
+		}
+	}
 
 	/*
 	 * BEP42 id derivation and check, against the test vectors in the BEP

@@ -1558,8 +1558,14 @@ lws_dht_create(const lws_dht_info_t *info)
 	struct lws_dht_ctx *ctx;
 	uint32_t r;
 
-	if (info->vhost && lws_dll2_get_head(&info->vhost->dht_owner)) {
-		return lws_container_of(lws_dll2_get_head(&info->vhost->dht_owner), struct lws_dht_ctx, list);
+	/*
+	 * A vhost has one dht.  Handing back the one it has would give the
+	 * caller a dht made with somebody else's info, whose events go to
+	 * their cb and closure, and which the caller may destroy under them
+	 */
+	if (info->vhost && !lws_dll2_is_empty(&info->vhost->dht_owner)) {
+		lwsl_vhost_err(info->vhost, "already has a dht");
+		return NULL;
 	}
 
 	ctx = lws_zalloc(sizeof(*ctx), "dht ctx");
