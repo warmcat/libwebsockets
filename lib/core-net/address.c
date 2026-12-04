@@ -732,6 +732,121 @@ lws_sa46_on_net(const lws_sockaddr46 *sa46a, const lws_sockaddr46 *sa46_net,
 	return 0;
 }
 
+/*
+ * The special-purpose ranges, from the IANA IPv4 and IPv6 special-purpose
+ * address registries, first match wins
+ */
+
+typedef struct lws_sa46_range {
+	uint8_t		pfx[16];
+	uint8_t		bits;
+	uint8_t		scope; /* lws_sa46_scope_t */
+} lws_sa46_range_t;
+
+static const lws_sa46_range_t ranges4[] = {
+	{ { 0 },			 8, LWS_SA46_SCOPE_UNUSABLE },  /* this net */
+	{ { 10 },			 8, LWS_SA46_SCOPE_PRIVATE },
+	{ { 100, 64 },			10, LWS_SA46_SCOPE_PRIVATE },   /* CGNAT */
+	{ { 127 },			 8, LWS_SA46_SCOPE_LOOPBACK },
+	{ { 169, 254 },			16, LWS_SA46_SCOPE_LINK_LOCAL },
+	{ { 172, 16 },			12, LWS_SA46_SCOPE_PRIVATE },
+	{ { 192, 0, 0 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* IETF */
+	{ { 192, 0, 2 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 192, 88, 99 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* 6to4 relay */
+	{ { 192, 168 },			16, LWS_SA46_SCOPE_PRIVATE },
+	{ { 198, 18 },			15, LWS_SA46_SCOPE_PRIVATE },   /* bench */
+	{ { 198, 51, 100 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 203, 0, 113 },		24, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 224 },			 3, LWS_SA46_SCOPE_UNUSABLE },  /* mcast, 240/4,
+									 * broadcast */
+};
+
+static const lws_sa46_range_t ranges6[] = {
+	{ { 0 },			128, LWS_SA46_SCOPE_UNUSABLE }, /* :: */
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+					128, LWS_SA46_SCOPE_LOOPBACK },
+	{ { 0, 0x64, 0xff, 0x9b, 0, 1 }, 48, LWS_SA46_SCOPE_PRIVATE },	/* NAT64
+									 * local */
+	{ { 1 },			64, LWS_SA46_SCOPE_UNUSABLE },  /* discard */
+	{ { 0x20, 0x01, 0, 2 },		48, LWS_SA46_SCOPE_PRIVATE },   /* bench */
+	{ { 0x20, 0x01, 0, 0x10 },	28, LWS_SA46_SCOPE_UNUSABLE },  /* ORCHID */
+	{ { 0x20, 0x01, 0, 0x20 },	28, LWS_SA46_SCOPE_UNUSABLE },  /* ORCHIDv2 */
+	{ { 0x20, 0x01, 0x0d, 0xb8 },	32, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 0x3f, 0xff },		20, LWS_SA46_SCOPE_UNUSABLE },  /* doc */
+	{ { 0xfc },			 7, LWS_SA46_SCOPE_PRIVATE },   /* ULA */
+	{ { 0xfe, 0x80 },		10, LWS_SA46_SCOPE_LINK_LOCAL },
+	{ { 0xfe, 0xc0 },		10, LWS_SA46_SCOPE_PRIVATE },   /* site-local */
+	{ { 0x20 },			 3, LWS_SA46_SCOPE_GLOBAL },
+};
+
+/* the IPv6 prefixes that carry an IPv4 address, and where it is */
+static const struct {
+	uint8_t		pfx[12];
+	uint8_t		bits;
+	uint8_t		ofs;
+} carriers6[] = {
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff },	96, 12 }, /* mapped */
+	{ { 0, 0x64, 0xff, 0x9b },			96, 12 }, /* NAT64 */
+	{ { 0x20, 0x02 },				16,  2 }, /* 6to4 */
+};
+
+static int
+lws_sa46_prefix_match(const uint8_t *a, const uint8_t *pfx, unsigned int bits)
+{
+	unsigned int whole = bits / 8, rest = bits % 8;
+
+	if (memcmp(a, pfx, whole))
+		return 0;
+
+	return !rest || !((a[whole] ^ pfx[whole]) &
+			  (uint8_t)(0xff00 >> rest));
+}
+
+static lws_sa46_scope_t
+lws_sa46_scope_lookup(const uint8_t *a, const lws_sa46_range_t *r, size_t n,
+		      lws_sa46_scope_t otherwise)
+{
+	size_t m;
+
+	for (m = 0; m < n; m++)
+		if (lws_sa46_prefix_match(a, r[m].pfx, r[m].bits))
+			return (lws_sa46_scope_t)r[m].scope;
+
+	return otherwise;
+}
+
+lws_sa46_scope_t
+lws_sa46_scope(const lws_sockaddr46 *sa46)
+{
+	const uint8_t *a = NULL;
+
+	if (sa46->sa4.sin_family == AF_INET)
+		a = (const uint8_t *)&sa46->sa4.sin_addr;
+#if defined(LWS_WITH_IPV6)
+	else if (sa46->sa4.sin_family == AF_INET6) {
+		const uint8_t *a6 = sa46->sa6.sin6_addr.s6_addr;
+		size_t m;
+
+		for (m = 0; m < LWS_ARRAY_SIZE(carriers6); m++)
+			if (lws_sa46_prefix_match(a6, carriers6[m].pfx,
+						  carriers6[m].bits)) {
+				a = a6 + carriers6[m].ofs;
+				break;
+			}
+
+		if (!a)
+			return lws_sa46_scope_lookup(a6, ranges6,
+						     LWS_ARRAY_SIZE(ranges6),
+						     LWS_SA46_SCOPE_UNUSABLE);
+	}
+#endif
+	else
+		return LWS_SA46_SCOPE_UNUSABLE;
+
+	return lws_sa46_scope_lookup(a, ranges4, LWS_ARRAY_SIZE(ranges4),
+				     LWS_SA46_SCOPE_GLOBAL);
+}
+
 void
 lws_sa46_copy_address(lws_sockaddr46 *sa46a, const void *in, int af)
 {
