@@ -42,7 +42,33 @@
 #endif
 #include <errno.h>
 
+/*
+ * The wire protocol, one datagram each way:
+ *
+ *   client -> server   R <nonce> <32 zero bytes>     ask for a cookie
+ *                      P <nonce> <cookie>            ping with it
+ *
+ *   server -> client   C <nonce> <cookie> <address>  the cookie, and the
+ *                                                    address it saw R from
+ *                      O <nonce>                     the cookie still matches
+ *                      I <nonce> <address>           it doesn't: the address
+ *                                                    it saw P from
+ *
+ * The cookie is the server's HMAC of the address it saw, so only a client at
+ * that address learns it.  The nonce is the client's, fresh and random for
+ * each request, and a reply counts only if it echoes the nonce of the request
+ * the client has outstanding: the reply sets the node's external address,
+ * which may be published in its DNS, so it must not be enough to send a
+ * datagram from the server's address, which an off-path spoofer can do.
+ *
+ * Both requests are the same size, the size of the largest reply less its
+ * address, so the server is never much of an amplifier.  The sizes are exact,
+ * so the earlier protocol, without the nonce, is neither answered nor taken.
+ */
 #define LENGTH_EXTIP_COOKIE		32
+#define LENGTH_EXTIP_NONCE		16
+#define LENGTH_EXTIP_REQ		(1 + LENGTH_EXTIP_NONCE + \
+					 LENGTH_EXTIP_COOKIE)
 
 struct vhd_extip {
 	struct lws_context		*context;
@@ -64,6 +90,9 @@ struct vhd_extip {
 		struct lws			*cwsi;
 		lws_sockaddr46			srv_sa46;
 		uint8_t				cookie[LENGTH_EXTIP_COOKIE];
+		/* the nonce of the request we await the reply to */
+		uint8_t				nonce[LENGTH_EXTIP_NONCE];
+		int				nonce_live;
 		int				has_cookie;
 		lws_usec_t			last_rx;
 		lws_usec_t			last_tx;
@@ -185,6 +214,36 @@ extip_report_ip(struct vhd_extip *vhd, int i, const lws_sockaddr46 *sa46)
 			 NULL, 0);
 }
 
+/*
+ * The address a C or I told us, as text, reported if it parses.  An
+ * unparseable one is dropped: reporting the zeroed result would be taken as
+ * "offline", and would clear the address we do have.  Returns 0 if reported.
+ */
+static int
+extip_rx_address(struct vhd_extip *vhd, int i, const char *a, size_t len)
+{
+	lws_sockaddr46 sa46;
+	char ip_str[64];
+
+	if (len >= sizeof(ip_str)) {
+		lwsl_warn("%s: address too long\n", __func__);
+		return 1;
+	}
+	memcpy(ip_str, a, len);
+	ip_str[len] = '\0';
+
+	memset(&sa46, 0, sizeof(sa46));
+	if (lws_sa46_parse_numeric_address(ip_str, &sa46)) {
+		lwsl_warn("%s: unparseable address '%s'\n", __func__, ip_str);
+		return 1;
+	}
+
+	lwsl_notice("extip client: IPv%c address %s\n", i ? '6' : '4', ip_str);
+	extip_report_ip(vhd, i, &sa46);
+
+	return 0;
+}
+
 static void
 extip_report_ip_offline(struct vhd_extip *vhd, int i)
 {
@@ -252,15 +311,32 @@ extip_client_sul_cb(struct lws_sorted_usec_list *sul)
 			}
 
 			if (need_tx) {
-				if (!vhd->ip[i].has_cookie) {
-					payload[0] = 'R';
-					memset(payload + 1, 0, LENGTH_EXTIP_COOKIE);
-					plen = 1 + LENGTH_EXTIP_COOKIE;
-				} else {
-					payload[0] = 'P';
-					memcpy(payload + 1, vhd->ip[i].cookie, LENGTH_EXTIP_COOKIE);
-					plen = (1 + LENGTH_EXTIP_COOKIE);
+				/*
+				 * Each request has a fresh nonce, and only
+				 * the reply to it counts: one to an earlier
+				 * request is dropped, and it is resent
+				 */
+				vhd->ip[i].nonce_live = 0;
+				if (lws_get_random(vhd->context, vhd->ip[i].nonce,
+						   LENGTH_EXTIP_NONCE) !=
+							LENGTH_EXTIP_NONCE) {
+					lwsl_err("%s: no random for the nonce\n",
+						 __func__);
+					continue;
 				}
+				vhd->ip[i].nonce_live = 1;
+
+				payload[0] = vhd->ip[i].has_cookie ? 'P' : 'R';
+				memcpy(payload + 1, vhd->ip[i].nonce,
+				       LENGTH_EXTIP_NONCE);
+				if (vhd->ip[i].has_cookie)
+					memcpy(payload + 1 + LENGTH_EXTIP_NONCE,
+					       vhd->ip[i].cookie,
+					       LENGTH_EXTIP_COOKIE);
+				else
+					memset(payload + 1 + LENGTH_EXTIP_NONCE,
+					       0, LENGTH_EXTIP_COOKIE);
+				plen = LENGTH_EXTIP_REQ;
 
 				if (sendto(lws_get_socket_fd(vhd->ip[i].cwsi), payload, (size_t)plen, 0, sa46_sockaddr(&vhd->ip[i].srv_sa46), sa46_socklen(&vhd->ip[i].srv_sa46)) < 0) {
 					lwsl_warn("%s: sendto ping failed (i=%d, errno=%d)\n", __func__, i, errno);
@@ -376,153 +452,153 @@ callback_extip(struct lws *wsi, enum lws_callback_reasons reason, void *user, vo
 
 	case LWS_CALLBACK_RAW_RX:
 	{
-		char *buf = (char *)in;
+		const char *buf = (const char *)in, *body;
+		struct extip_ip *ip;
 		char reply[128];
+		size_t blen;
+		int is_v6;
 
 		if (!vhd || !in || !udp)
 			break;
 
-		if (vhd->is_server && len >= (1 + LENGTH_EXTIP_COOKIE) && buf[0] == 'R') {
-			reply[0] = 'C';
-			if (!generate_cookie(vhd, sa46_sockaddr(&udp->sa46), sa46_socklen(&udp->sa46), (uint8_t *)reply + 1)) {
-				lws_sa46_write_numeric_address((lws_sockaddr46 *)&udp->sa46, reply + 1 + LENGTH_EXTIP_COOKIE, sizeof(reply) - 2 - LENGTH_EXTIP_COOKIE);
-				if (sendto(lws_get_socket_fd(wsi), reply, (size_t)(1 + LENGTH_EXTIP_COOKIE + strlen(reply + 1 + LENGTH_EXTIP_COOKIE)), 0, sa46_sockaddr(&udp->sa46), sa46_socklen(&udp->sa46)) < 0)
-					lwsl_warn("%s: sendto 'C' failed\n", __func__);
+		if (vhd->is_server && len == LENGTH_EXTIP_REQ &&
+		    (buf[0] == 'R' || buf[0] == 'P')) {
+			uint8_t cookie[LENGTH_EXTIP_COOKIE];
+			size_t rlen = 1 + LENGTH_EXTIP_NONCE;
+
+			if (generate_cookie(vhd, sa46_sockaddr(&udp->sa46),
+					    sa46_socklen(&udp->sa46), cookie))
+				break;
+
+			/* every reply echoes the request's nonce */
+			memcpy(reply + 1, buf + 1, LENGTH_EXTIP_NONCE);
+
+			if (buf[0] == 'R') {
+				reply[0] = 'C';
+				memcpy(reply + rlen, cookie, LENGTH_EXTIP_COOKIE);
+				rlen += LENGTH_EXTIP_COOKIE;
+			} else
+				/* constant-time: the cookie is a MAC */
+				reply[0] = lws_timingsafe_bcmp(cookie,
+						buf + 1 + LENGTH_EXTIP_NONCE,
+						LENGTH_EXTIP_COOKIE) ? 'I' : 'O';
+
+			/* C and I tell it the address we see it at */
+			if (reply[0] != 'O') {
+				lws_sa46_write_numeric_address(
+					(lws_sockaddr46 *)&udp->sa46,
+					reply + rlen, sizeof(reply) - rlen);
+				rlen += strlen(reply + rlen);
 			}
+
+			if (sendto(lws_get_socket_fd(wsi), reply, rlen, 0,
+				   sa46_sockaddr(&udp->sa46),
+				   sa46_socklen(&udp->sa46)) < 0)
+				lwsl_warn("%s: sendto '%c' failed\n", __func__,
+					  reply[0]);
+			break;
 		}
 
-		if (vhd->is_server && len == (1 + LENGTH_EXTIP_COOKIE) && buf[0] == 'P') {
-			uint8_t expected[LENGTH_EXTIP_COOKIE];
-			if (!generate_cookie(vhd, sa46_sockaddr(&udp->sa46), sa46_socklen(&udp->sa46), expected)) {
-				/* constant-time: the cookie is a MAC */
-				if (!lws_timingsafe_bcmp(expected, buf + 1,
-							 LENGTH_EXTIP_COOKIE)) {
-					/* Valid */
-					reply[0] = 'O';
-					memcpy(reply + 1, buf + 1, LENGTH_EXTIP_COOKIE);
-					if (sendto(lws_get_socket_fd(wsi), reply, (size_t)(1 + LENGTH_EXTIP_COOKIE), 0, sa46_sockaddr(&udp->sa46), sa46_socklen(&udp->sa46)) < 0)
-						lwsl_warn("%s: sendto 'O' failed\n", __func__);
-				} else {
-					/* IP Changed */
-					reply[0] = 'I';
-					lws_sa46_write_numeric_address((lws_sockaddr46 *)&udp->sa46, reply + 1, sizeof(reply) - 2);
-					if (sendto(lws_get_socket_fd(wsi), reply, 1 + strlen(reply + 1), 0, sa46_sockaddr(&udp->sa46), sa46_socklen(&udp->sa46)) < 0)
-						lwsl_warn("%s: sendto 'I' failed\n", __func__);
-				}
-			}
-		}
 
 		if (!vhd->is_client)
 			break;
 
-		int is_v6 = (wsi == vhd->ip[1].cwsi);
+		is_v6 = wsi == vhd->ip[1].cwsi;
+		ip = &vhd->ip[is_v6];
 
 		/*
 		 * Only the server we sent the request to may drive our idea
 		 * of our own external IP; otherwise anybody who can get a
-		 * datagram to our bound port - including an off-path spoofer -
-		 * can set it, replace our cookie, or suppress the offline
-		 * detection.
+		 * datagram to our bound port can set it, replace our cookie,
+		 * or suppress the offline detection.
 		 */
 
-		if (wsi != vhd->ip[is_v6].cwsi ||
-		    !extip_from_server(&udp->sa46, &vhd->ip[is_v6].srv_sa46)) {
+		if (wsi != ip->cwsi || !extip_from_server(&udp->sa46,
+							  &ip->srv_sa46)) {
 			lwsl_info("%s: dropping datagram from non-server\n",
 				  __func__);
 			break;
 		}
 
 		/*
-		 * We only ever send 'R' when we have no cookie, and 'P' when we
-		 * do; so 'C' can only be a legitimate answer in the first case
-		 * and 'O' / 'I' only in the second.  Pairing the reply with the
-		 * request we actually made means a reply we did not ask for
-		 * cannot drive a state transition, even from the server.
+		 * But the source address is no proof the server sent it: an
+		 * off-path spoofer can send from that too.  Only a reply that
+		 * echoes the nonce of the request we have outstanding counts,
+		 * and only once.
 		 */
 
-		if (len >= (1 + LENGTH_EXTIP_COOKIE) && buf[0] == 'C' &&
-		    !vhd->ip[is_v6].has_cookie) {
-			memcpy(vhd->ip[is_v6].cookie, buf + 1, LENGTH_EXTIP_COOKIE);
-			vhd->ip[is_v6].has_cookie	= 1;
-			vhd->ip[is_v6].last_rx		= lws_now_usecs();
-			vhd->ip[is_v6].offline		= 0;
-			lwsl_notice("extip client: IPv%c obtained cookie\n", is_v6 ? '6' : '4');
-
-			if (len > 1 + LENGTH_EXTIP_COOKIE) {
-				lws_sockaddr46 sa46;
-				char ip_str[64];
-				size_t l = len - (1 + LENGTH_EXTIP_COOKIE);
-				if (l >= sizeof(ip_str))
-					l = sizeof(ip_str) - 1;
-				memcpy(ip_str, buf + 1 + LENGTH_EXTIP_COOKIE, l);
-				ip_str[l] = '\0';
-				
-				memset(&sa46, 0, sizeof(sa46));
-				/*
-				 * An unparseable address leaves sa46 zeroed;
-				 * reporting that would be taken as "offline"
-				 * and would clear the address we do have
-				 */
-				if (lws_sa46_parse_numeric_address(ip_str, &sa46))
-					lwsl_warn("%s: unparseable address "
-						  "'%s'\n", __func__, ip_str);
-				else
-					extip_report_ip(vhd, is_v6, &sa46);
-			}
-
-			lws_sul_schedule(vhd->context, 0, &vhd->sul, extip_client_sul_cb, 1);
+		if (len < 1 + LENGTH_EXTIP_NONCE || !ip->nonce_live ||
+		    lws_timingsafe_bcmp(buf + 1, ip->nonce,
+					LENGTH_EXTIP_NONCE)) {
+			lwsl_info("%s: dropping reply to no request of ours\n",
+				  __func__);
 			break;
 		}
+		ip->nonce_live = 0;
 
-		if (len == (1 + LENGTH_EXTIP_COOKIE) && buf[0] == 'O' &&
-		    vhd->ip[is_v6].has_cookie) {
-			vhd->ip[is_v6].last_rx		= lws_now_usecs();
+		/* what follows the nonce */
+		body = buf + 1 + LENGTH_EXTIP_NONCE;
+		blen = len - 1 - LENGTH_EXTIP_NONCE;
+
+		/*
+		 * We only ever send 'R' when we have no cookie, and 'P' when we
+		 * do; so 'C' can only be a legitimate answer in the first case
+		 * and 'O' / 'I' only in the second.
+		 */
+
+		switch (buf[0]) {
+		case 'C':
+			if (ip->has_cookie || blen < LENGTH_EXTIP_COOKIE)
+				break;
+
+			memcpy(ip->cookie, body, LENGTH_EXTIP_COOKIE);
+			ip->has_cookie	= 1;
+			ip->last_rx	= lws_now_usecs();
+			ip->offline	= 0;
+			lwsl_notice("extip client: IPv%c obtained cookie\n",
+				    is_v6 ? '6' : '4');
+
+			if (blen > LENGTH_EXTIP_COOKIE)
+				extip_rx_address(vhd, is_v6,
+						 body + LENGTH_EXTIP_COOKIE,
+						 blen - LENGTH_EXTIP_COOKIE);
+
+			lws_sul_schedule(vhd->context, 0, &vhd->sul,
+					 extip_client_sul_cb, 1);
+			break;
+
+		case 'O':
+			if (!ip->has_cookie || blen)
+				break;
+
+			ip->last_rx = lws_now_usecs();
 			/*
 			 * The server confirmed our cookie, so the address it
 			 * is bound to is ours again: we told everyone it was
 			 * gone, so tell them it is back
 			 */
-			if (vhd->ip[is_v6].offline &&
-			    vhd->ip[is_v6].reported.sa4.sin_family) {
+			if (ip->offline && ip->reported.sa4.sin_family) {
 				lwsl_notice("extip client: IPv%c back online\n",
 					    is_v6 ? '6' : '4');
-				extip_report_ip(vhd, is_v6,
-						&vhd->ip[is_v6].reported);
+				extip_report_ip(vhd, is_v6, &ip->reported);
 			}
-			vhd->ip[is_v6].offline		= 0;
+			ip->offline = 0;
 			break;
-		}
 
-		if (len > 1 && buf[0] == 'I' && vhd->ip[is_v6].has_cookie) {
-			lws_sockaddr46 sa46;
-			char ip_str[64];
-			size_t l = len - 1;
-			if (l >= sizeof(ip_str))
-				l = sizeof(ip_str) - 1;
-			memcpy(ip_str, buf + 1, l);
-			ip_str[l] = '\0';
-
-			lwsl_notice("%s: extip client: reported IP change to %s\n", __func__, ip_str);
-
-			memset(&sa46, 0, sizeof(sa46));
-			/*
-			 * An unparseable address leaves sa46 zeroed; reporting
-			 * that would be taken as "offline" and would clear the
-			 * address we do have
-			 */
-			if (lws_sa46_parse_numeric_address(ip_str, &sa46)) {
-				lwsl_warn("%s: unparseable address '%s'\n",
-					  __func__, ip_str);
+		case 'I':
+			if (!ip->has_cookie || !blen)
 				break;
-			}
 
-			vhd->ip[is_v6].has_cookie	= 0;
-			vhd->ip[is_v6].last_rx		= lws_now_usecs();
-			vhd->ip[is_v6].offline		= 0;
+			if (extip_rx_address(vhd, is_v6, body, blen))
+				break;
 
-			extip_report_ip(vhd, is_v6, &sa46);
+			ip->has_cookie	= 0;
+			ip->last_rx	= lws_now_usecs();
+			ip->offline	= 0;
 
-			lws_sul_schedule(vhd->context, 0, &vhd->sul, extip_client_sul_cb, 1);
+			lws_sul_schedule(vhd->context, 0, &vhd->sul,
+					 extip_client_sul_cb, 1);
+			break;
 		}
 		break;
 	}
