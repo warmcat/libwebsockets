@@ -248,81 +248,51 @@ static int
 ssh_ops_is_pubkey_authorized(const char *username, const char *type,
 				 const uint8_t *peer, int peer_len)
 {
-	char *aps, *p, *ps;
-	int n = (int)strlen(type), alen = 2048, ret = 2, len;
-	size_t s = 0;
+	size_t tlen = strlen(type);
+	const char *p = authorized_key, *e;
+	char key[2048];
+	int len;
 
 	lwsl_info("%s: checking pubkey for %s\n", __func__, username);
-
-	s = strlen(authorized_key) + 1;
-
-	aps = malloc(s);
-	if (!aps) {
-		lwsl_notice("OOM 1\n");
-		goto bail_p1;
-	}
-	memcpy(aps, authorized_key, s);
 
 	/* we only understand RSA */
 	if (strcmp(type, "ssh-rsa")) {
 		lwsl_notice("type is not ssh-rsa\n");
-		goto bail_p1;
-	}
-	p = aps;
-
-	if (strncmp(p, type, (unsigned int)n)) {
-		lwsl_notice("lead-in string  does not match %s\n", type);
-		goto bail_p1;
+		return 1;
 	}
 
-	p += n;
-	if (*p != ' ') {
-		lwsl_notice("missing space at end of lead-in\n");
-		goto bail_p1;
-	}
+	/* an authorized_keys line is "<type> <base64 key>[ <comment>]" */
 
-	p++;
-	ps = malloc((unsigned int)alen);
-	if (!ps) {
-		lwsl_notice("OOM 2\n");
-		free(aps);
-		goto bail;
+	if (strncmp(p, type, tlen) || p[tlen] != ' ') {
+		lwsl_notice("authorized key is not %s\n", type);
+		return 1;
 	}
-	len = lws_b64_decode_string(p, ps, alen);
-	free(aps);
+	p += tlen + 1;
+	e = strchr(p, ' ');
+	if (!e)
+		e = p + strlen(p);
+
+	len = lws_b64_decode_string_len(p, (int)lws_ptr_diff(e, p), key,
+					(int)sizeof(key));
 	if (len < 0) {
-		lwsl_notice("key too big\n");
-		goto bail;
-	}
-
-	if (peer_len != len) {
-		lwsl_notice("peer_len %d different than decoded len %d\n",
-				peer_len, len);
-		goto bail;
+		lwsl_notice("authorized key does not decode\n");
+		return 1;
 	}
 
 	/*
-	 * once we are past that, it's the same <len32>name
-	 * <len32>E<len32>N that the peer sends us
+	 * it's the same <len32>name <len32>E<len32>N that the peer sends us,
+	 * all of it
 	 */
-	if (lws_timingsafe_bcmp(peer, ps, (unsigned int)peer_len)) {
-		lwsl_info("%s: factors mismatch, rejecting key\n", __func__);
-		goto bail;
+
+	if (peer_len != len ||
+	    lws_timingsafe_bcmp(peer, key, (unsigned int)peer_len)) {
+		lwsl_info("%s: not the authorized key\n", __func__);
+		return 1;
 	}
 
 	lwsl_info("pubkey authorized\n");
 
-	ret = 0;
-bail:
-	free(ps);
-
-	return ret;
-
-bail_p1:
-	if (aps)
-		free(aps);
-
-	return 1;
+	return 0;
 }
 
 static int
