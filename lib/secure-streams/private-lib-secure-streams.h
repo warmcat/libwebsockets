@@ -762,8 +762,8 @@ lws_ss_slot_expand(lws_ss_slot_exp_t *se, const char *tmpl, char *out,
 		   size_t olen, size_t *used_out);
 
 int
-lws_ss_munge_url_path(lws_ss_handle_t *h, const char *tmpl, char *buf,
-		      size_t len);
+lws_ss_munge_url_path(lws_ss_handle_t *h, struct lws_client_connect_info *i,
+		      char *buf, size_t len);
 
 int
 _lws_ss_set_metadata(lws_ss_metadata_t *omd, const char *name,

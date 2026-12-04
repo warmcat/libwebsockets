@@ -24,6 +24,7 @@ proxy for the onward connection.
 |url query slot|`search?q=${term}`|`a/b?c%20d`|server gets `GET /search?q=a/b?c%20d`|
 |url query, extra parameter|`search?q=${term}`|`a&admin=1`|refused|
 |url all from metadata|`${path}`|`x/../y?z=1`|server gets `GET /x/../y?z=1`|
+|endpoint url path|endpoint `${endpoint}`|`http://server:port/x/${endpoint}`|server gets `GET /x/${endpoint}`, not expanded again|
 |ws path slot|`users/${uid}/feed`|`alice`|server gets `GET /users/alice/feed`|
 |ws path, extra segments|`users/${uid}/feed`|`../admin`|refused|
 |mqtt topic slot|`devices/${uid}/cmd`, will `devices/${uid}/status`|`dev1`|broker gets both topics|

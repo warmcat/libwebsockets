@@ -1580,7 +1580,6 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 			   struct lws_client_connect_info *i,
 			   union lws_ss_contemp *ct)
 {
-	const char *pbasis = h->policy->u.http.url;
 	int n;
 
 	/* a new connection, eg, after a redirect, isn't paused yet */
@@ -1588,10 +1587,7 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 
 	/* i.path on entry is used to override the policy urlpath if not "" */
 
-	if (i->path[0])
-		pbasis = i->path;
-
-	if (!pbasis)
+	if (!i->path[0] && !h->policy->u.http.url)
 		return 0;
 
 	/* uncomment to force h1 */
@@ -1610,15 +1606,7 @@ secstream_connect_munge_h1(lws_ss_handle_t *h, char *buf, size_t len,
 
 	/* protocol aux is the path part */
 
-	i->path = buf;
-
-	/* skip the unnessary '/' */
-	if (*pbasis == '/')
-		pbasis = pbasis + 1;
-
-	buf[0] = '/';
-
-	n = lws_ss_munge_url_path(h, pbasis, buf, len);
+	n = lws_ss_munge_url_path(h, i, buf, len);
 	if (n)
 		return n;
 

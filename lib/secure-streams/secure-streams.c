@@ -985,25 +985,53 @@ lws_ss_slot_expand(lws_ss_slot_exp_t *se, const char *tmpl, char *out,
 }
 
 /*
- * The http-ish protocols' munge: expand the url template \p tmpl, the policy's
- * url or the path the endpoint gave, into the request path in \p buf, which
- * starts with the '/' they put there
+ * The http-ish protocols' munge: put the request path in \p buf, starting with
+ * '/', and point i->path at it.
+ *
+ * If the endpoint was a url with a path, i->path is that path on entry.  It
+ * was expanded along with the endpoint, so it's used as it is: expanding it
+ * again would expand any ${name} a metadata value put into it, eg, an outside
+ * ${endpoint} of "https://host/${othermetadata}".  Otherwise the path is the
+ * policy's http_url, with its metadata expanded.  If there's neither, i->path
+ * is left as it is.
  */
 
 int
-lws_ss_munge_url_path(lws_ss_handle_t *h, const char *tmpl, char *buf,
-		      size_t len)
+lws_ss_munge_url_path(lws_ss_handle_t *h, struct lws_client_connect_info *i,
+		      char *buf, size_t len)
 {
+	const char *pbasis = i->path[0] ? i->path : h->policy->u.http.url;
 	lws_ss_slot_exp_t se;
 	size_t used_out;
+
+	if (!pbasis)
+		return LWSSS_MUNGE_OK;
+
+	if (len < 2)
+		return LWSSS_MUNGE_FAIL;
+
+	/* we provide the leading '/' */
+	if (*pbasis == '/')
+		pbasis++;
+	buf[0] = '/';
+
+	if (i->path[0]) {
+		if (strlen(pbasis) >= len - 1)
+			return LWSSS_MUNGE_FAIL;
+		lws_strncpy(buf + 1, pbasis, len - 1);
+		i->path = buf;
+
+		return LWSSS_MUNGE_OK;
+	}
 
 	se.h = h;
 	se.slot = LWSSS_SLOT_URL_PATH;
 
-	if (len < 2 ||
-	    lws_ss_slot_expand(&se, tmpl, buf + 1, len - 1, &used_out) !=
+	if (lws_ss_slot_expand(&se, pbasis, buf + 1, len - 1, &used_out) !=
 								LSTRX_DONE)
 		return LWSSS_MUNGE_FAIL;
+
+	i->path = buf;
 
 	if (se.refused) {
 		lwsl_ss_warn(h, "refusing outside metadata %s leaving its "
