@@ -1032,6 +1032,21 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 		return 1;
 
 	/*
+	 * The server chose the address, so it must not reach anywhere
+	 * the server itself, where we reached it, does not: a server on the
+	 * internet has no business moving us onto our own host or network.
+	 * A client may ignore a preferred_address (RFC 9000 9.6), and goes
+	 * on where it is.
+	 */
+	if (lws_sa46_scope(pref_sa46) == LWS_SA46_SCOPE_UNUSABLE ||
+	    lws_sa46_scope(pref_sa46) < lws_sa46_scope(&qn->path_sa46)) {
+		lwsl_wsi_notice(nwsi, "QUIC: ignoring preferred_address of "
+				"narrower scope than the server's");
+		qn->prefaddr_pending = 0;
+		return 0;
+	}
+
+	/*
 	 * Remember how to get back before we change anything, so the probe
 	 * timeout can revert to a fresh socket on the original server path
 	 * (and original DCID).  This is entered at most twice for one probe
