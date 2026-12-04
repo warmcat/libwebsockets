@@ -19,6 +19,10 @@ multihash one; it is off by default and needs a sha1 hash.  `"allow-private"`
 admits peers at private, loopback or link-local addresses, for a LAN
 deployment; by default only public addresses are kept, as BEP42 expects.
 
+A vhost has at most one dht.  The dht plugins each create their own, so a vhost
+can have a `"dht"` block or one dht plugin, not both: creating a second dht on
+a vhost fails, and so does the protocol that asked for it.
+
 ## Looking at the nodes' logs together
 
 A DHT's problems are usually between nodes, and their logs are on each node.

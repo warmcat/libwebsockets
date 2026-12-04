@@ -451,6 +451,9 @@ typedef struct lws_dht_info {
  *
  * \param info: initialization parameters
  *
+ * A vhost has at most one dht: creating another on a vhost that has one
+ * fails.  Use a vhost of its own for each dht.
+ *
  * \return pointer to DHT context or NULL on failure.
  */
 LWS_VISIBLE LWS_EXTERN struct lws_dht_ctx *

@@ -155,9 +155,7 @@ callback_lws_dht_store(struct lws *wsi, enum lws_callback_reasons reason,
 		/*
 		 * vhd->dht is owned by the vhost, and lws_vhost_destroy2()
 		 * already called lws_dht_destroy_all_on_vhost() on it before
-		 * getting here... it is also potentially shared with other
-		 * DHT protocols on the same vhost (lws_dht_create() hands back
-		 * the vhost's existing context).  Just drop our reference.
+		 * getting here.  Just drop our reference.
 		 */
 		if (vhd)
 			vhd->dht = NULL;
