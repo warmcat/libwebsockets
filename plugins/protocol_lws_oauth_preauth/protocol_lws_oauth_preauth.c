@@ -20,6 +20,14 @@
  * so nobody on the list can be freed meanwhile.  No other lws api is called
  * holding the lock, since CLOSED on another thread holds lws locks while it
  * waits for ours.
+ *
+ * What a device announces about itself, its name and serial, is only what it
+ * says: anybody can connect and announce any serial.  So the listeners know
+ * each device by an id we give its connection, and an identify goes to the
+ * connection with that id.  The device that blinks is then the one whose
+ * user_code the admin is looking at, even if another device claims the same
+ * serial; and a device announces once, so it can't change what it showed
+ * after it was identified.
  */
 
 #if !defined (LWS_PLUGIN_STATIC)
@@ -45,6 +53,7 @@ struct vhd_oauth_preauth {
 	struct lws_jwk jwk;
 	unsigned int max_devices;
 	unsigned int max_devices_per_peer;
+	uint32_t next_id; /* under lock */
 };
 
 struct pss_oauth_preauth {
@@ -54,17 +63,19 @@ struct pss_oauth_preauth {
 
 	int is_listener;
 	/* these, set before we are listed, are under vhd->lock after */
+	uint32_t id; /* a device's, what the listeners know it by */
 	char peer[LWS_HOST_KEY_LEN]; /* lws_get_peer_host_key() */
 	char serial[64];
 	char name[64];
 	char user_code[16];
 	uint64_t expires;
 
-	/* only our own thread uses these */
-	char tx_buf[512];
-	size_t tx_len;
-	int tx_pending;
+	/* only our own thread uses this */
+	struct lws_buflist *tx; /* each segment LWS_PRE, then one message */
 };
+
+/* a listener further behind than this is dropped rather than queued for */
+#define PREAUTH_TX_QUEUE_MAX		(32 * 1024)
 
 /* what is handed to a connection's own thread: an op, then any JSON */
 enum preauth_op {
@@ -85,15 +96,33 @@ preauth_op_cb(struct lws *wsi, void *buf, size_t len)
 
 	switch (p[0]) {
 	case PREAUTH_OP_SEND:
-		if (pss->tx_pending)
-			break;
+	{
+		uint8_t m[LWS_PRE + 512];
 		/* the copy is NUL-terminated, see preauth_hand() */
-		pss->tx_len = (size_t)lws_snprintf(pss->tx_buf + LWS_PRE,
-						   sizeof(pss->tx_buf) - LWS_PRE,
-						   "%s", p + 1);
-		pss->tx_pending = 1;
+		size_t n = strlen(p + 1);
+
+		if (n > sizeof(m) - LWS_PRE)
+			n = sizeof(m) - LWS_PRE;
+
+		/*
+		 * Each message is queued, so a listener that joins while
+		 * several devices wait sees all of them
+		 */
+		if (lws_buflist_total_len(&pss->tx) + n > PREAUTH_TX_QUEUE_MAX) {
+			lwsl_wsi_warn(wsi, "too far behind, dropping it");
+			lws_set_timeout(wsi, PENDING_TIMEOUT_KILLED_BY_PARENT,
+					LWS_TO_KILL_ASYNC);
+			break;
+		}
+		memcpy(m + LWS_PRE, p + 1, n);
+		if (lws_buflist_append_segment(&pss->tx, m, LWS_PRE + n) < 0) {
+			lws_set_timeout(wsi, PENDING_TIMEOUT_KILLED_BY_PARENT,
+					LWS_TO_KILL_ASYNC);
+			break;
+		}
 		lws_callback_on_writable(wsi);
 		break;
+	}
 	case PREAUTH_OP_EVICT:
 		lws_set_timeout(wsi, PENDING_TIMEOUT_KILLED_BY_PARENT,
 				LWS_TO_KILL_ASYNC);
@@ -291,6 +320,32 @@ preauth_json_str(const char *in, size_t len, const char *name, char *out,
 	return 1;
 }
 
+/* a listener's JSON about an announced device: call holding vhd->lock */
+static void
+preauth_joined_json(const struct pss_oauth_preauth *dpss, char *buf,
+		    size_t len)
+{
+	lws_snprintf(buf, len, "{\"event\":\"device_joined\",\"id\":%u,"
+		     "\"name\":\"%s\",\"serial\":\"%s\",\"user_code\":\"%s\","
+		     "\"expires\":%llu}", (unsigned int)dpss->id, dpss->name,
+		     dpss->serial, dpss->user_code,
+		     (unsigned long long)dpss->expires);
+}
+
+/* the decimal digits at v, al long, else nonzero */
+static int
+preauth_decimal(const char *v, size_t al, unsigned long long *out)
+{
+	*out = 0;
+	while (al--) {
+		if (*v < '0' || *v > '9')
+			return 1;
+		*out = (*out * 10) + (unsigned long long)(*v++ - '0');
+	}
+
+	return 0;
+}
+
 static int
 callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 			   void *user, void *in, size_t len)
@@ -349,7 +404,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 	case LWS_CALLBACK_ESTABLISHED:
 		pss->vhd = vhd;
 		pss->wsi = wsi;
-		pss->tx_pending = 0;
+		pss->tx = NULL;
 		pss->serial[0] = '\0';
 		pss->name[0] = '\0';
 		pss->user_code[0] = '\0';
@@ -405,8 +460,8 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 				struct pss_oauth_preauth *dpss = lws_container_of(d, struct pss_oauth_preauth, list);
 				if (dpss->serial[0]) {
 					char buf[512];
-					lws_snprintf(buf, sizeof(buf), "{\"event\":\"device_joined\",\"name\":\"%s\",\"serial\":\"%s\",\"user_code\":\"%s\",\"expires\":%llu}",
-						dpss->name, dpss->serial, dpss->user_code, (unsigned long long)dpss->expires);
+
+					preauth_joined_json(dpss, buf, sizeof(buf));
 					send_json(pss, buf);
 				}
 			} lws_end_foreach_dll(d);
@@ -416,6 +471,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 			pss->expires = lws_now_secs() + (5 * 60);
 
 			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
+			pss->id = ++vhd->next_id;
 			refused = preauth_make_room(vhd, pss->peer);
 			if (refused)
 				lwsl_wsi_warn(wsi, "rejecting device: too many pending devices (%u)", lws_dll2_count(
@@ -435,11 +491,14 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 		lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
 		if (!pss->is_listener && pss->serial[0]) {
 			char buf[512];
-			lws_snprintf(buf, sizeof(buf), "{\"event\":\"device_left\",\"serial\":\"%s\"}", pss->serial);
+			lws_snprintf(buf, sizeof(buf), "{\"event\":\"device_left\","
+				     "\"id\":%u,\"serial\":\"%s\"}",
+				     (unsigned int)pss->id, pss->serial);
 			broadcast_to_listeners(vhd, buf);
 		}
 		lws_dll2_remove(&pss->list);
 		lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
+		lws_buflist_destroy_all_segments(&pss->tx);
 		break;
 
 	case LWS_CALLBACK_RECEIVE:
@@ -463,13 +522,17 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 		}
 
 		if (pss->is_listener) {
-			char target_serial[64];
+			unsigned long long target;
+			const char *v;
+			size_t al;
 
+			/* {"cmd":"identify","id":<the id device_joined gave>} */
 			if (lws_json_simple_strcmp((const char *)in, len,
-						   "\"cmd\":", "identify") ||
-			    !preauth_json_str((const char *)in, len, "\"serial\":",
-					      target_serial,
-					      sizeof(target_serial)))
+						   "\"cmd\":", "identify"))
+				break;
+			v = lws_json_simple_find((const char *)in, len,
+						 "\"id\":", &al);
+			if (!v || !al || al > 10 || preauth_decimal(v, al, &target))
 				break;
 
 			lws_pthread_mutex_lock(&vhd->lock); /* vhd lock { */
@@ -479,7 +542,7 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 					lws_container_of(d,
 						struct pss_oauth_preauth, list);
 
-				if (!strcmp(dpss->serial, target_serial)) {
+				if (dpss->id == target && dpss->serial[0]) {
 					send_json(dpss, "{\"cmd\":\"identify\"}");
 					break;
 				}
@@ -493,10 +556,18 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 			     user_code[sizeof(pss->user_code)], ip[46],
 			     temp_name[256];
 
-			/* a device's announcement is recognised by its serial */
+			/*
+			 * a device's announcement is recognised by its serial,
+			 * and it gets to make one.  Only we write ours, so we
+			 * may read it unlocked
+			 */
+			if (pss->serial[0]) {
+				lwsl_wsi_info(wsi, "device already announced");
+				break;
+			}
 			if (!preauth_json_str((const char *)in, len,
 					      "\"serial\":", serial,
-					      sizeof(serial)))
+					      sizeof(serial)) || !serial[0])
 				break;
 
 			/* only we write ours, so we may read them unlocked */
@@ -527,28 +598,30 @@ callback_lws_oauth_preauth(struct lws *wsi, enum lws_callback_reasons reason,
 				    sizeof(pss->user_code));
 		}
 
-		if (pss->serial[0]) {
+		{
 			char buf[512];
 
-			lws_snprintf(buf, sizeof(buf),
-				     "{\"event\":\"device_joined\",\"name\":\"%s\","
-				     "\"serial\":\"%s\",\"user_code\":\"%s\","
-				     "\"expires\":%llu}",
-				     pss->name, pss->serial, pss->user_code,
-				     (unsigned long long)pss->expires);
+			preauth_joined_json(pss, buf, sizeof(buf));
 			broadcast_to_listeners(vhd, buf);
 		}
 		lws_pthread_mutex_unlock(&vhd->lock); /* } vhd lock */
 		break;
 
 	case LWS_CALLBACK_SERVER_WRITEABLE:
-		if (pss->tx_pending) {
-			int m = lws_write(wsi, (uint8_t *)pss->tx_buf + LWS_PRE, pss->tx_len, LWS_WRITE_TEXT);
-			if (m < 0)
-				return -1;
-			pss->tx_pending = 0;
-		}
+	{
+		uint8_t *m;
+		size_t ml = lws_buflist_next_segment_len(&pss->tx, &m);
+
+		if (!ml)
+			break;
+
+		if (lws_write(wsi, m + LWS_PRE, ml - LWS_PRE, LWS_WRITE_TEXT) <
+								(int)(ml - LWS_PRE))
+			return -1;
+		if (lws_buflist_use_segment(&pss->tx, ml))
+			lws_callback_on_writable(wsi);
 		break;
+	}
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:
 		if (vhd) {

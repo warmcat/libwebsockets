@@ -604,8 +604,10 @@ static const char * const canned_js =
         "}"
         "ws.onmessage=function(e){"
         "var m=JSON.parse(e.data);"
-        "if(m.event==='device_joined'){devs[m.serial]=m;draw();}"
-        "else if(m.event==='device_left'){delete devs[m.serial];draw();}"
+        /* keyed by the id the waiting room gave the connection: the serial
+         * is only what the device says, and two may say the same one */
+        "if(m.event==='device_joined'){devs[m.id]=m;draw();}"
+        "else if(m.event==='device_left'){delete devs[m.id];draw();}"
         "};"
         "}"
         "}"
