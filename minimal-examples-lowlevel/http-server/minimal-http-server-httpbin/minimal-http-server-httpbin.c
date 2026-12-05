@@ -12,6 +12,10 @@
  *
  * The routes respond to POSTs the same as GETs, after consuming the request
  * body.
+ *
+ * Like httpbin.org, it takes request headers of up to 8KiB, twice lws'
+ * default: /urlarg/ is for testing clients sending huge urls, and the url
+ * must not be what decides whether the rest of their headers fit.
  */
 
 #include <libwebsockets.h>
@@ -263,6 +267,8 @@ int main(int argc, const char **argv)
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS |
 		       LWS_SERVER_OPTION_HTTP_HEADERS_SECURITY_BEST_PRACTICES_ENFORCE;
+	/* room for a huge url and the headers that come with it */
+	info.max_http_header_data = 8192;
 
 	if (lws_cmdline_option(argc, argv, "-s")) {
 		info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
