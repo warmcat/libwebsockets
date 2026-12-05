@@ -1313,6 +1313,49 @@ bail:
 /*
  * Parses QUIC frames from a decrypted payload and routes them.
  */
+/*
+ * Whether a frame of this type may come in packets of this level: RFC 9000
+ * 12.4, Table 3, and 12.5.  Initial and Handshake packets carry only
+ * PADDING, PING, ACK, CRYPTO and QUIC's own CONNECTION_CLOSE; 0-RTT packets
+ * everything but ACK, CRYPTO, HANDSHAKE_DONE, NEW_TOKEN, PATH_RESPONSE and
+ * RETIRE_CONNECTION_ID; 1-RTT packets everything.  So QUIC's own
+ * CONNECTION_CLOSE comes in any, and a PATH_CHALLENGE in 0-RTT too.
+ *
+ * A type we don't know is let through here, to be refused as one unknown,
+ * with FRAME_ENCODING_ERROR (12.4), where the frames are taken apart.
+ */
+static int
+lws_quic_frame_permitted(uint64_t type, int level)
+{
+	if (level == LWS_QUIC_LEVEL_APP)
+		return 1;
+
+	switch (type) {
+	case LWS_QUIC_FT_PADDING:
+	case LWS_QUIC_FT_PING:
+	case LWS_QUIC_FT_CONNECTION_CLOSE:
+		return 1;
+	case LWS_QUIC_FT_ACK:
+	case LWS_QUIC_FT_ACK_ECN:
+	case LWS_QUIC_FT_CRYPTO:
+		return level != LWS_QUIC_LEVEL_EARLY;
+	case LWS_QUIC_FT_NEW_TOKEN:
+	case LWS_QUIC_FT_PATH_RESPONSE:
+	case LWS_QUIC_FT_RETIRE_CONNECTION_ID:
+	case LWS_QUIC_FT_HANDSHAKE_DONE:
+		return 0;
+	default:
+		break;
+	}
+
+	/* the rest of the types we know go in 0-RTT and 1-RTT */
+	if (type <= LWS_QUIC_FT_HANDSHAKE_DONE ||
+	    type == LWS_QUIC_FT_DATAGRAM || type == LWS_QUIC_FT_DATAGRAM + 1)
+		return level == LWS_QUIC_LEVEL_EARLY;
+
+	return 1;
+}
+
 int
 lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payload_len, const lws_sockaddr46 *sa46)
 {
@@ -1352,38 +1395,8 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			qn->rx_has_non_probing = 1;
 		}
 
-		/* Epoch Gating (RFC 9000 12.5) */
-		int is_allowed = 0;
-		switch (type) {
-		case LWS_QUIC_FT_PADDING:
-		case LWS_QUIC_FT_PING:
-			is_allowed = 1; /* Allowed in all spaces */
-			break;
-		case LWS_QUIC_FT_CRYPTO:
-		case LWS_QUIC_FT_ACK:
-		case LWS_QUIC_FT_ACK_ECN:
-		case 0x1c: /* CONNECTION_CLOSE */
-			/* Allowed in all spaces except 0-RTT (EARLY) */
-			if (level != LWS_QUIC_LEVEL_EARLY)
-				is_allowed = 1;
-			break;
-		case 0x1d: /* CONNECTION_CLOSE_APP */
-			/* Allowed in 0-RTT and 1-RTT */
-			if (level == LWS_QUIC_LEVEL_EARLY || level == LWS_QUIC_LEVEL_APP)
-				is_allowed = 1;
-			break;
-		case 0x07: /* NEW_TOKEN */
-			/* Allowed in 1-RTT */
-			if (level == LWS_QUIC_LEVEL_APP)
-				is_allowed = 1;
-			break;
-		default:
-			/* All other frames allowed in 0-RTT and 1-RTT */
-			if (level == LWS_QUIC_LEVEL_EARLY || level == LWS_QUIC_LEVEL_APP)
-				is_allowed = 1;
-			break;
-		}
-
+		/* Which packets the frame may come in (RFC 9000 12.4, 12.5) */
+		int is_allowed = lws_quic_frame_permitted(type, level);
 		if (!is_allowed) {
 			lwsl_wsi_notice(nwsi, "QUIC RX: Frame type 0x%x not allowed in encryption level %d", (unsigned int)type, level);
 			lws_quic_enter_closing_state(nwsi, LWS_QUIC_ERR_PROTOCOL_VIOLATION, type, 0);
@@ -1771,10 +1784,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 
 		case LWS_QUIC_FT_PATH_CHALLENGE:
 		case LWS_QUIC_FT_PATH_RESPONSE: {
-			if (level != LWS_QUIC_LEVEL_APP) {
-				lwsl_wsi_notice(nwsi, "QUIC RX: PATH_CHALLENGE/RESPONSE not allowed in non 1-RTT packets");
-				return -2; /* PROTOCOL_VIOLATION */
-			}
+			/* lws_quic_frame_permitted() kept a response to 1-RTT */
 			if (pos + 8 > payload_len) return -1;
 			uint8_t path_data[8];
 			memcpy(path_data, &payload[pos], 8);
@@ -1913,7 +1923,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			}
 			break;
 
-		case 0x07: { /* NEW_TOKEN */
+		case LWS_QUIC_FT_NEW_TOKEN: {
 			uint64_t token_len;
 			consumed = lws_quic_parse_varint(&payload[pos], payload_len - pos, &token_len);
 			if (!consumed) return -1;
