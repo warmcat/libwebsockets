@@ -1480,17 +1480,24 @@ lws_rx_is_early_data(struct lws *wsi)
 /*
  * RFC 9000 10.3.2: the Stateless Reset token for one of our connection IDs,
  * a keyed hash of it, so we can work it out again for a CID of a connection
- * we no longer have, and nobody without the context's secret can
+ * we no longer have, and nobody without the secret can.
+ *
+ * vh is the vhost of the listener the connection came in on: it issued the
+ * CID, and only its listeners, and the vhosts sharing them, receive packets
+ * for it.  Each vhost has its own secret, so another vhost's listener, asked
+ * about a CID it never issued, resets with a token that ends nothing.  With
+ * one secret for all, it would be an oracle for the tokens of every vhost's
+ * connections (RFC 9000 10.3.2).
  */
 int
-lws_quic_stateless_reset_token(struct lws_context *cx, const uint8_t *cid,
+lws_quic_stateless_reset_token(struct lws_vhost *vh, const uint8_t *cid,
 			       size_t cid_len, uint8_t *token)
 {
 	uint8_t md[LWS_GENHASH_LARGEST];
 	struct lws_genhmac_ctx ctx;
 
-	if (lws_genhmac_init(&ctx, LWS_GENHMAC_TYPE_SHA256, cx->quic_sr_secret,
-			     sizeof(cx->quic_sr_secret)))
+	if (lws_genhmac_init(&ctx, LWS_GENHMAC_TYPE_SHA256, vh->quic_sr_secret,
+			     sizeof(vh->quic_sr_secret)))
 		return 1;
 
 	if (lws_genhmac_update(&ctx, cid, cid_len)) {

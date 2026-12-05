@@ -1210,8 +1210,6 @@ struct lws_context {
 
 #if defined(LWS_ROLE_QUIC)
 	uint8_t quic_retry_secret[16];
-	/* keys our QUIC Stateless Reset tokens, lws_quic_stateless_reset_token() */
-	uint8_t quic_sr_secret[32];
 #endif
 };
 

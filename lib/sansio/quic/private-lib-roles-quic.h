@@ -1420,7 +1420,7 @@ struct _lws_quic_related {
 
 
 int
-lws_quic_stateless_reset_token(struct lws_context *cx, const uint8_t *cid,
+lws_quic_stateless_reset_token(struct lws_vhost *vh, const uint8_t *cid,
 			       size_t cid_len, uint8_t *token);
 
 int

@@ -2578,7 +2578,7 @@ lws_quic_send_stateless_reset(struct lws *lwsi, const struct lws_quic_cid *dcid,
 
 	if (lws_get_random(lwsi->a.context, sr, len - LWS_QUIC_SR_TOKEN_LEN) !=
 					len - LWS_QUIC_SR_TOKEN_LEN ||
-	    lws_quic_stateless_reset_token(lwsi->a.context, dcid->id, dcid->len,
+	    lws_quic_stateless_reset_token(lwsi->a.vhost, dcid->id, dcid->len,
 					   &sr[len - LWS_QUIC_SR_TOKEN_LEN]))
 		return;
 	sr[0] = (uint8_t)((sr[0] & 0x3f) | 0x40); /* short header, fixed bit */
@@ -3359,7 +3359,8 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 				 */
 				uint8_t srt[LWS_QUIC_SR_TOKEN_LEN];
 
-				if (lws_quic_stateless_reset_token(wsi->a.context,
+				/* the listener's, see the function */
+				if (lws_quic_stateless_reset_token(wsi->a.vhost,
 						nwsi->quic.qn->loc_cid.id,
 						nwsi->quic.qn->loc_cid.len, srt))
 					goto tp_overflow;
@@ -3491,7 +3492,7 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
                                                 memcpy(nwsi->quic.qn->prefaddr_rem_cid.id, pb, 8);
                                         }
                                         /* Stateless Reset Token, for that CID */
-                                        if (lws_quic_stateless_reset_token(wsi->a.context,
+                                        if (lws_quic_stateless_reset_token(wsi->a.vhost,
                                                         pb, 8, pb + 8))
                                                 goto tp_overflow;
                                         pb += 8 + LWS_QUIC_SR_TOKEN_LEN;

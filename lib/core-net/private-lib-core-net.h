@@ -935,6 +935,10 @@ struct lws_vhost {
 #endif
 	uint32_t		quic_mtu;
 	uint32_t		quic_max_idle_ms; /* TP max_idle_timeout we send */
+#if defined(LWS_ROLE_QUIC)
+	/* keys our QUIC Stateless Reset tokens, lws_quic_stateless_reset_token() */
+	uint8_t			quic_sr_secret[32];
+#endif
 	/*
 	 * bitmap, one bit per protocol on the vhost, set when that protocol's
 	 * PROTOCOL_INIT succeeded; sized for count_protocols (a vhost can carry
