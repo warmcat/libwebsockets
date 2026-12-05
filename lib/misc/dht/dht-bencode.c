@@ -772,27 +772,31 @@ lws_dht_reply_nodes(struct lws_dht_ctx *ctx, struct lws_dht_mparams *mp,
 		memcpy(ih->id, sr->id->id, ih->len);
 	}
 #endif
-	if (bound && ih->len && mp->token_len > 0 && ctx->cb)
-		(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_TOKEN, ih, mp->token,
-			   mp->token_len, from, fromlen);
+	if (bound && ih->len && mp->token_len > 0)
+		lws_dht_emit(ctx, LWS_DHT_EVENT_TOKEN, ih, mp->token,
+			     mp->token_len, from, fromlen);
 
 	if (mp->values_len > 0 || mp->values6_len > 0) {
 		lwsl_dht_rx("%s: Got values (%d+%d)\n", __func__, (int)(mp->values_len / LWS_DHT_NODE_INFO_IP4_VLEN), (int)(mp->values6_len / LWS_DHT_NODE_INFO_IP6_VLEN));
-		if (ctx->cb) {
+		{
 #if defined(LWS_WITH_DHT_BACKEND)
+			/* to whoever started the search */
 			if (sr) {
+				lws_dht_callback_t *scb = lws_dht_search_cb(ctx, sr);
+				void *scl = lws_dht_search_closure(ctx, sr);
 				int j, j6;
+
 				for (j = 0; j < (int)mp->values_len; j += LWS_DHT_NODE_INFO_IP4_VLEN)
-					(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_VALUES, sr->id, mp->values + j, LWS_DHT_NODE_INFO_IP4_VLEN, from, fromlen);
+					scb(scl, LWS_DHT_EVENT_VALUES, sr->id, mp->values + j, LWS_DHT_NODE_INFO_IP4_VLEN, from, fromlen);
 				for (j6 = 0; j6 < (int)mp->values6_len; j6 += LWS_DHT_NODE_INFO_IP6_VLEN)
-					(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_VALUES6, sr->id, mp->values6 + j6, LWS_DHT_NODE_INFO_IP6_VLEN, from, fromlen);
+					scb(scl, LWS_DHT_EVENT_VALUES6, sr->id, mp->values6 + j6, LWS_DHT_NODE_INFO_IP6_VLEN, from, fromlen);
 			}
 #else
 			int j, j6;
 			for (j = 0; j < (int)mp->values_len; j += LWS_DHT_NODE_INFO_IP4_VLEN)
-				(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_VALUES, NULL, mp->values + j, LWS_DHT_NODE_INFO_IP4_VLEN, from, fromlen);
+				lws_dht_emit(ctx, LWS_DHT_EVENT_VALUES, NULL, mp->values + j, LWS_DHT_NODE_INFO_IP4_VLEN, from, fromlen);
 			for (j6 = 0; j6 < (int)mp->values6_len; j6 += LWS_DHT_NODE_INFO_IP6_VLEN)
-				(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_VALUES6, NULL, mp->values6 + j6, LWS_DHT_NODE_INFO_IP6_VLEN, from, fromlen);
+				lws_dht_emit(ctx, LWS_DHT_EVENT_VALUES6, NULL, mp->values6 + j6, LWS_DHT_NODE_INFO_IP6_VLEN, from, fromlen);
 #endif
 		}
 	}
@@ -902,9 +906,6 @@ lws_dht_rx_error(struct lws_dht_ctx *ctx, const struct lws_dht_mparams *mp,
 		    mp->error_code, (int)mp->error_msg_len,
 		    (const char *)mp->error_msg, (int)mp->tid_len);
 
-	if (!ctx->cb)
-		return;
-
 	memset(&ei, 0, sizeof(ei));
 	ei.tid		= mp->tid;
 	ei.tid_len	= mp->tid_len;
@@ -912,8 +913,8 @@ lws_dht_rx_error(struct lws_dht_ctx *ctx, const struct lws_dht_mparams *mp,
 	ei.message_len	= mp->error_msg_len;
 	ei.code		= mp->error_code;
 
-	ctx->cb(ctx->closure, LWS_DHT_EVENT_ERROR, NULL, &ei, sizeof(ei),
-		from, fromlen);
+	lws_dht_emit(ctx, LWS_DHT_EVENT_ERROR, NULL, &ei, sizeof(ei),
+		     from, fromlen);
 }
 
 /*
@@ -1503,9 +1504,8 @@ skip_ip_tracking:
 		/* Acknowledge the NOTIFY so the sender marks us as delivered */
 		lws_dht_send_ack(ctx, from, fromlen, mp.tid, mp.tid_len);
 
-		if (ctx->cb) {
-			(*ctx->cb)(ctx->closure, LWS_DHT_EVENT_NOTIFY, mp.info_hash, mp.data, mp.data_len, from, fromlen);
-		}
+		lws_dht_emit(ctx, LWS_DHT_EVENT_NOTIFY, mp.info_hash, mp.data,
+			     mp.data_len, from, fromlen);
 		break;
 
 	case DHT_DATA:

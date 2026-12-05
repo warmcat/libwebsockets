@@ -172,7 +172,8 @@ lws_dht_periodic_cb(lws_sorted_usec_list_t *sul)
 			struct search *sr = lws_container_of(d, struct search, list);
 
 			if (!sr->done && sr->step_time + 5 <= ctx->now)
-				search_step(ctx, sr, ctx->cb, ctx->closure);
+				search_step(ctx, sr, lws_dht_search_cb(ctx, sr),
+					    lws_dht_search_closure(ctx, sr));
 		} lws_end_foreach_dll_safe(d, d1);
 
 		ctx->search_time = 0;

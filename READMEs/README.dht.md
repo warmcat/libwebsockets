@@ -19,9 +19,13 @@ multihash one; it is off by default and needs a sha1 hash.  `"allow-private"`
 admits peers at private, loopback or link-local addresses, for a LAN
 deployment; by default only public addresses are kept, as BEP42 expects.
 
-A vhost has at most one dht.  The dht plugins each create their own, so a vhost
-can have a `"dht"` block or one dht plugin, not both: creating a second dht on
-a vhost fails, and so does the protocol that asked for it.
+A vhost has at most one dht: creating a second on a vhost fails.  Protocols
+that run over a dht, each with its own verbs, can share the vhost's one with
+`lws_dht_attach()`, and each then gets the dht's events at its own callback.
+The `lws-dht-dnssec` and `lws-dht-object-store` plugins do this: they attach to
+the vhost's dht if it has one, a `"dht"` block's or the other plugin's, and
+create it from their own dht pvos only if it has none.  The dht's settings are
+those of whatever created it.
 
 ## Looking at the nodes' logs together
 
