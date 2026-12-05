@@ -104,10 +104,12 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		if (lws_get_socket_fd(lws_get_network_wsi(wsi)) ==
 							LWS_SOCK_INVALID)
 			lws_strncpy(st.over, "h3", sizeof(st.over));
+#if defined(LWS_ROLE_H2)
+		else if (lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_COLON_PATH))
+			lws_strncpy(st.over, "h2", sizeof(st.over));
+#endif
 		else
-			lws_strncpy(st.over, lws_hdr_total_length(wsi,
-					WSI_TOKEN_HTTP_COLON_PATH) ?
-					"h2" : "h1", sizeof(st.over));
+			lws_strncpy(st.over, "h1", sizeof(st.over));
 
 		pss->resp_len = (size_t)lws_snprintf(&pss->resp[LWS_PRE],
 				sizeof(pss->resp) - LWS_PRE, "ok");
