@@ -4750,14 +4750,19 @@ stateless_reset:
 		lwsl_wsi_notice(wsi, "QUIC RX: Stateless reset token matched! Terminating connection silently.");
 		/* the peer forgot the connection: what it left unanswered may go again */
 		nwsi->quic.qn->peer_gone_graceful = 1;
+		/*
+		 * Draining (RFC 9000 10.3.1): nothing more may be sent on it,
+		 * so no CONNECTION_CLOSE of ours goes out as it closes, whether
+		 * the datagram came on the connection's own wsi (a client's)
+		 * or a listener's
+		 */
+		nwsi->quic.qn->is_closing = 1;
 		if (nwsi == wsi)
 			return LWS_HPI_RET_PLEASE_CLOSE_ME;
 		/*
 		 * as for a peer CONNECTION_CLOSE (C-471): the close frees nwsi
-		 * and the loop head reads it, and it is a silent end, no
-		 * CONNECTION_CLOSE of ours goes out
+		 * and the loop head reads it
 		 */
-		nwsi->quic.qn->is_closing = 1;
 		lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NORMAL,
 				   "quic stateless reset");
 		nwsi = NULL;
