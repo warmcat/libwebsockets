@@ -1105,7 +1105,9 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 /*
  * Find a server connection on this listener by DCID: either the CID we
  * allocated for the connection, the original client DCID (it may not have
- * switched yet), or the preferred_address CID we advertised (RFC 9000 9.6).
+ * switched yet), the CID of our Retry, which the client's Initials go to
+ * until it switches, or the preferred_address CID we advertised (RFC 9000
+ * 9.6).
  */
 struct lws *
 lws_quic_find_child_by_dcid(struct lws *listener,
@@ -1130,6 +1132,9 @@ lws_quic_find_child_by_dcid(struct lws *listener,
 		     !memcmp(w->quic.qn->loc_cid.id, dcid->id, dcid->len)) ||
 		    (w->quic.qn->orig_dcid.len == dcid->len &&
 		     !memcmp(w->quic.qn->orig_dcid.id, dcid->id, dcid->len)) ||
+		    (w->quic.qn->initial_dcid.len == dcid->len &&
+		     !memcmp(w->quic.qn->initial_dcid.id, dcid->id,
+			     dcid->len)) ||
 		    (w->quic.qn->prefaddr_rem_cid.len == dcid->len &&
 		     !memcmp(w->quic.qn->prefaddr_rem_cid.id, dcid->id,
 			     dcid->len)))
@@ -3117,7 +3122,11 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 			return LWS_HPI_RET_HANDLED;
 		}
 
-		struct lws_quic_cid valid_retry_scid;
+		/*
+		 * The DCID of the client's first Initial: this one's, unless it
+		 * answers our Retry, when its token tells us
+		 */
+		struct lws_quic_cid valid_retry_scid, odcid = dcid;
 		memset(&valid_retry_scid, 0, sizeof(valid_retry_scid));
 		if (getenv("LWS_QUIC_FORCE_RETRY")) {
 			int scid_pos_tmp = 6 + dcid_len;
@@ -3177,8 +3186,18 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 				return LWS_HPI_RET_HANDLED;
 
 			} else {
-				if (lws_quic_validate_retry_token(wsi, &p[t_off + t_cons], (size_t)t_len, peer_ip, peer_ip_len, &dcid, &valid_retry_scid)) {
+				if (lws_quic_validate_retry_token(wsi, &p[t_off + t_cons], (size_t)t_len, peer_ip, peer_ip_len, &odcid, &valid_retry_scid)) {
 					lwsl_wsi_notice(wsi, "QUIC RX: Invalid Retry Token, dropping Initial packet");
+					return LWS_HPI_RET_HANDLED;
+				}
+				/*
+				 * A client answering our Retry sends to the CID
+				 * we chose in it (RFC 9000 17.2.5.2), and its
+				 * Initial keys are made from that (RFC 9001 5.2)
+				 */
+				if (valid_retry_scid.len != dcid.len ||
+				    memcmp(valid_retry_scid.id, dcid.id, dcid.len)) {
+					lwsl_wsi_notice(wsi, "QUIC RX: Retry token for another CID, dropping Initial packet");
 					return LWS_HPI_RET_HANDLED;
 				}
 			}
@@ -3288,7 +3307,7 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 		nwsi->quic.qn->peer_iscid_set = 1;
 
 		/* Save the original DCID to route subsequent Initial packets */
-		nwsi->quic.qn->orig_dcid = dcid;
+		nwsi->quic.qn->orig_dcid = odcid;
 
 		nwsi->quic.qn->retry_scid = valid_retry_scid;
 
@@ -3522,7 +3541,10 @@ tp_ok:
 		wsi->mux_listener = 1;
 		lws_wsi_mux_insert(nwsi, wsi, nwsi->mux.my_sid);
 
-		/* Derive the Initial keys using the client's initial DCID */
+		/*
+		 * Derive the Initial keys from this Initial's DCID: the
+		 * client's first one, or after our Retry, the CID we chose
+		 */
 		if (lws_quic_derive_initial_keys(nwsi, &dcid)) {
 			lwsl_wsi_err(wsi, "QUIC RX: Initial key derivation failed");
 			lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS, "keys failed");
@@ -3714,17 +3736,24 @@ tp_ok:
 								n = 0;
 								break;
 							}
+							/*
+							 * Our Initial keys are made
+							 * from the CID the server
+							 * chose now (RFC 9001 5.2),
+							 * and the new ones start the
+							 * Initial packet number space
+							 * again.  Failing, they
+							 * replace nothing.
+							 */
+							if (lws_quic_derive_initial_keys(nwsi, &pscid)) {
+								lwsl_wsi_err(wsi, "QUIC RX: Initial key derivation failed");
+								n = 0;
+								break;
+							}
 							nwsi->quic.qn->retry_scid = pscid;
 							nwsi->quic.qn->rem_cid = pscid;
 							nwsi->quic.qn->retry_token_len = tag_pos - tok_pos;
 							memcpy(nwsi->quic.qn->retry_token, &p[tok_pos], nwsi->quic.qn->retry_token_len);
-							
-							/* RFC 9000 17.2.5.1: The client MUST NOT change the cryptographic keys it uses for Initial packets */
-							/* But it MUST reset its Initial packet number space */
-							if (nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL]) {
-								nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL]->pn_tx = 0;
-								nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL]->pn_rx_largest = 0;
-							}
 							nwsi->quic.qn->highest_rx_pn[LWS_QUIC_LEVEL_INITIAL] = 0;
 							nwsi->quic.qn->rx_pn_bitmask[LWS_QUIC_LEVEL_INITIAL] = 0;
 

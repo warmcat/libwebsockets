@@ -670,6 +670,12 @@ struct lws_quic_netconn {
 	uint8_t                 rem_stateless_reset_token[16];
 	struct lws_quic_cid	orig_dcid; /* the client's first Initial's DCID */
 	/*
+	 * What our Initial keys are made from: the client's first Initial's
+	 * DCID, or after a Retry, the CID the server chose in it (RFC 9001
+	 * 5.2).  A server takes the client's Initials to it as its own.
+	 */
+	struct lws_quic_cid	initial_dcid;
+	/*
 	 * The SCID of the peer's first Initial, which its
 	 * initial_source_connection_id transport parameter must repeat
 	 * (RFC 9000 7.3)

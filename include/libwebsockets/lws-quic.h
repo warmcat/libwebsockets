@@ -203,17 +203,18 @@ lws_quic_initiate_key_update(struct lws *wsi);
  * \param pn_offset: where the packet number is in pkt
  * \param pn_len: the packet number's length, 1 .. 4
  * \param pn: the full packet number
- * \param odcid: the DCID of the client's first Initial, or NULL if this is
- *		 one of its first flight, whose own DCID it is
+ * \param odcid: the DCID the client's Initial keys are made from, or NULL
+ *		 if that is this packet's own DCID
  * \param odcid_len: odcid's length, 0 .. 20
  *
  * Initial packets are protected with keys anyone can derive from the DCID
- * of the client's first Initial (RFC 9001 5.2), so this is what a client
- * does to its own Initial, for whatever needs to give a server Initials of
- * a plaintext it chooses: tests, and fuzzing the server's Initial
- * processing past its AEAD.  A client's Initials after the server answered
- * go to the server's SCID, but are still protected with keys from that
- * first DCID: give it as odcid for those.  Only QUIC v1.
+ * of the client's first Initial, or after a Retry, the CID the server chose
+ * in it (RFC 9001 5.2), so this is what a client does to its own Initial,
+ * for whatever needs to give a server Initials of a plaintext it chooses:
+ * tests, and fuzzing the server's Initial processing past its AEAD.  A
+ * client's Initials after the server answered go to the server's SCID, but
+ * are still protected with keys from that DCID: give it as odcid for those.
+ * Only QUIC v1.
  *
  * pkt must be a long header v1 Initial, the packet number length bits of
  * its first byte 0 (they are set here), and its Length field must already
