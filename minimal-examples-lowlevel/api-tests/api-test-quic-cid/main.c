@@ -103,9 +103,12 @@ static void
 send_to(struct lws *from, const lws_sockaddr46 *sa, const uint8_t *buf,
 	size_t len)
 {
-	(void)sendto(lws_get_socket_fd(from), (const char *)buf,
-		     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(sa),
-		     sa46_socklen(sa));
+	lws_sockfd_type fd = lws_get_socket_fd(from);
+
+	if (fd != LWS_SOCK_INVALID)
+		(void)sendto(fd, (const char *)buf,
+			     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(sa),
+			     sa46_socklen(sa));
 }
 
 /*
