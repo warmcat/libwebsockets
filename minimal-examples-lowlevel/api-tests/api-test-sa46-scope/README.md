@@ -9,7 +9,8 @@ have no business directing us, like our own host or network.
 The test checks addresses on and either side of the edges of the
 special-purpose ranges in the IANA IPv4 and IPv6 registries, and IPv6 addresses
 that carry an IPv4 one (IPv4-mapped, NAT64 and 6to4), which must have the scope
-of the IPv4 address they carry.  The IPv6 cases need `LWS_WITH_IPV6`.
+of the IPv4 address they carry.  The IPv6 cases need `LWS_WITH_IPV6`, and the
+test is only built with `LWS_WITH_NETWORK`.
 
 ## Run
 
