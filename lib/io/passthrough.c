@@ -989,6 +989,8 @@ bail:
 #define LWS_QPT_MAX_HEARSAY		1024	/* of those, unproven */
 #define LWS_QPT_REFUSED_LOG_US		(10 * LWS_US_PER_SEC)
 #define LWS_QPT_MAX_PENDING		64
+#define LWS_QPT_PENDING_PER_HOST	8	/* one host's share of those */
+#define LWS_QPT_FLOWS_PER_HOST		(LWS_QPT_MAX_FLOWS / 8)
 #define LWS_QPT_MAX_CIDS		4
 #define LWS_QPT_MAX_DGRAM		4096
 
@@ -1011,7 +1013,9 @@ typedef struct lws_qpt_flow {
 						 * listener the client reaches */
 	lws_sockaddr46		client;		/* where it is now */
 	lws_sockaddr46		prev_client;	/* where it was before */
-	lws_usec_t		last;
+	char			host[LWS_HOST_KEY_LEN]; /* the client's, it
+						 * came from first */
+	lws_usec_t		last;		/* the server last sent it */
 	struct lws_quic_cid	client_scid;	/* the CID the client chose,
 						 * the server's long headers'
 						 * DCID */
@@ -1042,6 +1046,7 @@ typedef struct lws_qpt_pending {
 						 * its thread may drive it, and it
 						 * is dropped when lw goes */
 	struct lws_quic_cid	dcid;
+	char			host[LWS_HOST_KEY_LEN]; /* who sent it */
 	lws_dll2_owner_t	held;		/* lws_qpt_dgram_t */
 	uint8_t			crypto[LWS_TLS_CH_MAX];
 	uint8_t			have[LWS_TLS_CH_MAX / 8];
@@ -1714,6 +1719,29 @@ lws_qpt_listener_has_passthrough(struct lws_vhost *lv)
 }
 
 /*
+ * Anybody can send us Initials from addresses they make up, so one host, an
+ * IPv4 address or IPv6 /64, only gets a share of the pending Initials and of
+ * the flows, and can't keep everybody else's out by filling them
+ */
+static int
+lws_qpt_host_has(lws_dll2_owner_t *owner, int flows, const char *host,
+		 int share)
+{
+	int n = 0;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(owner)) {
+		const char *h = flows ?
+			lws_container_of(d, lws_qpt_flow_t, list)->host :
+			lws_container_of(d, lws_qpt_pending_t, list)->host;
+
+		if (!strcmp(h, host) && ++n >= share)
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
+/*
  * Decide what the pending Initial is, now that more of its ClientHello may be
  * here.  Returns 1 if the datagram that brought it was taken, 0 if it goes on
  * to the quic role.
@@ -1748,7 +1776,9 @@ lws_qpt_decide(struct lws *listener, lws_qpt_pending_t *pd,
 		vh = lws_qpt_vhost(listener->a.vhost, name);
 
 	if (!vh ||
-	    lws_dll2_count(&cx->pt_qflow_owner) >= LWS_QPT_MAX_FLOWS) {
+	    lws_dll2_count(&cx->pt_qflow_owner) >= LWS_QPT_MAX_FLOWS ||
+	    lws_qpt_host_has(&cx->pt_qflow_owner, 1, pd->host,
+			     LWS_QPT_FLOWS_PER_HOST)) {
 		/* not ours: the quic role gets them all, this one last */
 		lws_qpt_release_local(pd, local);
 		lws_qpt_pending_destroy(pd);
@@ -1766,6 +1796,7 @@ lws_qpt_decide(struct lws *listener, lws_qpt_pending_t *pd,
 	}
 	f->vh = vh;
 	f->client = *peer;
+	lws_strncpy(f->host, pd->host, sizeof(f->host));
 	f->last = lws_now_usecs();
 	lws_dll2_add_tail(&f->list, &cx->pt_qflow_owner);
 	if (lws_qpt_flow_add_cid(cx, f, &pd->dcid)) {
@@ -1809,6 +1840,7 @@ lws_quic_passthrough_rx(struct lws *listener, uint8_t *buf, size_t len,
 {
 	struct lws_context *cx = listener->a.context;
 	struct lws_quic_cid dcid, scid, k;
+	char host[LWS_HOST_KEY_LEN];
 	lws_dll2_owner_t local;
 	lws_qpt_pending_t *pd;
 	lws_qpt_flow_t *f;
@@ -1849,7 +1881,11 @@ lws_quic_passthrough_rx(struct lws *listener, uint8_t *buf, size_t len,
 						       sizeof(pa));
 			lwsl_vhost_info(f->vh, "quic flow seen from %s", pa);
 		}
-		f->last = lws_now_usecs();
+		/*
+		 * Not f->last: anybody who knows the CID, as whoever made the
+		 * flow does, can send this.  Only the server's answers keep a
+		 * flow, see lws_qpt_from_server()
+		 */
 		lws_qpt_flow_routed(f, &k);
 		lws_qpt_to_server(f, buf, len, peer);
 		ret = 1;
@@ -1871,10 +1907,13 @@ lws_quic_passthrough_rx(struct lws *listener, uint8_t *buf, size_t len,
 		 * client's later Initials carry the CID its server chose,
 		 * whose keys can't be derived from it
 		 */
+		lws_sa46_host_key(peer, host, sizeof(host));
 		if (!initial || lws_quic_find_child_by_dcid(listener, &dcid) ||
 		    !lws_qpt_listener_has_passthrough(listener->a.vhost) ||
 		    lws_dll2_count(&cx->pt_qpending_owner) >=
 							LWS_QPT_MAX_PENDING ||
+		    lws_qpt_host_has(&cx->pt_qpending_owner, 0, host,
+				     LWS_QPT_PENDING_PER_HOST) ||
 		    lws_qpt_maps(cx))
 			goto bail;
 
@@ -1885,6 +1924,7 @@ lws_quic_passthrough_rx(struct lws *listener, uint8_t *buf, size_t len,
 		pd->lv = listener->a.vhost;
 		pd->lw = listener;
 		pd->dcid = k;
+		lws_strncpy(pd->host, host, sizeof(pd->host));
 		if (!lws_map_item_create(cx->pt_qpending,
 					 (const lws_map_key_t)&k, sizeof(k),
 					 (const lws_map_value_t)&pd,
@@ -1972,6 +2012,9 @@ lws_qpt_from_server(struct lws *wsi, const uint8_t *buf, size_t len)
 	} lws_end_foreach_dll(d);
 	if (!f)
 		goto bail;
+
+	/* the server still talks to the client: the flow is live */
+	f->last = lws_now_usecs();
 
 	/*
 	 * The server's connection IDs, which the client goes on to use: from
