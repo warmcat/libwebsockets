@@ -156,6 +156,7 @@ struct srv_pss {
 	char			mqtt;
 };
 
+#if defined(LWS_ROLE_MQTT)
 static size_t
 vbi_decode(const uint8_t *buf, size_t len, uint32_t *remlen)
 {
@@ -254,15 +255,41 @@ srv_mqtt_packet(struct lws *wsi, struct srv_pss *pss, uint8_t type,
 	return 0;
 }
 
+/* issue each whole mqtt packet we have: nonzero means hang up */
+
+static int
+srv_mqtt_rx(struct lws *wsi, struct srv_pss *pss)
+{
+	uint32_t remlen;
+	size_t o = 0, hl;
+
+	while (pss->rx_len - o >= 2) {
+		hl = vbi_decode(pss->rx + o + 1, pss->rx_len - o - 1, &remlen);
+		if (!hl || pss->rx_len - o - 1 - hl < remlen)
+			break;
+		if (srv_mqtt_packet(wsi, pss, pss->rx[o],
+				    pss->rx + o + 1 + hl, remlen))
+			return 1;
+		o += 1 + hl + remlen;
+	}
+	if (o) {
+		memmove(pss->rx, pss->rx + o, pss->rx_len - o);
+		pss->rx_len -= o;
+	}
+	if (pss->tx_len)
+		lws_callback_on_writable(wsi);
+
+	return 0;
+}
+#endif
+
 static int
 callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	     void *in, size_t len)
 {
 	struct srv_pss *pss = (struct srv_pss *)user;
 	leg_t *l = &legs[cur_leg];
-	uint32_t remlen;
-	size_t o, hl;
-	char *eol;
+	const char *eol;
 
 	switch (reason) {
 	case LWS_CALLBACK_RAW_ADOPT:
@@ -278,44 +305,25 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		pss->rx_len += len;
 		pss->rx[pss->rx_len] = '\0';
 
+#if defined(LWS_ROLE_MQTT)
 		if (pss->rx[0] == (LMQCP_CTOS_CONNECT << 4))
 			pss->mqtt = 1;
 
-		if (!pss->mqtt) {
-			/* the request line is all we want */
-			eol = strstr((const char *)pss->rx, "\r\n");
-			if (!eol)
-				break;
-			lws_strnncpy(l->seen, (const char *)pss->rx,
-				     lws_ptr_diff_size_t(eol, pss->rx),
-				     sizeof(l->seen));
-			lwsl_user("%s: leg %s: %s\n", __func__, l->name,
-				  l->seen);
-			leg_server_done();
+		if (pss->mqtt)
+			return srv_mqtt_rx(wsi, pss) ? -1 : 0;
+#endif
 
-			return -1;
-		}
+		/* the request line is all we want */
+		eol = strstr((const char *)pss->rx, "\r\n");
+		if (!eol)
+			break;
+		lws_strnncpy(l->seen, (const char *)pss->rx,
+			     lws_ptr_diff_size_t(eol, pss->rx),
+			     sizeof(l->seen));
+		lwsl_user("%s: leg %s: %s\n", __func__, l->name, l->seen);
+		leg_server_done();
 
-		/* issue each whole mqtt packet we have */
-
-		o = 0;
-		while (pss->rx_len - o >= 2) {
-			hl = vbi_decode(pss->rx + o + 1, pss->rx_len - o - 1,
-					&remlen);
-			if (!hl || pss->rx_len - o - 1 - hl < remlen)
-				break;
-			if (srv_mqtt_packet(wsi, pss, pss->rx[o],
-					    pss->rx + o + 1 + hl, remlen))
-				return -1;
-			o += 1 + hl + remlen;
-		}
-		if (o) {
-			memmove(pss->rx, pss->rx + o, pss->rx_len - o);
-			pss->rx_len -= o;
-		}
-		if (pss->tx_len)
-			lws_callback_on_writable(wsi);
-		break;
+		return -1;
 
 	case LWS_CALLBACK_RAW_WRITEABLE:
 		if (!pss->tx_len)
