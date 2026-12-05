@@ -266,6 +266,7 @@ extip_client_sul_cb(struct lws_sorted_usec_list *sul)
 {
 	struct vhd_extip *vhd = lws_container_of(sul, struct vhd_extip, sul);
 	char payload[128];
+	lws_sockfd_type fd;
 	int plen = 0;
 	lws_usec_t now = lws_now_usecs();
 
@@ -338,7 +339,11 @@ extip_client_sul_cb(struct lws_sorted_usec_list *sul)
 					       0, LENGTH_EXTIP_COOKIE);
 				plen = LENGTH_EXTIP_REQ;
 
-				if (sendto(lws_get_socket_fd(vhd->ip[i].cwsi), payload, (size_t)plen, 0, sa46_sockaddr(&vhd->ip[i].srv_sa46), sa46_socklen(&vhd->ip[i].srv_sa46)) < 0) {
+				fd = lws_get_socket_fd(vhd->ip[i].cwsi);
+				if (fd == LWS_SOCK_INVALID ||
+				    sendto(fd, payload, (size_t)plen, 0,
+					   sa46_sockaddr(&vhd->ip[i].srv_sa46),
+					   sa46_socklen(&vhd->ip[i].srv_sa46)) < 0) {
 					lwsl_warn("%s: sendto ping failed (i=%d, errno=%d)\n", __func__, i, errno);
 					if (!vhd->ip[i].offline)
 						extip_report_ip_offline(vhd, i);
@@ -454,6 +459,7 @@ callback_extip(struct lws *wsi, enum lws_callback_reasons reason, void *user, vo
 	{
 		const char *buf = (const char *)in, *body;
 		struct extip_ip *ip;
+		lws_sockfd_type fd;
 		char reply[128];
 		size_t blen;
 		int is_v6;
@@ -491,7 +497,9 @@ callback_extip(struct lws *wsi, enum lws_callback_reasons reason, void *user, vo
 				rlen += strlen(reply + rlen);
 			}
 
-			if (sendto(lws_get_socket_fd(wsi), reply, rlen, 0,
+			fd = lws_get_socket_fd(wsi);
+			if (fd == LWS_SOCK_INVALID ||
+			    sendto(fd, reply, rlen, 0,
 				   sa46_sockaddr(&udp->sa46),
 				   sa46_socklen(&udp->sa46)) < 0)
 				lwsl_warn("%s: sendto '%c' failed\n", __func__,
