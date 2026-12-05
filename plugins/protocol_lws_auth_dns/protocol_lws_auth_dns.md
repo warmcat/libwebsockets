@@ -217,7 +217,7 @@ An `rrl-*` value out of range makes the protocol refuse to start, rather than
 quietly run without the limiting the operator asked for.
 
 | `dht-max-pending` | Optional. Maximum number of *distinct domains* per vhost whose queries may be suspended awaiting a DHT fetch. Defaults to 128. There are additional fixed limits of 16 distinct domains and 64 queries per source host, and 1024 pending queries in total. The per-source limits count TCP and UDP queries from a host apart.  UDP queries may only use three quarters of `dht-max-pending` and of the 1024 queries, the rest is kept for TCP queries.  When any limit (or the fetch rate limits above) is reached, a new query needing a DHT fetch is answered at once rather than queued: over UDP with an empty `TC` response, so a real resolver asks again over TCP, over TCP `REFUSED`. |
-| `dnsbl` | Optional. Comma-separated list of DNSBL zones (eg, `zen.spamhaus.org,test.local`). When set, the queried name and the IPs in the answer are checked asynchronously against every listed DNSBL before the response is sent; a positive (listed) result suppresses the answer and is cached for 5 minutes. |
+| `dnsbl` | Optional. Comma-separated list of DNSBL zones (eg, `zen.spamhaus.org,test.local`). When set, the queried name and every name and address the response gives out are checked asynchronously against every listed DNSBL before it is sent: the IPs in an answer, and the name servers' names and glue addresses in a referral.  A response giving out anything listed is answered `REFUSED`.  Each DNSBL's answer about each name or address is cached for 5 minutes. |
 
 The DNSBL lookups are deduplicated by queried name while they are in flight
 (a repeat of a name whose lookups have not completed is dropped rather than
