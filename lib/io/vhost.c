@@ -728,6 +728,15 @@ lws_create_vhost(struct lws_context *context,
 	vh->quic_mtu = info->quic_mtu ? info->quic_mtu : 1280;
 	vh->quic_max_idle_ms = info->quic_max_idle_timeout_ms ?
 				info->quic_max_idle_timeout_ms : 30000;
+#if defined(LWS_ROLE_QUIC)
+	/* an all-zeros one would let anyone reset the vhost's connections */
+	if (lws_get_random(vh->context, vh->quic_sr_secret,
+			   sizeof(vh->quic_sr_secret)) !=
+					sizeof(vh->quic_sr_secret)) {
+		lwsl_vhost_err(vh, "unable to get random for reset secret");
+		goto bail;
+	}
+#endif
 	vh->ka_probes = info->ka_probes;
 
 	if (vh->options & LWS_SERVER_OPTION_STS)
@@ -867,6 +876,7 @@ bail:
 
 	__lws_lc_untag(vh->context, &vh->lc);
 	lws_fi_destroy(&vh->fic);
+	lws_explicit_bzero(vh, sizeof(*vh));
 	lws_free(vh);
 
 early_bail:
@@ -1352,7 +1362,8 @@ __lws_vhost_destroy2(struct lws_vhost *vh)
 
 	__lws_lc_untag(vh->context, &vh->lc);
 
-	memset(vh, 0, sizeof(*vh));
+	/* the reset secret, among the rest, mustn't outlive us in the heap */
+	lws_explicit_bzero(vh, sizeof(*vh));
 	lws_free(vh);
 }
 
