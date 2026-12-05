@@ -664,6 +664,7 @@ int main(int argc, const char **argv)
 						   NULL, NULL, NULL, "sl-peer");
 		slen = sizeof(sin);
 		if (!peer[n].wsi ||
+		    lws_get_socket_fd(peer[n].wsi) == LWS_SOCK_INVALID ||
 		    getsockname(lws_get_socket_fd(peer[n].wsi),
 				(struct sockaddr *)&sin, &slen) ||
 		    sin.sin_family != AF_INET || !sin.sin_port) {

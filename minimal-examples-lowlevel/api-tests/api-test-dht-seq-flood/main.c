@@ -930,7 +930,8 @@ fl_socket(struct lws_vhost *vh, const char *ads, const char *name,
 				 LWS_CAUDP_RANDOM_PORT, "fl-peer", NULL,
 				 NULL, NULL, NULL, name);
 	slen = sizeof(*sin);
-	if (!w || getsockname(lws_get_socket_fd(w), (struct sockaddr *)sin,
+	if (!w || lws_get_socket_fd(w) == LWS_SOCK_INVALID ||
+	    getsockname(lws_get_socket_fd(w), (struct sockaddr *)sin,
 			      &slen) || sin->sin_family != AF_INET ||
 	    !sin->sin_port) {
 		lwsl_err("raw udp socket on %s creation failed\n", ads);

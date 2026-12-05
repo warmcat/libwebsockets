@@ -359,10 +359,11 @@ static void
 nat_sendto(struct lws *wsi, const void *buf, size_t len,
 	   const lws_sockaddr46 *to)
 {
-	if (wsi && to->sa4.sin_family)
-		(void)sendto(lws_get_socket_fd(wsi), (const char *)buf,
-			     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(to),
-			     sa46_socklen(to));
+	lws_sockfd_type fd = lws_get_socket_fd(wsi);
+
+	if (fd != LWS_SOCK_INVALID && to->sa4.sin_family)
+		(void)sendto(fd, (const char *)buf, LWS_POSIX_LENGTH_CAST(len),
+			     0, sa46_sockaddr(to), sa46_socklen(to));
 }
 
 static int
@@ -391,10 +392,12 @@ port_of(const lws_sockaddr46 *sa46)
 static int
 bound_port(struct lws *wsi)
 {
+	lws_sockfd_type fd = lws_get_socket_fd(wsi);
 	lws_sockaddr46 sa46;
 	socklen_t sl = sizeof(sa46);
 
-	if (getsockname(lws_get_socket_fd(wsi), sa46_sockaddr(&sa46), &sl))
+	if (fd == LWS_SOCK_INVALID ||
+	    getsockname(fd, sa46_sockaddr(&sa46), &sl))
 		return 0;
 
 	return port_of(&sa46);

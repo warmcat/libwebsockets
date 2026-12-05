@@ -480,10 +480,11 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 static void
 nat_sendto(struct lws *wsi, const void *buf, size_t len, lws_sockaddr46 *to)
 {
-	if (wsi && to->sa4.sin_family)
-		(void)sendto(lws_get_socket_fd(wsi), (const char *)buf,
-			     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(to),
-			     sa46_socklen(to));
+	lws_sockfd_type fd = lws_get_socket_fd(wsi);
+
+	if (fd != LWS_SOCK_INVALID && to->sa4.sin_family)
+		(void)sendto(fd, (const char *)buf, LWS_POSIX_LENGTH_CAST(len),
+			     0, sa46_sockaddr(to), sa46_socklen(to));
 }
 
 static int
@@ -878,6 +879,7 @@ static int
 pq_send_lone_initial(void)
 {
 	uint8_t d[1200];
+	lws_sockfd_type fd;
 	lws_sockaddr46 srv;
 	size_t plen = sizeof(d) - 26;
 
@@ -900,9 +902,12 @@ pq_send_lone_initial(void)
 		return 1;
 	sa46_sockport(&srv, htons((uint16_t)port_srv));
 
-	return sendto(lws_get_socket_fd(raw_udp), (const char *)d,
-		      LWS_POSIX_LENGTH_CAST(sizeof(d)), 0, sa46_sockaddr(&srv),
-		      sa46_socklen(&srv)) != (int)sizeof(d);
+	fd = lws_get_socket_fd(raw_udp);
+	if (fd == LWS_SOCK_INVALID)
+		return 1;
+
+	return sendto(fd, (const char *)d, LWS_POSIX_LENGTH_CAST(sizeof(d)), 0,
+		      sa46_sockaddr(&srv), sa46_socklen(&srv)) != (int)sizeof(d);
 }
 
 /* the lone Initial had its chance to be refused: was it let in? */

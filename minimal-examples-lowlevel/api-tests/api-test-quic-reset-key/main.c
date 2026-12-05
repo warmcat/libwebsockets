@@ -65,6 +65,7 @@ static void
 probe_send(void)
 {
 	uint8_t pkt[RK_PROBE_LEN];
+	lws_sockfd_type fd;
 	lws_sockaddr46 to;
 
 	memset(&to, 0, sizeof(to));
@@ -80,9 +81,11 @@ probe_send(void)
 	pkt[0] = (uint8_t)((pkt[0] & 0x3f) | 0x40);
 	memcpy(pkt + 1, cids[probes[step].cid], RK_CID_LEN);
 
-	(void)sendto(lws_get_socket_fd(probe_wsi), (const char *)pkt,
-		     LWS_POSIX_LENGTH_CAST(sizeof(pkt)), 0, sa46_sockaddr(&to),
-		     sa46_socklen(&to));
+	fd = lws_get_socket_fd(probe_wsi);
+	if (fd != LWS_SOCK_INVALID)
+		(void)sendto(fd, (const char *)pkt,
+			     LWS_POSIX_LENGTH_CAST(sizeof(pkt)), 0,
+			     sa46_sockaddr(&to), sa46_socklen(&to));
 }
 
 /* send this step's probe, and again until it is answered, in case it's lost */
