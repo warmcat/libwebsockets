@@ -10,6 +10,8 @@ the RRsets are in the order they first appeared.
 
 It loads the zone for a quarter of the owners first: four times the text must
 take about four times as long, and fails if it takes more than eight times.
+Each size is timed as the quickest of three loads, so a stall on a busy host
+isn't taken for growth.
 
 ```
 ctest -R api-test-auth-dns-zone-load --output-on-failure
