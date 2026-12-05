@@ -197,29 +197,52 @@ webrtc_session_admit(struct vhd_webrtc *vhd, struct lws *wsi, const char *peer)
 	return 0;
 }
 
+static struct pss_webrtc *
+webrtc_find_session(struct vhd_webrtc *vhd, const lws_sockaddr46 *sa46);
+
 /*
  * Set, or with sa46 NULL forget, the address the session's media goes to and
- * is recognized by, see protocol_lws_webrtc.h about the locks
+ * is recognized by, see protocol_lws_webrtc.h about the locks.
+ *
+ * Only a STUN check from the peer that passed MESSAGE-INTEGRITY sets it.  An
+ * address is one session's: datagrams from it go to the session that has
+ * it, so one already another session's is refused, eg, a check for this one
+ * from there, which took the address nobody had while the other proved it
+ * on another thread.
+ *
+ * Returns 0, or nonzero if sa46 is another session's.
  */
-static void
+static int
 webrtc_peer_set(struct pss_webrtc *pss, const lws_sockaddr46 *sa46)
 {
 	struct lws_webrtc_peer_media *media = pss->media;
+	struct pss_webrtc *owner;
+	int ret = 0;
 
 	if (!media)
-		return;
+		return 0;
 
 	if (pss->vhd)
 		pthread_mutex_lock(&pss->vhd->lock); /* ++++++++++++++ vhd */
-	pthread_mutex_lock(&media->lock_tx);
-	if (sa46) {
-		media->peer_sa46 = *sa46;
-		media->has_peer_sa46 = 1;
-	} else
-		media->has_peer_sa46 = 0;
-	pthread_mutex_unlock(&media->lock_tx);
+
+	/* at most one session has an address, so this finds it */
+	owner = sa46 && pss->vhd ? webrtc_find_session(pss->vhd, sa46) : NULL;
+	if (owner && owner != pss)
+		ret = 1;
+	else {
+		pthread_mutex_lock(&media->lock_tx);
+		if (sa46) {
+			media->peer_sa46 = *sa46;
+			media->has_peer_sa46 = 1;
+		} else
+			media->has_peer_sa46 = 0;
+		pthread_mutex_unlock(&media->lock_tx);
+	}
+
 	if (pss->vhd)
 		pthread_mutex_unlock(&pss->vhd->lock); /* ------------ vhd */
+
+	return ret;
 }
 
 static uint16_t
@@ -1164,7 +1187,14 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 		}
 
 		sa46_sockport(&sa46, htons((uint16_t)port));
-		webrtc_peer_set(pss, &sa46);
+
+		/*
+		 * The candidate is only somewhere to send our check to, to
+		 * open the peer's NAT towards us: anyone can write one into
+		 * the SDP, eg, another session's peer address.  The peer
+		 * address is set by the peer's own check, once it passed
+		 * MESSAGE-INTEGRITY (webrtc_handle_stun()).
+		 */
 
 		/* Send STUN Binding Request to punch hole (spec compliant) */
 		uint8_t stun[2048];
@@ -2486,7 +2516,7 @@ webrtc_dtls_end(struct pss_webrtc *pss)
 
 	if (pss->media) {
 		pss->media->handshake_done = 0;
-		webrtc_peer_set(pss, NULL);
+		(void)webrtc_peer_set(pss, NULL);
 	}
 
 	if (pss->wsi_ws)
@@ -2610,7 +2640,12 @@ webrtc_handle_stun(struct vhd_webrtc *vhd, struct pss_webrtc *pss,
 	if (n_stun > 0) {
 		{
 			if (pss->media) {
-				webrtc_peer_set(pss, sa46);
+				if (webrtc_peer_set(pss, sa46)) {
+					webrtc_pss_err(pss, "STUN check from "
+						"another session's address, "
+						"refused\n");
+					return 0;
+				}
 				pss->media->peer_stun_received = 1;
 			}
 

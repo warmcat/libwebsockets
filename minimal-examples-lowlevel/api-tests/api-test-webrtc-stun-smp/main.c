@@ -29,6 +29,16 @@
  *  - It sends every session a text message with the plugin's send_text(),
  *    for its ws client, which must receive it.
  *
+ *  - It sends one session a check that passes its MESSAGE-INTEGRITY, but
+ *    from the socket another session has as its peer.  An address is one
+ *    session's: the check must go unanswered, and neither session's peer may
+ *    move.
+ *
+ * And an ICE candidate in the SDP, which anyone can write, eg, naming
+ * another session's peer, is only somewhere to send our own check: it must
+ * not become the session's peer.  That is shown on a stand-in session with
+ * no udp socket, so the check isn't sent anywhere.
+ *
  * Run under a thread sanitizer, nothing may be reported.  With LWS_MAX_SMP 1
  * everything is on the one service thread, and it must still all work.
  */
@@ -207,6 +217,98 @@ send_text_cb(struct pss_webrtc *pss, void *user)
 	(void)user;
 
 	return webrtc_ops.send_text(pss, text, sizeof(text) - 1) < 0;
+}
+
+/* each session must still have its own socket's port as its peer's */
+
+static int
+peers_unmoved(void)
+{
+	int n;
+
+	for (n = 0; n < SESSIONS; n++)
+		if (!webrtc_ops.foreach_session(vhd, peer_check_cb, &sess[n]))
+			return 1;
+
+	return 0;
+}
+
+/*
+ * A check for session to, which passes its MESSAGE-INTEGRITY, sent from the
+ * socket that is session from's peer.  Nothing may answer it.
+ */
+
+static int
+stun_from_another_peer(struct sess *to, struct sess *from)
+{
+	struct pss_webrtc peer; /* only what the request packer looks at */
+	struct timeval tv = { 0, 500000 };
+	struct sockaddr_in sin;
+	uint8_t buf[512], tid[12];
+	ssize_t n;
+	int len;
+
+	memset(&peer, 0, sizeof(peer));
+	lws_strncpy(peer.ice_ufrag_remote, to->ufrag,
+		    sizeof(peer.ice_ufrag_remote));
+	lws_strncpy(peer.ice_pwd_remote, to->pwd, sizeof(peer.ice_pwd_remote));
+	lws_strncpy(peer.ice_ufrag, "peer", sizeof(peer.ice_ufrag));
+
+	lws_get_random(context, tid, sizeof(tid));
+	len = lws_webrtc_stun_req_pack(&peer, buf, sizeof(buf), tid);
+	if (len <= 0)
+		return 1;
+
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons((uint16_t)udp_port);
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	if (setsockopt(from->fd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv,
+		       sizeof(tv)) ||
+	    sendto(from->fd, buf, (size_t)len, 0, (struct sockaddr *)&sin,
+		   sizeof(sin)) != len)
+		return 1;
+
+	/* anything but an answer to it, eg, the session's own checks, is ok */
+	while ((n = recv(from->fd, buf, sizeof(buf), 0)) >= 0)
+		if (n >= 20 && lws_ser_ru16be(buf) == 0x0101 &&
+		    !memcmp(buf + 8, tid, sizeof(tid))) {
+			lwsl_err("%s: answered\n", __func__);
+			return 1;
+		}
+
+	return 0;
+}
+
+/*
+ * A stand-in session, with no udp socket so its check goes nowhere, is told
+ * of an ICE candidate at a global address, as another session's peer could
+ * be.  It must not become the session's peer.
+ */
+
+static int
+candidate_is_not_peer(void)
+{
+	struct lws_webrtc_peer_media media;
+	struct pss_webrtc ps;
+	int had;
+
+	memset(&ps, 0, sizeof(ps));
+	memset(&media, 0, sizeof(media));
+	if (pthread_mutex_init(&media.lock_tx, NULL))
+		return 1;
+	ps.media = &media;
+
+	(void)handle_candidate(&ps, vhd,
+			       "candidate:1 1 udp 2122260223 8.8.8.8 40000 "
+			       "typ host");
+	had = media.has_peer_sa46;
+
+	pthread_mutex_destroy(&media.lock_tx);
+	free(ps.connection_log);
+
+	return had;
 }
 
 /*
@@ -469,6 +571,20 @@ main(int argc, const char **argv)
 		goto stop;
 	}
 	lwsl_user("%s: every client got its session's text\n", __func__);
+
+	if (stun_from_another_peer(&sess[1], &sess[0]) || peers_unmoved()) {
+		lwsl_err("%s: a check from another session's peer moved a "
+			 "peer, or was answered\n", __func__);
+		goto stop;
+	}
+	lwsl_user("%s: a check from another session's peer went unanswered, "
+		  "no peer moved\n", __func__);
+
+	if (candidate_is_not_peer()) {
+		lwsl_err("%s: an ICE candidate became the peer\n", __func__);
+		goto stop;
+	}
+	lwsl_user("%s: an ICE candidate is not the peer\n", __func__);
 
 	result = 0;
 
