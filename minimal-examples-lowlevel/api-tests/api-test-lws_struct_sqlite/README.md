@@ -3,6 +3,11 @@
 Demonstrates how to use and performs selftests for lws_struct
 SQLITE serialization and deserialization
 
+A query restricted by data, eg, from a user, gives it as values bound with
+`lws_struct_sq3_deserialize_bound()`, a `?` in the filter for each: the test
+shows a value that is SQL selects nothing, and a query that isn't exactly one
+statement binding exactly the values given is refused.
+
 ## build
 
 ```

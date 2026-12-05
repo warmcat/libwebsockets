@@ -119,18 +119,22 @@ static const char *test_string =
 	"early in the twentieth century came the great disillusionment. ";
 
 /*
- * Read back the only row named "alpha" and compare it with what we wrote
+ * Read back the only row named "alpha" and compare it with what we wrote.
+ * The name is a value bound to the query, the way to restrict a query by
+ * anything that isn't a program constant.
  */
 
 static int
 rowtest_check(sqlite3 *db, const rowtest_t *w, const char *what)
 {
+	const char *args[] = { w->name };
 	lws_dll2_owner_t resown;
 	struct lwsac *ac = NULL;
 	const rowtest_t *r;
 	int ret = 1;
 
-	if (lws_struct_sq3_deserialize(db, " and name='alpha'", NULL,
+	if (lws_struct_sq3_deserialize_bound(db, " and name = ?", args,
+				       LWS_ARRAY_SIZE(args), NULL,
 				       lsm_schema_rowtest, &resown, &ac, 0, 10)) {
 		lwsl_err("%s: %s: deserialize failed\n", __func__, what);
 		goto bail;
@@ -257,6 +261,74 @@ rowtest(sqlite3 *db)
 	w.name	= "alpha";
 
 	return rowtest_check(db, &w, "update missing");
+}
+
+/*
+ * The apitest table has the one row, str1 "hello", u32 0x55aa1234.  Values
+ * bound to a query select by what they are, whatever they hold, and the
+ * query must be exactly one statement binding exactly the values given.
+ */
+
+static int
+bound_test(sqlite3 *db)
+{
+	static const struct {
+		const char	*what;
+		const char	*filter;
+		const char	*val;	/* NULL: no values */
+		int		nargs;
+		int		rows;	/* -1: refused */
+	} c[] = {
+		{ "a value",		" and str1 = ?",	"hello", 1, 1 },
+		{ "another value",	" and str1 = ?",	"nomatch", 1, 0 },
+		/* spliced into the text, this would match every row */
+		{ "a value that is SQL", " and str1 = ?",
+					"x' or '1'='1", 1, 0 },
+		/* a string compared with an INTEGER column, numerically */
+		{ "a number",		" and u32 = ?",	"1437209140", 1, 1 },
+		{ "a placeholder left unbound", " and str1 = ?", NULL, 0, -1 },
+		{ "a value with no placeholder", " and 1=1", "hello", 1, -1 },
+		{ "a second statement",	"; delete from apitest; select 1",
+					NULL, 0, -1 },
+	};
+	lws_dll2_owner_t resown;
+	struct lwsac *ac = NULL;
+	const char *args[1];
+	size_t n;
+	int r;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(c); n++) {
+		args[0] = c[n].val;
+		r = lws_struct_sq3_deserialize_bound(db, c[n].filter,
+				c[n].val ? args : NULL, c[n].nargs, NULL,
+				lsm_schema_apitest, &resown, &ac, 0, 10);
+		if (c[n].rows < 0 ? !r || ac || resown.count :
+				    r || (int)resown.count != c[n].rows) {
+			lwsl_err("%s: %s: returned %d, %d rows, wanted %d\n",
+				 __func__, c[n].what, r, (int)resown.count,
+				 c[n].rows);
+			lwsac_free(&ac);
+
+			return 1;
+		}
+		lwsac_free(&ac);
+	}
+
+	/* and the refused second statement deleted nothing */
+
+	r = lws_struct_sq3_deserialize(db, NULL, NULL, lsm_schema_apitest,
+				       &resown, &ac, 0, 10);
+	n = resown.count;
+	lwsac_free(&ac);
+	if (r || n != 1) {
+		lwsl_err("%s: %d rows left\n", __func__, (int)n);
+		return 1;
+	}
+
+	lwsl_user("%s: bound values select only by what they are\n",
+		  __func__);
+
+	return 0;
 }
 
 int main(int argc, const char **argv)
@@ -409,7 +481,14 @@ int main(int argc, const char **argv)
 		}
 	}
 
-	/* 3. single-row update / upsert */
+	/* 3. values bound to the query */
+
+	if (bound_test(db)) {
+		e++;
+		goto done;
+	}
+
+	/* 4. single-row update / upsert */
 
 	if (rowtest(db)) {
 		e++;
