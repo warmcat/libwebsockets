@@ -1,18 +1,20 @@
 # lws api test tls-cipher-list
 
 A vhost whose cipher list has nothing the tls library can use must fail to be
-created, on every backend.  It must not come up quietly on the library's
-default ciphers, which is what the OpenSSL backend used to do.  A usable list,
-or none, must still work.
+created, on every backend that takes the list.  It must not come up quietly on
+the library's default ciphers, which is what the OpenSSL backend used to do.  A
+usable list, or none, must still work.  Schannel and BearSSL take no cipher
+lists, so the test isn't built for them.
 
 Each case creates one vhost and checks whether it was created:
 
 Case|List|Backends
 ---|---|---
-srv-default, srv-good, srv-bad|server TLS1.2 list (GnuTLS: priority string)|all
+srv-default|none|all
+srv-good, srv-bad|server TLS1.2 list (GnuTLS: priority string)|OpenSSL, mbedTLS, GnuTLS
 srv-good-tls13, srv-bad-tls13|server TLS1.3 list|OpenSSL with `SSL_CTX_set_ciphersuites()`
-srv-good-iana, srv-bad-iana|server `tls_ciphers_iana`|OpenSSL, mbedTLS
-cli-good, cli-bad|client TLS1.2 list|all
+srv-good-iana, srv-bad-iana|server `tls_ciphers_iana`|OpenSSL, mbedTLS, openHiTLS
+cli-good, cli-bad|client TLS1.2 list|OpenSSL, mbedTLS, GnuTLS
 
 ## usage
 

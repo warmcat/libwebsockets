@@ -632,7 +632,8 @@ struct lws_context_creation_info {
 	 *
 	 * If the tls library can use nothing in the list, the vhost creation
 	 * fails, rather than the vhost using the library defaults.  The same
-	 * goes for the other cipher lists.
+	 * goes for the other cipher lists.  Schannel and BearSSL take no
+	 * cipher lists and ignore them; openHiTLS takes only .tls_ciphers_iana.
 	 *
 	 * RECOMMENDATION: For OpenSSL and mbedTLS, it's recommended to use
 	 * .tls_ciphers_iana instead. If .tls_ciphers_iana is provided, this

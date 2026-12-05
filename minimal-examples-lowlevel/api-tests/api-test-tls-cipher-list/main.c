@@ -39,9 +39,12 @@ static const struct tcase {
 	int		flags;
 } cases[] = {
 	{ "srv-default",	NULL, NULL, NULL, NULL,		F_SERVER },
+#if !defined(LWS_WITH_OPENHITLS)
+	/* openHiTLS takes only the IANA list */
 	{ "srv-good",		GOOD12, NULL, NULL, NULL,	F_SERVER },
 	{ "srv-bad",		"NO-SUCH-CIPHER", NULL, NULL, NULL,
 						F_SERVER | F_REFUSED },
+#endif
 #if defined(LWS_HAVE_SSL_CTX_set_ciphersuites)
 	/* the TLS1.3 list is applied separately on OpenSSL */
 	{ "srv-good-tls13",	NULL, "TLS_AES_128_GCM_SHA256", NULL, NULL,
@@ -57,9 +60,11 @@ static const struct tcase {
 	{ "srv-bad-iana",	NULL, NULL, "TLS_NO_SUCH_SUITE", NULL,
 						F_SERVER | F_REFUSED },
 #endif
+#if !defined(LWS_WITH_OPENHITLS)
 	{ "cli-good",		NULL, NULL, NULL, GOOD12,	0 },
 	{ "cli-bad",		NULL, NULL, NULL, "NO-SUCH-CIPHER",
 						F_REFUSED },
+#endif
 };
 
 int main(int argc, const char **argv)

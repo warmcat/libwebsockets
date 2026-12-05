@@ -10,10 +10,13 @@ set(SRCS main.c)
 
 #
 # Server and client vhosts with usable and unusable cipher lists: only the
-# unusable ones must fail to be created
+# unusable ones must fail to be created.  Schannel and BearSSL take no cipher
+# lists, they ignore them
 #
 set(requirements 1)
 require_lws_config(LWS_WITH_TLS 1 requirements)
+require_lws_config(LWS_WITH_SCHANNEL 0 requirements)
+require_lws_config(LWS_WITH_BEARSSL 0 requirements)
 require_lws_config(LWS_WITH_CLIENT 1 requirements)
 require_lws_config(LWS_WITH_SERVER 1 requirements)
 
