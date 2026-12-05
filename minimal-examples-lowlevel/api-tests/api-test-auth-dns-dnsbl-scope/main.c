@@ -109,7 +109,7 @@ static void
 stub_tick(void)
 {
 	struct sockaddr_storage peer;
-	uint8_t buf[512], resp[600];
+	uint8_t buf[512], resp[512 + 16]; /* the query, then our A answer */
 	socklen_t plen;
 	ssize_t n;
 	size_t o;
@@ -118,7 +118,7 @@ stub_tick(void)
 		plen = sizeof(peer);
 		n = recvfrom(stub_fd, buf, sizeof(buf), 0,
 			     (struct sockaddr *)&peer, &plen);
-		if (n < 17 || (size_t)n > sizeof(resp) - 16)
+		if (n < 17 || (size_t)n > sizeof(buf))
 			return;
 
 		lookups++;
@@ -259,7 +259,8 @@ zone_modes(const char *zonedir)
 		if (l < 6 || strcmp(de->d_name + l - 5, ".zone"))
 			continue;
 		lws_snprintf(path, sizeof(path), "%s/%s", zonedir, de->d_name);
-		chmod(path, 0600);
+		if (chmod(path, 0600))
+			lwsl_err("%s: chmod %s failed\n", __func__, path);
 	}
 	closedir(d);
 }
