@@ -3492,6 +3492,30 @@ fail:
 	return -1;
 }
 
+/*
+ * Is from the endpoint our upload's CAP_REQ and PUT chunks go to?  The
+ * answers to them, CAP_RSP, ACK and ERR, decide how the upload goes, so only
+ * that node's count: anybody else can send them too.
+ */
+static int
+dht_dnssec_from_upload_target(const struct vhd_dht_dnssec *vhd,
+			      const struct sockaddr *from)
+{
+	const lws_sockaddr46 *f = (const lws_sockaddr46 *)from;
+
+	if (!f || !vhd->upload_sa.sa4.sin_family ||
+	    f->sa4.sin_family != vhd->upload_sa.sa4.sin_family ||
+	    lws_sa46_compare_ads(&vhd->upload_sa, f))
+		return 0;
+
+#if defined(LWS_WITH_IPV6)
+	if (f->sa4.sin_family == AF_INET6)
+		return f->sa6.sin6_port == vhd->upload_sa.sa6.sin6_port;
+#endif
+
+	return f->sa4.sin_port == vhd->upload_sa.sa4.sin_port;
+}
+
 static int
 verb_ack_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_args *args)
 {
@@ -3522,6 +3546,13 @@ verb_ack_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_args *
 			    msg->hash, vhd->current_fragment_hash[0] ?
 					vhd->current_fragment_hash : "nothing");
 		args->out_precedence = LWS_DHT_VERB_RESULT_PASS;
+		return 0;
+	}
+
+	/* ...and it must be from the node we are uploading it to */
+	if (!dht_dnssec_from_upload_target(vhd, args->from)) {
+		lwsl_notice("%s: ignoring ACK for %s from a node we are not "
+			    "uploading to\n", __func__, msg->hash);
 		return 0;
 	}
 
@@ -3593,13 +3624,6 @@ verb_rsp_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_args *
 		return 0;
 	}
 
-	if (msg->len > 131072) {
-		lwsl_err("%s: Rejecting RSP payload exceeding 131072 bytes (declared %llu)\n", __func__, msg->len);
-		if (vhd->cb_completion && !vhd->cli_put_file)
-			vhd->cb_completion(vhd->cb_closure, 1);
-		return -1;
-	}
-
 	/* a version waiting to be compared: it has all of it already */
 	if (frag && frag->candidate)
 		return 0;
@@ -3623,6 +3647,17 @@ verb_rsp_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_args *
 					LWS_DHT_DNSSEC_FETCH_CANDIDATES) {
 			lwsl_info("%s: enough hosts are sending %s already\n",
 				  __func__, msg->hash);
+			return 0;
+		}
+
+		/*
+		 * ...of something no bigger than we hold.  Refusing it is all:
+		 * the fetch goes on, since another host we asked may have it
+		 */
+		if (msg->len > 131072) {
+			lwsl_warn("%s: refusing RSP for %s declaring %llu "
+				  "bytes, more than 131072\n", __func__,
+				  msg->hash, msg->len);
 			return 0;
 		}
 
@@ -3760,6 +3795,13 @@ verb_cap_rsp_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_ar
 	if (vhd->put_started)
 		return 0;
 
+	/* only the node we asked can tell us what it can do */
+	if (!dht_dnssec_from_upload_target(vhd, args->from)) {
+		lwsl_notice("%s: ignoring CAP_RSP from a node we did not ask\n",
+			    __func__);
+		return 0;
+	}
+
 	if (!msg->payload) {
 		dht_dnssec_upload_finish(vhd, 1);
 		return 0;
@@ -3813,8 +3855,7 @@ verb_err_handler(struct vhd_dht_dnssec *vhd, struct lws_dht_verb_dispatch_args *
 	}
 
 	if (msg->offset != vhd->bulk_sent ||
-	    lws_sa46_compare_ads(&vhd->upload_sa,
-				 (const lws_sockaddr46 *)args->from)) {
+	    !dht_dnssec_from_upload_target(vhd, args->from)) {
 		lwsl_notice("%s: ignoring ERR for %s offset %llu, "
 			    "waiting on offset %llu from the upload target\n",
 			    __func__, msg->hash,
@@ -5364,6 +5405,9 @@ dht_dnssec_sul_cap_cb(struct lws_sorted_usec_list *sul)
 	lws_hex_from_byte_array((const uint8_t *)myid->id, myid->len, my_id_hex, sizeof(my_id_hex));
 
 	lwsl_user("Sending CAP_REQ to %s:%d (myid %s) for %s\n", vhd->target_ip, vhd->target_port, my_id_hex, vhd->cli_put_file);
+
+	/* only this node's CAP_RSP counts, see verb_cap_rsp_handler() */
+	vhd->upload_sa = sa46;
 
 	lws_dht_msg_gen(buf, sizeof(buf), "CAP_REQ", my_id_hex, 0, 0);
 	lws_dht_send_data(vhd->dht, (struct sockaddr *)&sa46, buf, strlen(buf));
