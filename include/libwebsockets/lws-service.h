@@ -148,12 +148,24 @@ typedef void (*lws_wsi_handoff_cb_t)(struct lws *wsi, void *buf, size_t len);
  * calling back.  A pointer in buf to something of your own must still be
  * valid when cb is called.
  *
+ * A service thread only has room for LWS_WSI_HANDOFF_MAX_QUEUED bytes of
+ * these waiting for it, copies and lws' overhead for each, so a producer
+ * faster than the thread, eg, one handing it each datagram a peer sends,
+ * can't queue memory without limit: past it, the handoff is refused until
+ * the thread catches up.
+ *
  * Returns 0 if cb will be called (unless wsi starts to close first), or
- * nonzero if it will not, eg, out of memory, or the context is going down.
+ * nonzero if it will not, eg, out of memory, the thread already has as much
+ * waiting as it may, or the context is going down.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_wsi_handoff(struct lws *wsi, lws_wsi_handoff_cb_t cb, const void *buf,
 		size_t len);
+
+#if !defined(LWS_WSI_HANDOFF_MAX_QUEUED)
+/**< what lws_wsi_handoff()s may have waiting for one service thread */
+#define LWS_WSI_HANDOFF_MAX_QUEUED	(4u * 1024u * 1024u)
+#endif
 
 /**
  * lws_service_wake_fd() - the fd that wakes a service thread

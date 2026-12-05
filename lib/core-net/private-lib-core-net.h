@@ -468,6 +468,7 @@ struct lws_context_per_thread {
 	struct lws_dll2_owner dll_buflist_owner;  /* guys with pending rxflow */
 	lws_dll2_owner_t      attach_owner;	/* pending lws_attach */
 	lws_dll2_owner_t      handoff_owner;	/* work for our thread to do */
+	size_t		      handoff_user_queued; /* lws_wsi_handoff()s' */
 	lws_mutex_t	      handoff_lock;	/* leaf lock of handoff_owner */
 
 #if defined(LWS_WITH_SECURE_STREAMS)

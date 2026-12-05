@@ -58,10 +58,25 @@ typedef struct lws_handoff {
 #define lws_handoff_buf(_h)	((_h)->len ? \
 		(void *)((uint8_t *)(_h) + LWS_HANDOFF_BUF_OFS) : NULL)
 
+/*
+ * What a user's handoff counts to the pt's LWS_WSI_HANDOFF_MAX_QUEUED.  lws'
+ * own (no ucb) are not limited: they are few, and must not be lost.
+ */
+#define lws_handoff_user_size(_h) ((_h)->ucb ? \
+		LWS_HANDOFF_BUF_OFS + (_h)->len : 0)
+
+/* it has left the pt's list: under handoff_lock */
+static void
+lws_handoff_unqueued(struct lws_context_per_thread *pt, const lws_handoff_t *h)
+{
+	pt->handoff_user_queued -= lws_handoff_user_size(h);
+}
+
 void
 lws_pt_handoff_init(struct lws_context_per_thread *pt)
 {
 	lws_dll2_owner_clear(&pt->handoff_owner);
+	pt->handoff_user_queued = 0;
 	lws_mutex_init(pt->handoff_lock);
 }
 
@@ -104,6 +119,14 @@ lws_pt_handoff_add(struct lws_context_per_thread *pt, struct lws *wsi,
 		lws_free(h);
 		return 1;
 	}
+	if (lws_handoff_user_size(h) > LWS_WSI_HANDOFF_MAX_QUEUED -
+						pt->handoff_user_queued) {
+		/* the thread has all it may have waiting for it already */
+		lws_mutex_unlock(pt->handoff_lock); /* ----------- handoff */
+		lws_free(h);
+		return 1;
+	}
+	pt->handoff_user_queued += lws_handoff_user_size(h);
 	lws_dll2_add_tail(&h->list, &pt->handoff_owner);
 	lws_mutex_unlock(pt->handoff_lock); /* ------------------- handoff */
 
@@ -162,6 +185,7 @@ lws_pt_handoff_purge(struct lws_context_per_thread *pt, struct lws *wsi,
 		if ((!wsi && !vh) || (wsi && h->wsi == wsi) ||
 		    (vh && h->vh == vh)) {
 			lws_dll2_remove(d);
+			lws_handoff_unqueued(pt, h);
 			lws_dll2_add_tail(d, &gone);
 		}
 	} lws_end_foreach_dll_safe(d, d1);
@@ -221,8 +245,11 @@ lws_pt_handoff_service(struct lws_context_per_thread *pt)
 			return;
 		}
 		d = lws_dll2_get_head(&pt->handoff_owner);
-		if (d)
+		if (d) {
 			lws_dll2_remove(d);
+			lws_handoff_unqueued(pt, lws_container_of(d,
+							lws_handoff_t, list));
+		}
 		lws_mutex_unlock(pt->handoff_lock); /* ----------- handoff */
 
 		if (!d) {

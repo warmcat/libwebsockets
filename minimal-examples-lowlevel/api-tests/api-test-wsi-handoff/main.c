@@ -32,6 +32,12 @@
  *    They must come in order, and the last one asks for a writeable, which
  *    sends the client "ok", and the client closes.
  *
+ *  - Then, still holding the lock the callbacks need, so the thread it is
+ *    for can do at most one of them meanwhile, it floods one connection with
+ *    FLOOD_LEN handoffs: they must be refused once that thread has
+ *    LWS_WSI_HANDOFF_MAX_QUEUED bytes of them waiting, and none of those
+ *    taken be lost or called twice.
+ *
  * Every handoff must be called back on the thread servicing its wsi, with
  * what was given to lws_wsi_handoff().  With LWS_MAX_SMP 1, the one service
  * thread does everything, and the handoffs from our own thread still come
@@ -45,6 +51,9 @@
 #define THREADS_MAX		4
 #define CONNS_PER_THREAD	6
 #define HANDOFFS_EACH		8
+#define FLOOD_LEN		(64 * 1024)
+/* more than fit under LWS_WSI_HANDOFF_MAX_QUEUED, with one done meanwhile */
+#define FLOOD_TRIES		(int)(LWS_WSI_HANDOFF_MAX_QUEUED / FLOOD_LEN + 8)
 #define DEADLINE_US		(20 * LWS_US_PER_SEC)
 
 /* what the work handed to a connection carries */
@@ -84,7 +93,8 @@ static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static lws_dll2_owner_t live;
 static int interrupted, selves, accepted, doomed, adopted_wrong_thread, wrong_thread, bad_work,
 	   out_of_order, greetings, works_done, doomed_called, oks,
-	   client_closed, conns_failed, finished, on_pt[THREADS_MAX];
+	   client_closed, conns_failed, finished, on_pt[THREADS_MAX],
+	   flood_taken, flood_refused, flood_called;
 
 static void
 count(int *what, int n)
@@ -218,6 +228,20 @@ doomed_cb(struct lws *wsi, void *buf, size_t len)
 	count(&doomed_called, 1);
 }
 
+/* one of the flood: it can't run while the flood holds lock */
+
+static void
+flood_cb(struct lws *wsi, void *buf, size_t len)
+{
+	(void)buf;
+
+	if (len != FLOOD_LEN)
+		count(&bad_work, 1);
+	if (our_tsi() != lws_get_tsi(wsi))
+		count(&wrong_thread, 1);
+	count(&flood_called, 1);
+}
+
 /* our own thread, not a service thread, hands work to every connection */
 
 static void *
@@ -247,6 +271,25 @@ worker_thread(void *d)
 			if (lws_wsi_handoff(pss->wsi, work_cb, &w, sizeof(w)))
 				bad_work++;
 		} lws_end_foreach_dll(p);
+
+	/*
+	 * The flood, behind the numbered work so it can't crowd that out.
+	 * Holding lock, the thread it is for can start at most one flood_cb
+	 * before we are done, so it must be refused within FLOOD_TRIES
+	 */
+	if (lws_dll2_get_head(&live)) {
+		struct pss *pss = lws_container_of(lws_dll2_get_head(&live),
+						   struct pss, list);
+		static uint8_t flood[FLOOD_LEN];
+		int n;
+
+		for (n = 0; n < FLOOD_TRIES && !flood_refused; n++)
+			if (lws_wsi_handoff(pss->wsi, flood_cb, flood,
+					    sizeof(flood)))
+				flood_refused = 1;
+			else
+				flood_taken++;
+	}
 	pthread_mutex_unlock(&lock);
 
 	return NULL;
@@ -518,6 +561,8 @@ main(int argc, const char **argv)
 		  doomed, greetings, works_done, expected_live * HANDOFFS_EACH,
 		  out_of_order, wrong_thread, bad_work, doomed_called, oks,
 		  client_closed, conns_failed);
+	lwsl_user("flood: %d taken, then %s; %d called\n", flood_taken,
+		  flood_refused ? "refused" : "never refused", flood_called);
 
 	if (accepted == threads * CONNS_PER_THREAD && !adopted_wrong_thread &&
 	    doomed == threads * CONNS_PER_THREAD / 4 &&
@@ -525,7 +570,13 @@ main(int argc, const char **argv)
 	    works_done == expected_live * HANDOFFS_EACH && !out_of_order &&
 	    !wrong_thread && !bad_work && !doomed_called &&
 	    oks == expected_live &&
-	    client_closed == threads * CONNS_PER_THREAD && !conns_failed)
+	    client_closed == threads * CONNS_PER_THREAD && !conns_failed &&
+	    /*
+	     * refused once the thread had its fill waiting; each taken one
+	     * called once, unless its connection closed first, which drops
+	     * what is still waiting for it
+	     */
+	    flood_refused && flood_taken > 1 && flood_called <= flood_taken)
 		result = 0;
 
 bail:
