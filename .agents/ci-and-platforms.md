@@ -130,6 +130,13 @@ where its lines landed.
    the backend they belong to.  Static mbedtls on Windows needs `ws2_32`
    and `bcrypt` on its library list, or every probe fails to link and the
    build silently loses ALPN / SNI.
+ - The MSVC builder links vcpkg's OpenSSL (3.5), but Strawberry Perl's
+   OpenSSL 3.2.4 is first on PATH, with dlls of the same names
+   (libcrypto-3-x64.dll).  The ctests only get the right OpenSSL because
+   lib/CMakeLists.txt copies the dlls from beside the import libs into
+   bin/<config>.  If a test fails there with an OpenSSL feature configure
+   found (eg, ML-KEM groups), check the `OpenSSL x.y.z` that
+   lws_create_context logs: it's the version actually loaded.
  - Mingw cross builds: `cmake .. --fresh
    -DCMAKE_TOOLCHAIN_FILE=../contrib/cross-w64.cmake` (Fedora mingw64 gcc,
    no extra target packages; schannel is the default TLS) builds the whole
