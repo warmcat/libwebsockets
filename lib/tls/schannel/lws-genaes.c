@@ -141,23 +141,40 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen)
 			(BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO *)ctx->u.pbMacContext;
 
 		if (ctx->underway == 1) {
-			/* Finalize GCM if there was no payload call */
-			authInfo->dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-
 			uint8_t dummy[128];
 			ULONG result_len = 0;
+			NTSTATUS status;
 
-			if (ctx->op == LWS_GAESO_ENC) {
-				BCryptEncrypt(ctx->u.hKey, NULL, 0, authInfo, authInfo->pbMacContext, authInfo->cbMacContext, dummy, sizeof(dummy), &result_len, 0);
-			} else {
-				if (tag && tlen && tlen <= ctx->u.cbTag)
-					memcpy(ctx->u.pbTag, tag, tlen);
-				BCryptDecrypt(ctx->u.hKey, NULL, 0, authInfo, authInfo->pbMacContext, authInfo->cbMacContext, dummy, sizeof(dummy), &result_len, 0);
+			/*
+			 * There was no payload call, eg, GMAC: this is where
+			 * the tag is made, or on decrypt, checked against the
+			 * one the peer sent, given with the first call.  So
+			 * a failure here is a failed authentication.  The tag
+			 * argument is only an output, as on the other backends:
+			 * it must not replace the peer's tag being checked.
+			 */
+			authInfo->dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+
+			if (ctx->op == LWS_GAESO_ENC)
+				status = BCryptEncrypt(ctx->u.hKey, NULL, 0,
+						authInfo, authInfo->pbMacContext,
+						authInfo->cbMacContext, dummy,
+						sizeof(dummy), &result_len, 0);
+			else
+				status = BCryptDecrypt(ctx->u.hKey, NULL, 0,
+						authInfo, authInfo->pbMacContext,
+						authInfo->cbMacContext, dummy,
+						sizeof(dummy), &result_len, 0);
+			if (!BCRYPT_SUCCESS(status)) {
+				lwsl_info("%s: GCM final failed: 0x%x\n",
+					  __func__, (unsigned int)status);
+				n = -1;
 			}
 		}
 
 		/* For encryption, copy the generated tag to the user buffer */
-		if (ctx->op == LWS_GAESO_ENC && tag && tlen && tlen <= ctx->u.cbTag) {
+		if (!n && ctx->op == LWS_GAESO_ENC && tag && tlen &&
+		    tlen <= ctx->u.cbTag) {
 			memcpy(tag, ctx->u.pbTag, tlen);
 		}
 	}
