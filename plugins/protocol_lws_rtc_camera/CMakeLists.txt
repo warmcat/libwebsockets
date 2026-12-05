@@ -4,6 +4,7 @@ require_lws_config(LWS_ROLE_RAW_FILE 1 requirements)
 require_lws_config(LWS_WITH_PLUGINS 1 requirements)
 require_lws_config(LWS_WITH_DRM 1 requirements)
 require_lws_config(LWS_WITH_WEBRTC 1 requirements)
+require_lws_config(LWS_WITH_V4L2 1 requirements)
 
 if (requirements STREQUAL "0")
 	return()
