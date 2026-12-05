@@ -25,7 +25,6 @@
 #include <libwebsockets.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <errno.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -36,6 +35,8 @@
 #include <io.h>
 #define mkdir(x, y) _mkdir(x)
 #define strcasecmp _stricmp
+#else
+#include <strings.h>
 #endif
 
 #define STEP_TIMEOUT_S	10
