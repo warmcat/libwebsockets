@@ -74,7 +74,7 @@ depend on the connections before it, or on which of them a build has.  So:
    from them (the accept value, the masking) instead of the bytes.
 
 The tls library's own random, inside its handshakes, is not lws' and is not
-covered: no transcript here is under tls yet.
+covered: see "QUIC transcripts" for the connections under tls.
 
 ## The connections and their applications
 
@@ -129,14 +129,102 @@ compression writes the same bytes as one without: no `vary: accept-encoding`.
 |`h2-client-ws`|client|as `ws-client`, over h2 as `h2-client-get` is (RFC 8441): the peer's SETTINGS say `ENABLE_CONNECT_PROTOCOL` 1.  The request is an extended CONNECT, `:protocol websocket`, with `sec-websocket-version: 13` and `sec-websocket-protocol: echo`, leaving the stream open.  The peer answers HEADERS, 200 and `sec-websocket-protocol: echo`: the client is established and sends its masked text frame `Hello` in a DATA frame.  The peer sends the text frame `Hello` in a DATA frame, which the app gets, then a close with status 1000 in another, not ending the stream: the client answers with its masked close, the peer's own 1000, in a DATA frame ending its side of the stream, and resets the stream with NO_ERROR.  The connection is kept warm and released as after any other stream|
 |`h1-reqline-method-lowercase`, `h1-reqline-method-mixed-case`|server|as `h1-reqline-unknown-method`, the method `get`, or `HEaD`.  A method is case-sensitive (RFC 9110 9.1) and those lws knows are uppercase, so neither is GET or HEAD, but a method lws does not implement: 501, with the usual status page, and the connection is shut down.  Taken as HEAD, `HEaD` would be answered with no body, where a front reading it as the RFC does waits for one|
 
+## QUIC transcripts
+
+The `quic-*` files are connections over the datagram edge: an lws h3 client
+and an lws h3 server, each end recorded in a file of its own
+(`quic-<case>-client.json`, `quic-<case>-server.json`).  Each datagram
+arrives at the other end `latency_us` after it was sent, from the address
+the transcript names, Not-ECT.  Their tls is real, so its bytes differ every
+run; the transcripts are of the connection below packet protection, which a
+port replays with a tls of its own that gives the recorded CRYPTO bytes and
+secrets.
+
+```
+{
+ "format": "lws-quic-transcript/1",
+ "case": "quic-h3-get-client",
+ "side": "client",
+ "t0_us": 1000000000, "t0_wall": 1767225600,
+ "seed": 1,
+ "tls": "gnutls",
+ "local": "192.0.2.2:50000", "peer": "192.0.2.1:443",
+ "latency_us": 10000,
+ "steps": [
+  {"t": 0, "tx": {"peer": "192.0.2.1:443", "dgram": "c500...",
+   "packets": [
+    {"level": "initial", "hdr": "c000000001...", "pn": 0,
+     "frames": ["0600...", "0000..."]}]}},
+  {"t": 20000, "keys": {"type": "client_handshake", "aead": "aes-256-gcm",
+   "secret": "50fe..."}},
+  ...
+  {"t": 40000, "app_rx": "73616e73696f206f6b0a"},
+  {"t": 5040000, "close": ""}
+ ]
+}
+```
+
+|member|meaning|
+|---|---|
+|`format`|`lws-quic-transcript/1`|
+|`side`, `t0_us`, `t0_wall`|as above|
+|`seed`|lws' random is the xoshiro256** stream seeded at the context's creation from the fault injection seed `seed` (the `random_prng` fault), so the CIDs, the Retry token and the stateless reset tokens are the same each run.  What lws drew before the connection is not in the transcript: a port takes these values as free|
+|`tls`|the tls library both ends used|
+|`local`, `peer`|the addresses of this end and the other|
+|`latency_us`|how long a datagram takes to arrive|
+
+Each step has `t`, as above, and one of:
+
+|kind|meaning|
+|---|---|
+|`rx`, `tx`|a datagram arrived at this end, or it sent one.  `peer` is where it came from or went; `dgram` is its bytes as they went, protected; `packets` is each packet in it, opened.  A `tx` with `"lost": true` never arrived: the network lost it|
+|`keys`|this end's tls gave it a traffic secret: `type` is `client_handshake`, `server_handshake`, `client_1rtt` or `server_1rtt` (or `client_early`), `aead` the suite's AEAD, `secret` the secret.  Both ends get each one, when their tls makes it|
+|`app_rx`|lws gave the application this payload, as above|
+|`close`|this end's connection is gone|
+
+A packet is `level`: `initial`, `handshake` or `1rtt`, its `hdr`, the
+header from its first byte to its packet number with the header protection
+taken off, its `pn`, the full packet number, and its `frames`, each frame's
+bytes as they were in the payload, a run of PADDING as one; the AEAD tag
+after them is not shown.  A `retry` or `vn` (Version Negotiation) packet has
+no protection to take off, and is only its `hdr`, the whole of it; so is a
+`reset`, a stateless reset (RFC 9000 10.3) from the server: a datagram with a
+short header that does not open, ending in a reset token the server gave in
+its transport parameters or a NEW_CONNECTION_ID frame.
+
+A long header's version is in its `hdr`, and a 1-RTT packet is in the
+version of the last long header before it.  A key update (RFC 9001 6) has
+no `keys` step: a 1-RTT `hdr`'s Key Phase bit (0x04 of its first byte) going
+the other way says the packet is in the next generation's keys, made from
+the last with "quic ku" (or "quicv2 ku").
+
+Only the AES-GCM suites are recorded.  The secrets come from the quic taps
+(`lws_quic_set_taps()`), so the quic transcripts are made only in a build
+with fault injection.  What is checked against them is everything but what
+the tls library makes afresh each run: the `dgram`s, the `secret`s and the
+data of CRYPTO frames, whose type, offset and length are still checked.
+That holds only as long as the tls library makes handshakes of the same
+lengths: a transcript recorded with another tls library is not checked, and
+one of another version may differ where its handshake does.
+
+|case|the application|
+|---|---|
+|`quic-h3-get`|a vhost `sansio-quic` taking h3, cert `../api-test-ws-close/localhost-100y.cert` (RSA, whose signatures are always the same length), whose `http` protocol answers any request 200, `text/plain`, content length 10, `sansio ok\n`, and completes the transaction.  The client, on a vhost of its own, GETs `/x` with `:authority` `sansio`, pulls the body as it comes, and keeps the connection warm 5s for another request; with none, it closes it, CONNECTION_CLOSE with H3_NO_ERROR, and the server's connection ends as it arrives|
+|`quic-h3-retry`|as `quic-h3-get`, on a vhost validating every client's address with a Retry first (`LWS_SERVER_OPTION_QUIC_FORCE_RETRY`): the client's Initial is answered with a Retry, and its next Initial carries the token, to the CID the Retry chose, its packet numbers going on from the first|
+|`quic-h3-v2`|as `quic-h3-get`, the context offering QUIC v2 (`LWS_SERVER_OPTION_QUIC_LATEST_VERSION`): the client's first Initial is v1, offering v2 in its transport parameters, and the server answers in v2 (RFC 9368, RFC 9369), each Initial's keys from the same DCID by its version's salt|
+|`quic-h3-key-update`|as `quic-h3-get`, the server calling `lws_quic_initiate_key_update()` as it is asked for `/x`: what it sends from its answer on is in key phase 1, and the client follows|
+|`quic-h3-idle`|as `quic-h3-get`, both vhosts' `quic_max_idle_timeout_ms` 2000: the connection is idle once the answer is acked, and each end closes it silently (RFC 9000 10.1) 2s after it last heard from the other, before the client's 5s of keeping it warm are up|
+|`quic-handshake-lost`|as `quic-h3-get`, but the network loses all the server sends.  The client probes with its Initial, the probe interval capped while the handshake is under way, until its connect times out (`connect_timeout_secs` 5), and tells the application "Timed out waiting SSL"; the server's connection repeats its flight until its handshake deadline (the context's `timeout_secs`, 5) closes it.  Neither sends CONNECTION_CLOSE|
+|`quic-h3-reset`|as `quic-h3-get`, the server vhost's `keepalive_timeout` 2: 2s after the request it reaps the connection, sending GOAWAY and, in a datagram of its own that the network loses, CONNECTION_CLOSE.  The client acks the GOAWAY, to a connection the server no longer has, and the server's listener answers with a stateless reset; the client ends the connection silently, sending nothing more (RFC 9000 10.3.1)|
+
 ## Recording
 
 ```
  $ ./bin/lws-api-test-sansio --record ../minimal-examples-lowlevel/api-tests/api-test-sansio/transcripts
 ```
 
-from a build with fault injection, so the seeded connections are recorded
-too.  ctest runs `lws-api-test-sansio --transcripts transcripts` in this
+from a build with fault injection, so the seeded connections and the quic
+ones are recorded too.  ctest runs `lws-api-test-sansio --transcripts transcripts` in this
 directory's parent, which fails if what lws does differs from what is here,
 and says at which line.
 

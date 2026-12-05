@@ -701,15 +701,18 @@ on and marked done here, like the staging above.
    (`LWS_WITH_SANSIO_LINK_TEST`, and ctest runs `api-test-sansio-link`)
    and runs `scripts/sans-io-link-check.sh`; `scripts/sans-io-check.sh`
    is not run there, since the build fails on the same calls).
-2. The harness covers only h1 and ws (nine cases, under the test's clock;
-   each connection is also a transcript, the times and bytes in and out
-   and what the app was given, in
+2. The harness covers h1, ws and h2 under the test's clock, each
+   connection also a transcript, the times and bytes in and out and what
+   the app was given, in
    `minimal-examples-lowlevel/api-tests/api-test-sansio/transcripts/`,
    which ctest checks lws against in every build and which a port
-   replays; the one whose bytes depend on lws' random is checked only in
-   a build with fault injection, which seeds it).  It needs h2, h3
-   through the datagram edge (`recv_dgram` / `send_dgram` in the
-   transport ops), mqtt, and a case under tls.
+   replays; those whose bytes depend on lws' random are checked only in a
+   build with fault injection, which seeds it.  h3 goes through the
+   datagram edge (`recv_dgram` / `send_dgram` in the transport ops),
+   under tls: an lws client and server, each end's connection a quic
+   transcript with its packets opened by the secrets the quic taps give
+   (fault injection builds), checked but for the tls library's bytes.
+   It needs mqtt.
 3. Behaviour left over from the split:
    - a quic frame in flight counted as buffered output, so an h3 file
      response went one fragment per round trip, and the loop spun after
