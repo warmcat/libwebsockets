@@ -160,6 +160,32 @@ struct lws_quic_cid {
 	uint8_t		len;
 };
 
+/*
+ * Connection IDs (RFC 9000 5.1).  Ours are all LWS_QUIC_CID_LEN long, so a
+ * short header's DCID can be read before we know whose it is.  We let the
+ * peer hold up to LWS_QUIC_LOC_CIDS of ours at once, and hold up to
+ * LWS_QUIC_REM_CIDS of the peer's, which is the active_connection_id_limit
+ * we advertise.
+ */
+#define LWS_QUIC_CID_LEN		8
+#define LWS_QUIC_LOC_CIDS		4
+#define LWS_QUIC_REM_CIDS		4
+/* a datagram that came to none of our CIDs by sequence number */
+#define LWS_QUIC_CID_SEQ_NONE		(~(uint64_t)0)
+
+/* one of our CIDs the peer may use: a cid len of 0 is an unused slot */
+struct lws_quic_loc_cid {
+	struct lws_quic_cid	cid;
+	uint64_t		seq;
+};
+
+/* one of the peer's CIDs we hold, unused yet: a cid len of 0 is no CID */
+struct lws_quic_rem_cid {
+	struct lws_quic_cid	cid;
+	uint64_t		seq;
+	uint8_t			token[16]; /* its Stateless Reset token */
+};
+
 /* QUIC encryption levels / Packet Number Spaces */
 enum lws_quic_level {
 	LWS_QUIC_LEVEL_INITIAL = 0,
@@ -678,10 +704,33 @@ struct lws_quic_netconn {
 	uint8_t			tx_full:1; /* the transport could not take it */
 	uint8_t			tx_failed:1; /* producing or sending failed */
 
-	struct lws_quic_cid	loc_cid; /* Our local Connection ID */
-	struct lws_quic_cid	rem_cid; /* Remote peer's Connection ID */
-	uint64_t                highest_rx_cid_seq; /* F-55: Track NEW_CONNECTION_ID seq */
+	/*
+	 * Our CID of the handshake, sequence number 0, in our long headers
+	 * and our initial_source_connection_id
+	 */
+	struct lws_quic_cid	loc_cid;
+	/*
+	 * Every CID of ours the peer may use, the handshake's too until it is
+	 * retired: only these reach the connection after its handshake
+	 */
+	struct lws_quic_loc_cid	loc_cids[LWS_QUIC_LOC_CIDS];
+	uint64_t		loc_cid_seq_next; /* the next one we issue */
+	uint64_t		peer_cid_limit; /* its active_connection_id_limit */
+	/* which of ours this datagram came to, LWS_QUIC_CID_SEQ_NONE if long */
+	uint64_t		rx_loc_seq;
+	/* which of ours the peer last used on the path we send on */
+	uint64_t		path_loc_seq;
+
+	/* the peer's CID we send to, its sequence number and reset token */
+	struct lws_quic_cid	rem_cid;
+	uint64_t		rem_cid_seq;
 	uint8_t                 rem_stateless_reset_token[16];
+	/* the peer's CIDs we hold for when we need another */
+	struct lws_quic_rem_cid	rem_spare[LWS_QUIC_REM_CIDS - 1];
+	/* the largest Retire Prior To it sent: we use none below it */
+	uint64_t		rem_retire_prior_to;
+	/* RETIRE_CONNECTION_ID frames queued and not sent yet */
+	uint8_t			rem_retires_unsent;
 	struct lws_quic_cid	orig_dcid; /* the client's first Initial's DCID */
 	/*
 	 * What our Initial keys are made from: the client's first Initial's
@@ -996,6 +1045,7 @@ struct lws_quic_netconn {
 	 */
 	lws_sockaddr46		prefaddr_original_sa46;
 	struct lws_quic_cid	prefaddr_original_rem_cid;
+	uint64_t		prefaddr_original_rem_cid_seq;
 	struct lws_quic_cid	prefaddr_rem_cid;	/* new DCID from TP */
 	uint8_t			prefaddr_rem_token[16];/* stateless reset token */
 	lws_sockfd_type		prefaddr_sockfd;	/* new probe socket */
@@ -1008,6 +1058,8 @@ struct lws_quic_netconn {
 	/* quic_stream_replay frames of closed streams, waiting to go again */
 	lws_dll2_owner_t	fi_replays;
 	lws_sorted_usec_list_t	fi_replay_sul;
+	/* how many times quic_cid_rotate moved us to another of the peer's */
+	uint8_t			fi_cid_rotations;
 
 	/*
 	 * quic_stats: what the peer's ACKs cost us, logged when the netconn
@@ -1254,6 +1306,23 @@ lws_quic_write_varint(uint8_t *buf, size_t len, uint64_t val);
 
 int
 lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payload_len, const lws_sockaddr46 *sa46);
+
+/* cid-quic.c: connection IDs, RFC 9000 5.1 */
+int
+lws_quic_loc_cid_add(struct lws_quic_netconn *qn,
+		     const struct lws_quic_cid *cid, uint64_t seq);
+const struct lws_quic_loc_cid *
+lws_quic_loc_cid_find(const struct lws_quic_netconn *qn, const uint8_t *id,
+		      size_t len);
+int
+lws_quic_loc_cid_issue(struct lws *nwsi);
+int
+lws_quic_rx_retire_cid(struct lws *nwsi, uint64_t seq);
+int
+lws_quic_rx_new_cid(struct lws *nwsi, uint64_t seq, uint64_t retire_prior_to,
+		    const uint8_t *cid, size_t cid_len, const uint8_t *token);
+int
+lws_quic_rem_cid_rotate(struct lws *nwsi);
 
 /*
  * One ACK frame's walk of the in-flight lists.  The frame's ranges come in

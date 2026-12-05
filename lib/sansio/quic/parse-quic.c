@@ -1863,17 +1863,14 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 				return -1;
 			}
 			if (pos + cid_len + 16 > payload_len) return -1;
-			
-			/* F-55: Store NEW_CONNECTION_ID if sequence is greater than current */
-			if (qn && seq >= qn->highest_rx_cid_seq) {
-				qn->highest_rx_cid_seq = seq;
-				qn->rem_cid.len = cid_len;
-				memcpy(qn->rem_cid.id, &payload[pos], cid_len);
-				memcpy(qn->rem_stateless_reset_token, &payload[pos + cid_len], 16);
-			}
-			
+
+			/* see cid-quic.c */
+			if (qn && lws_quic_rx_new_cid(nwsi, seq,
+					retire_prior_to, &payload[pos],
+					cid_len, &payload[pos + cid_len]))
+				return -1;
+
 			pos += cid_len + 16;
-			lwsl_wsi_info(nwsi, "QUIC RX: Parsed NEW_CONNECTION_ID! seq %llu", (unsigned long long)seq);
 			break;
 		}
 
@@ -1882,7 +1879,9 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			consumed = lws_quic_parse_varint(&payload[pos], payload_len - pos, &seq);
 			if (!consumed) return -1;
 			pos += consumed;
-			lwsl_wsi_info(nwsi, "QUIC RX: Parsed RETIRE_CONNECTION_ID! seq %llu", (unsigned long long)seq);
+			/* see cid-quic.c */
+			if (qn && lws_quic_rx_retire_cid(nwsi, seq))
+				return -1;
 			break;
 		}
 
@@ -2012,6 +2011,9 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					nwsi->quic.qn->handshake_confirmed = 1;
 					/* see what the path takes, beyond 1200 */
 					lws_quic_pmtud_kick(nwsi->quic.qn);
+					/* give the server more CIDs of ours */
+					if (lws_quic_loc_cid_issue(nwsi))
+						return -1;
 				}
 
 				/*
@@ -2698,6 +2700,8 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 					lwsl_wsi_err(wsi, "QUIC TP error: active_connection_id_limit %llu < 2", (unsigned long long)val);
 					return -1;
 				}
+				/* how many of our CIDs it holds at once */
+				qn->peer_cid_limit = val;
 			} else return -1;
 			break;
 		case 0x10: /* retry_source_connection_id */

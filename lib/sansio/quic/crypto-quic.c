@@ -1513,6 +1513,9 @@ error_handling:
 			wsi->quic.qn->handshake_confirmed = 1;
 			/* see what the path takes, beyond 1200-byte datagrams */
 			lws_quic_pmtud_kick(wsi->quic.qn);
+			/* give the client more CIDs of ours */
+			if (lws_quic_loc_cid_issue(wsi))
+				return -1;
 		}
 
 		lws_wsi_event(wsi, LWS_WSIEV_TRANSPORT_UP);

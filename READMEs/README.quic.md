@@ -277,6 +277,31 @@ Before its handshake completes, a server connection has the context's
 
 ---
 
+## Connection IDs
+
+Once the handshake is confirmed, each end gives the other more connection
+IDs (RFC 9000 5.1), up to the other's `active_connection_id_limit`, at most
+4.  lws asks to hold 4 of the peer's.
+
+ - lws keeps sending to the same CID of the peer's until it must move on.
+   That happens when the peer's Retire Prior To leaves the CID behind, or
+   when a peer reaches the server from a new address with another of its
+   CIDs, so the two paths can't be linked (RFC 9000 9.5).  When lws moves
+   on, it retires the old CID.
+
+ - A CID the peer retires stops reaching the connection at once, and lws
+   gives the peer a new one in its place.
+
+ - A QUIC passthrough front (`READMEs/README.service-isolation.md`) learns
+   only the CIDs that appear in long headers.  If a client moves to a CID
+   that its backend issued later, the front can't route the client's
+   packets.
+
+The fault injection points `quic_cid_rotate` and `quic_cid_over_limit`
+exercise this, in api-test-quic-cid.
+
+---
+
 ## Finding out what a connection did: `LWS_WITH_QUIC_TRACE`
 
 `lws_quic_dump(wsi)` logs, at notice level, where a connection and its

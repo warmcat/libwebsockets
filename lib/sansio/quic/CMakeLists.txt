@@ -37,6 +37,7 @@ list(APPEND SOURCES
 	sansio/quic/ops-quic-cc-cubic.c
 	sansio/quic/crypto-quic.c
 	sansio/quic/parse-quic.c
+	sansio/quic/cid-quic.c
 )
 
 #

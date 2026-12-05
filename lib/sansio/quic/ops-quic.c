@@ -1003,7 +1003,11 @@ lws_quic_prefaddr_sul_cb(lws_sorted_usec_list_t *sul)
 	qn->probing_sa46_valid = 0;
 	qn->path_challenge_pending = 0;
 	qn->prefaddr_active = 0;
-	qn->rem_cid = qn->prefaddr_original_rem_cid;
+	/* unless the server moved us on since */
+	if (qn->rem_cid_seq == 1) {
+		qn->rem_cid = qn->prefaddr_original_rem_cid;
+		qn->rem_cid_seq = qn->prefaddr_original_rem_cid_seq;
+	}
 
 	if (lws_io_path(nwsi, LWS_IOPATH_NEW_SOCKET,
 			&qn->prefaddr_original_sa46))
@@ -1054,6 +1058,7 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 	 */
 	qn->prefaddr_original_sa46 = qn->path_sa46;
 	qn->prefaddr_original_rem_cid = qn->rem_cid;
+	qn->prefaddr_original_rem_cid_seq = qn->rem_cid_seq;
 
 	/* Save the migration parameters for later */
 	qn->probing_sa46 = *pref_sa46;
@@ -1084,8 +1089,11 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 	qn->path_sa46 = *pref_sa46;
 	lws_quic_trace_path(qn, &qn->path_sa46);
 
-	if (pref_cid && pref_cid->len)
+	if (pref_cid && pref_cid->len) {
+		/* the server's with sequence number 1 (RFC 9000 5.1.1) */
 		qn->rem_cid = *pref_cid;
+		qn->rem_cid_seq = 1;
+	}
 
 	/*
 	 * The probe is in flight from here: the PATH_RESPONSE that answers
@@ -1103,11 +1111,11 @@ lws_quic_client_probe_preferred_address(struct lws *nwsi,
 }
 
 /*
- * Find a server connection on this listener by DCID: either the CID we
- * allocated for the connection, the original client DCID (it may not have
- * switched yet), the CID of our Retry, which the client's Initials go to
- * until it switches, or the preferred_address CID we advertised (RFC 9000
- * 9.6).
+ * Find a server connection on this listener by DCID: one of the CIDs we
+ * issued for the connection and it hasn't retired, which includes the
+ * preferred_address one (RFC 9000 9.6), the original client DCID (it may not
+ * have switched yet), or the CID of our Retry, which the client's Initials go
+ * to until it switches.
  */
 struct lws *
 lws_quic_find_child_by_dcid(struct lws *listener,
@@ -1128,15 +1136,11 @@ lws_quic_find_child_by_dcid(struct lws *listener,
 		 */
 		if (!dcid->len)
 			return NULL;
-		if ((w->quic.qn->loc_cid.len == dcid->len &&
-		     !memcmp(w->quic.qn->loc_cid.id, dcid->id, dcid->len)) ||
+		if (lws_quic_loc_cid_find(w->quic.qn, dcid->id, dcid->len) ||
 		    (w->quic.qn->orig_dcid.len == dcid->len &&
 		     !memcmp(w->quic.qn->orig_dcid.id, dcid->id, dcid->len)) ||
 		    (w->quic.qn->initial_dcid.len == dcid->len &&
 		     !memcmp(w->quic.qn->initial_dcid.id, dcid->id,
-			     dcid->len)) ||
-		    (w->quic.qn->prefaddr_rem_cid.len == dcid->len &&
-		     !memcmp(w->quic.qn->prefaddr_rem_cid.id, dcid->id,
 			     dcid->len)))
 			return w;
 	} lws_end_foreach_dll(d);
@@ -2940,6 +2944,8 @@ lws_quic_server_set_tp(struct lws *nwsi)
 	LWS_QUIC_WRITE_TP_VARINT(0x09, nwsi->quic.qn->max_streams_unidi_local);
 	LWS_QUIC_WRITE_TP_VARINT(0x20, 65535);
 	LWS_QUIC_WRITE_TP_VARINT(0x01, nwsi->a.vhost->quic_max_idle_ms);
+	/* how many of the client's CIDs we hold */
+	LWS_QUIC_WRITE_TP_VARINT(0x0e, LWS_QUIC_REM_CIDS);
 
 	LWS_QUIC_WRITE_TP_BUF(0x0F, nwsi->quic.qn->loc_cid.id, nwsi->quic.qn->loc_cid.len);
 	{
@@ -3076,19 +3082,27 @@ lws_quic_server_set_tp(struct lws *nwsi)
 #endif
 			
 			/* CID Length (1 byte) */
-			*pb++ = 8; /* Generating an 8-byte CID */
+			*pb++ = LWS_QUIC_CID_LEN;
 			/* CID Bytes */
-			if (lws_get_random(nwsi->a.context, pb, 8) != 8) goto tp_overflow;
-			/* Store so server can route migrated client packets addressed to it */
-			if (nwsi->quic.qn) {
-				nwsi->quic.qn->prefaddr_rem_cid.len = 8;
-				memcpy(nwsi->quic.qn->prefaddr_rem_cid.id, pb, 8);
-			}
+			if (lws_get_random(nwsi->a.context, pb,
+				   LWS_QUIC_CID_LEN) != LWS_QUIC_CID_LEN)
+				goto tp_overflow;
+			/*
+			 * Ours with sequence number 1 (RFC 9000 5.1.1), so
+			 * migrated client packets addressed to it reach us
+			 */
+			nwsi->quic.qn->prefaddr_rem_cid.len = LWS_QUIC_CID_LEN;
+			memcpy(nwsi->quic.qn->prefaddr_rem_cid.id, pb,
+			       LWS_QUIC_CID_LEN);
+			if (lws_quic_loc_cid_add(nwsi->quic.qn,
+					&nwsi->quic.qn->prefaddr_rem_cid, 1))
+				goto tp_overflow;
 			/* Stateless Reset Token, for that CID */
 			if (lws_quic_stateless_reset_token(nwsi->a.vhost,
-					pb, 8, pb + 8))
+					pb, LWS_QUIC_CID_LEN,
+					pb + LWS_QUIC_CID_LEN))
 				goto tp_overflow;
-			pb += 8 + LWS_QUIC_SR_TOKEN_LEN;
+			pb += LWS_QUIC_CID_LEN + LWS_QUIC_SR_TOKEN_LEN;
 			
 			LWS_QUIC_WRITE_TP_BUF(0x0D, pref_buf, (size_t)(pb - pref_buf));
 			lwsl_notice("QUIC TX: Sent preferred_address TP (0x0D)\n");
@@ -3152,8 +3166,9 @@ lws_quic_hold_early_pkt(struct lws_quic_netconn *qn, const uint8_t *pkt,
 /*
  * RFC 9000 10.3.1: a datagram we can't process, that doesn't decrypt or
  * comes to none of our CIDs, may be the peer's Stateless Reset: one ending
- * with the token for any CID of the peer's we use, the one it gave us in
- * its transport parameters, or on its preferred address, that one's
+ * with the token for the CID of the peer's we send to (from its transport
+ * parameters, or the NEW_CONNECTION_ID that gave it), or on its preferred
+ * address, that one's.  Not those of CIDs we retired (RFC 9000 10.3.1).
  */
 static int
 lws_quic_rx_is_stateless_reset(const struct lws_quic_netconn *qn,
@@ -3541,9 +3556,12 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 
 		nwsi->quic.qn->retry_scid = valid_retry_scid;
 
-		/* Generate our own 8-byte Local CID */
-		nwsi->quic.qn->loc_cid.len = 8;
-		if (lws_get_random(wsi->a.context, nwsi->quic.qn->loc_cid.id, 8) != 8) {
+		/* our CID of the handshake, sequence number 0 */
+		nwsi->quic.qn->loc_cid.len = LWS_QUIC_CID_LEN;
+		if (lws_get_random(wsi->a.context, nwsi->quic.qn->loc_cid.id,
+				   LWS_QUIC_CID_LEN) != LWS_QUIC_CID_LEN ||
+		    lws_quic_loc_cid_add(nwsi->quic.qn,
+					 &nwsi->quic.qn->loc_cid, 0)) {
 			lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS, "random fail");
 			return LWS_HPI_RET_HANDLED;
 		}
@@ -3848,11 +3866,22 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 			break;
 		}
 
-		/* F-57: Validate short header DCID */
+		/*
+		 * F-57: a short header must come to one of our CIDs the peer
+		 * hasn't retired, and which one it is matters to a
+		 * RETIRE_CONNECTION_ID in it
+		 */
+		if (nwsi && nwsi->quic.qn)
+			nwsi->quic.qn->rx_loc_seq = LWS_QUIC_CID_SEQ_NONE;
 		if (!(p[0] & 0x80) && nwsi && nwsi->quic.qn && nwsi->quic.qn->loc_cid.len) {
-			if (local_dcid_len > (size_t)n - 1 ||
-			    (memcmp(&p[1], nwsi->quic.qn->loc_cid.id, local_dcid_len) &&
-			     memcmp(&p[1], nwsi->quic.qn->prefaddr_rem_cid.id, local_dcid_len))) {
+			const struct lws_quic_loc_cid *lc = NULL;
+
+			if (local_dcid_len <= (size_t)n - 1)
+				lc = lws_quic_loc_cid_find(nwsi->quic.qn,
+							   &p[1], local_dcid_len);
+			if (lc)
+				nwsi->quic.qn->rx_loc_seq = lc->seq;
+			else {
 				/*
 				 * RFC 9000 10.3.1: a Stateless Reset comes to
 				 * no CID of ours, it only looks like a packet
@@ -4224,7 +4253,13 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 			}
 			lws_quic_trace(nwsi->quic.qn, LQTE_RX, level, full_pn,
 				       packet_size);
-			
+
+			/* which of our CIDs the peer uses on the path we know */
+			if (!pending_migration &&
+			    nwsi->quic.qn->rx_loc_seq != LWS_QUIC_CID_SEQ_NONE)
+				nwsi->quic.qn->path_loc_seq =
+						nwsi->quic.qn->rx_loc_seq;
+
 			/*
 			 * Connection Migration: Execute pending migration now that
 			 * the packet is cryptographically verified.  Skip if a probe
@@ -4307,6 +4342,23 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 					 */
 					lws_quic_path_probe_abandon(nwsi, NULL);
 					nwsi->quic.qn->rx_has_non_probing = 0;
+
+					/*
+					 * RFC 9000 9.5: a peer that moved to a
+					 * new CID of ours with the path keeps
+					 * the paths unlinkable; we do the same
+					 * with a new one of its own, if it
+					 * gave us one
+					 */
+					if (nwsi->quic.qn->rx_loc_seq !=
+						    LWS_QUIC_CID_SEQ_NONE &&
+					    nwsi->quic.qn->rx_loc_seq !=
+						    nwsi->quic.qn->path_loc_seq) {
+						nwsi->quic.qn->path_loc_seq =
+							nwsi->quic.qn->rx_loc_seq;
+						if (lws_quic_rem_cid_rotate(nwsi) < 0)
+							return LWS_HPI_RET_HANDLED;
+					}
 					if (lws_quic_sa46_same_path(&migration_sa46,
 						    &nwsi->quic.qn->probing_sa46))
 						/* same address as last probe: credit accrues */
@@ -5197,6 +5249,24 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			lws_quic_initiate_key_update(wsi);
 		}
 
+#if defined(LWS_WITH_SYS_FAULT_INJECTION)
+		/*
+		 * quic_cid_rotate: each 1-RTT packet goes to another of the
+		 * peer's CIDs, retiring the last, for a while, as an end moving
+		 * path would; the peer replaces those we retire with more
+		 */
+		if (level == LWS_QUIC_LEVEL_APP && qn->handshake_confirmed &&
+		    qn->fi_cid_rotations < 2 * LWS_QUIC_REM_CIDS &&
+		    lws_fi(&wsi->fic, "quic_cid_rotate")) {
+			int r = lws_quic_rem_cid_rotate(wsi);
+
+			if (r < 0)
+				return LWS_TX_FAIL;
+			if (!r)
+				qn->fi_cid_rotations++;
+		}
+#endif
+
 		/* We have frames to send at this encryption level! */
 		uint8_t *p = buf;
 		uint64_t my_pn = qn->keys[level]->pn_tx++;
@@ -5724,6 +5794,12 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 					qn->max_streams_unidi_adv = f->limit;
 			} else if (type == LWS_QUIC_FT_RETIRE_CONNECTION_ID) {
                                 p += lws_quic_write_varint(p, max - (size_t)(p - buf), f->stream_id); /* seq */
+				/* its first time out: no longer unsent */
+				if (f->limit) {
+					f->limit = 0;
+					if (qn->rem_retires_unsent)
+						qn->rem_retires_unsent--;
+				}
 			}
 
 			if (send_len) {
@@ -6997,8 +7073,13 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 		/* the server's original_destination_connection_id must be it */
 		wsi->quic.qn->orig_dcid = dcid;
 
-		wsi->quic.qn->loc_cid.len = 8;
-		if (lws_get_random(wsi->a.context, wsi->quic.qn->loc_cid.id, 8) != 8) return 1;
+		/* our CID of the handshake, sequence number 0 */
+		wsi->quic.qn->loc_cid.len = LWS_QUIC_CID_LEN;
+		if (lws_get_random(wsi->a.context, wsi->quic.qn->loc_cid.id,
+				   LWS_QUIC_CID_LEN) != LWS_QUIC_CID_LEN ||
+		    lws_quic_loc_cid_add(wsi->quic.qn, &wsi->quic.qn->loc_cid,
+					 0))
+			return 1;
 
 		/* Derive Initial Keys */
 		if (lws_quic_derive_initial_keys(wsi, &dcid)) {
@@ -7048,6 +7129,8 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 			LWS_QUIC_WRITE_TP_VARINT(0x09, wsi->quic.qn->max_streams_unidi_local);
 			LWS_QUIC_WRITE_TP_VARINT(0x20, 65535);
 			LWS_QUIC_WRITE_TP_VARINT(0x01, wsi->a.vhost->quic_max_idle_ms);
+			/* how many of the server's CIDs we hold */
+			LWS_QUIC_WRITE_TP_VARINT(0x0e, LWS_QUIC_REM_CIDS);
 
 			LWS_QUIC_WRITE_TP_BUF(0x0F, wsi->quic.qn->loc_cid.id, wsi->quic.qn->loc_cid.len);
                         if (wsi->a.context->options & LWS_SERVER_OPTION_QUIC_LATEST_VERSION) {
