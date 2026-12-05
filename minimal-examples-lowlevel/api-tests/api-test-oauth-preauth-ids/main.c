@@ -594,8 +594,10 @@ main(int argc, const char **argv)
 	vh = lws_create_vhost(context, &info);
 	if (!vh)
 		goto bail;
-	lws_snprintf(feed_url, sizeof(feed_url), "http://%s:%d/", server,
-		     lws_get_vhost_listen_port(vh));
+	/* an IPv6 literal goes in a URL in brackets */
+	lws_snprintf(feed_url, sizeof(feed_url),
+		     strchr(server, ':') ? "http://[%s]:%d/" : "http://%s:%d/",
+		     server, lws_get_vhost_listen_port(vh));
 
 	info.vhost_name	= "pa-srv";
 	info.port	= 0;
