@@ -308,13 +308,18 @@ retry_tag_ok(const struct qik_ver *v, const struct qik_cid *answers,
 static int
 read_cid(const uint8_t *p, size_t len, size_t *pos, struct qik_cid *cid)
 {
-	if (*pos >= len || p[*pos] > sizeof(cid->id) ||
-	    len - *pos - 1 < p[*pos])
+	size_t l;
+
+	if (*pos >= len)
 		return 1;
 
-	cid->len = p[(*pos)++];
-	memcpy(cid->id, p + *pos, cid->len);
-	*pos += cid->len;
+	l = p[*pos];
+	if (l > sizeof(cid->id) || l > len - *pos - 1)
+		return 1;
+
+	cid->len = (uint8_t)l;
+	memcpy(cid->id, p + *pos + 1, l);
+	*pos += 1 + l;
 
 	return 0;
 }
@@ -434,6 +439,7 @@ static int
 callback_relay(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	       void *in, size_t len)
 {
+	lws_sockfd_type fd;
 	struct lws *to;
 	lws_sockaddr46 *sa;
 
@@ -455,10 +461,10 @@ callback_relay(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	} else
 		return 0;
 
-	if (sa->sa4.sin_family)
-		(void)sendto(lws_get_socket_fd(to), (const char *)in,
-			     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(sa),
-			     sa46_socklen(sa));
+	fd = lws_get_socket_fd(to);
+	if (sa->sa4.sin_family && fd != LWS_SOCK_INVALID)
+		(void)sendto(fd, (const char *)in, LWS_POSIX_LENGTH_CAST(len), 0,
+			     sa46_sockaddr(sa), sa46_socklen(sa));
 
 	return 0;
 }
