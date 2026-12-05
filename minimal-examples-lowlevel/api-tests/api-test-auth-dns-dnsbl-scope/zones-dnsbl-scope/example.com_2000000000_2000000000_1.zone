@@ -1,0 +1,22 @@
+$ORIGIN example.com.
+$TTL 86400
+@	IN	SOA	ns1.example.com. hostmaster.example.com. (
+			2026120501 ; serial
+			3600       ; refresh
+			1800       ; retry
+			604800     ; expire
+			86400      ; minimum TTL
+			)
+@	IN	NS	ns1.example.com.
+ns1	IN	A	9.8.7.1
+
+clean	IN	A	9.8.7.6
+listed	IN	A	9.8.7.66
+
+; a delegation whose name server's address is listed
+sub	IN	NS	ns.sub.example.com.
+ns.sub	IN	A	9.8.7.66
+
+; and one whose is not
+ok	IN	NS	ns.ok.example.com.
+ns.ok	IN	A	9.8.7.7

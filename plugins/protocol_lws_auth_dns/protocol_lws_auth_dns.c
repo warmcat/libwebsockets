@@ -2315,8 +2315,11 @@ dnsbl_timeout_cb(lws_sorted_usec_list_t *sul)
 	 */
 	lws_async_dns_cancel_by_opaque(q->vhd->context, q);
 
-	/* Assume clean if timeout */
-	if (!q->is_blacklisted && q->wsi) {
+	/*
+	 * The replay decides from what the lists answered: listed by one that
+	 * did is refused, and one that did not answer counts as clean
+	 */
+	if (q->wsi) {
 		const struct lws_protocols *prot = lws_get_protocol(q->wsi);
 		if (prot && prot->callback)
 			prot->callback(q->wsi, LWS_CALLBACK_USER, lws_wsi_user(q->wsi), q, 0);
@@ -2359,11 +2362,11 @@ dnsbl_query_cb(struct lws *wsi, const char *ads, const struct addrinfo *result, 
 	if (q->pending_lookups <= 0) {
 		lws_sul_cancel(&q->sul_timeout);
 
-		if (q->is_blacklisted) {
-			lwsl_notice("%s: query dropped due to DNSBL blacklist\n", __func__);
-			/* Drop it */
-		} else if (q->wsi) {
-			/* Clean! Resume auth query */
+		/*
+		 * The lists have all answered: the replay refuses it if one
+		 * listed anything it gives out, else sends it
+		 */
+		if (q->wsi) {
 			const struct lws_protocols *prot = lws_get_protocol(q->wsi);
 			if (prot && prot->callback)
 				prot->callback(q->wsi, LWS_CALLBACK_USER, lws_wsi_user(q->wsi), q, 0);
@@ -2380,6 +2383,267 @@ dnsbl_query_cb(struct lws *wsi, const char *ads, const struct addrinfo *result, 
 		lws_async_dns_freeaddrinfo(&result);
 
 	return wsi ? wsi : LADNS_NO_WSI_BUT_OK;
+}
+
+/*
+ * What the DNSBLs are asked about for one response: the qname, and every
+ * name and address the response hands out, so a listed one is never given.
+ * An address is asked about in the DNSBL form, its bytes (IPv4) or nibbles
+ * (IPv6) reversed.
+ */
+
+#define LWS_AUTH_DNS_DNSBL_TARGETS	16
+
+typedef struct auth_dns_dnsbl_targets {
+	char	t[LWS_AUTH_DNS_DNSBL_TARGETS][256];
+	int	count;
+} auth_dns_dnsbl_targets_t;
+
+static void
+auth_dns_dnsbl_target_name(auth_dns_dnsbl_targets_t *tg, const char *name)
+{
+	if (tg->count < LWS_AUTH_DNS_DNSBL_TARGETS)
+		lws_strncpy(tg->t[tg->count++], name, sizeof(tg->t[0]));
+}
+
+/* the addresses an A or AAAA RRset gives out */
+
+static void
+auth_dns_dnsbl_target_rrset(auth_dns_dnsbl_targets_t *tg,
+			    const struct auth_dns_rrset *rs)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&rs->rr_list)) {
+		const struct auth_dns_rr *rr = lws_container_of(d,
+					struct auth_dns_rr, list);
+		const uint8_t *ip = rr->wire_rdata;
+		char *out;
+		int j, pos = 0;
+
+		if (tg->count >= LWS_AUTH_DNS_DNSBL_TARGETS)
+			break;
+
+		if (rs->type == 1 && rr->wire_rdata_len == 4)
+			lws_snprintf(tg->t[tg->count++], sizeof(tg->t[0]),
+				     "%d.%d.%d.%d", ip[3], ip[2], ip[1], ip[0]);
+		else if (rs->type == 28 && rr->wire_rdata_len == 16) {
+			out = tg->t[tg->count++];
+			for (j = 15; j >= 0; j--)
+				pos += lws_snprintf(out + pos,
+						    sizeof(tg->t[0]) - (size_t)pos,
+						    "%x.%x.", ip[j] & 0x0f,
+						    ip[j] >> 4);
+			out[pos - 1] = '\0'; /* strip last dot */
+		}
+	} lws_end_foreach_dll(d);
+}
+
+/*
+ * What a referral at cut gives out: the name servers' names, and the
+ * addresses the zone has for them, found as auth_dns_referral() finds them
+ */
+
+static void
+auth_dns_dnsbl_target_referral(auth_dns_dnsbl_targets_t *tg,
+			       const struct auth_dns_zone_index *idx,
+			       const struct auth_dns_rrset *cut)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cut->rr_list)) {
+		const struct auth_dns_rr *ns = lws_container_of(d,
+					struct auth_dns_rr, list);
+		char target[256];
+		size_t i;
+		int tl;
+
+		if (!ns->wire_rdata)
+			continue;
+
+		tl = auth_dns_wire_to_name(ns->wire_rdata, ns->wire_rdata_len,
+					   target, sizeof(target));
+		if (tl < 0)
+			continue;
+
+		auth_dns_dnsbl_target_name(tg, target);
+
+		for (i = auth_dns_zone_index_find(idx, target, (size_t)tl);
+		     i < idx->count &&
+		     !auth_dns_owner_name_cmp(idx->o[i].rs->name,
+					      idx->o[i].nl, target,
+					      (size_t)tl); i++)
+			if (idx->o[i].rs->type == 1 ||
+			    idx->o[i].rs->type == 28)
+				auth_dns_dnsbl_target_rrset(tg, idx->o[i].rs);
+	} lws_end_foreach_dll(d);
+}
+
+/*
+ * What the DNSBLs said about target, as dnsbl_query_cb() cached it, by the
+ * name it was looked up as.  Listed by any one is enough; clean needs every
+ * list's answer.  Returns 1 if that decides it, setting *listed, else 0.
+ */
+
+static int
+auth_dns_dnsbl_cached(struct per_vhost_data__auth_dns *vhd, const char *target,
+		      int *listed)
+{
+	int b, all = 1, isbl;
+	char lookup[512];
+
+	*listed = 0;
+
+	for (b = 0; b < vhd->dnsbl_count; b++) {
+		lws_snprintf(lookup, sizeof(lookup), "%s.%s", target,
+			     vhd->dnsbl[b]);
+		if (!dnsbl_cache_lookup(vhd, lookup, &isbl))
+			all = 0;
+		else if (isbl) {
+			*listed = 1;
+			return 1;
+		}
+	}
+
+	return all;
+}
+
+enum {
+	AUTH_DNS_DNSBL_PASS,	/* nothing listed: send the response */
+	AUTH_DNS_DNSBL_REFUSE,	/* something listed, or no room to find out */
+	AUTH_DNS_DNSBL_HELD,	/* waiting on lookups, or dropped */
+};
+
+/*
+ * Every response that gives out names or addresses comes here first, a
+ * direct answer or a referral, first time or replayed after a DHT fetch.
+ * What the DNSBLs have not answered for yet is looked up, and the query
+ * parked to be replayed when they have, or have had long enough.  The replay
+ * comes here \p decided: anything listed is refused, and what is still not
+ * answered is taken as clean.
+ *
+ * \p delayed_q is the parked query being replayed, or NULL for one off the
+ * wire, whose \p len bytes at \p pkt (\p req_len over TCP) are the query.
+ */
+
+static int
+auth_dns_dnsbl_gate(struct per_vhost_data__auth_dns *vhd, struct lws *wsi,
+		    const struct pending_dns_query *delayed_q, int is_tcp,
+		    const uint8_t *pkt, size_t pkt_len, const char *qname,
+		    const auth_dns_dnsbl_targets_t *tg, const char *peer_ip,
+		    int decided)
+{
+	struct pending_dnsbl_query *q;
+	int i, b, listed, missing = 0;
+
+	for (i = 0; i < tg->count; i++) {
+		if (!auth_dns_dnsbl_cached(vhd, tg->t[i], &listed))
+			missing = 1;
+		else if (listed) {
+			lwsl_notice("%s: response gives out a listed name or "
+				    "address, refusing\n", __func__);
+			return AUTH_DNS_DNSBL_REFUSE;
+		}
+	}
+
+	/* a list that has not answered by the time it was replayed is clean */
+	if (!missing || decided)
+		return AUTH_DNS_DNSBL_PASS;
+
+	/*
+	 * C-244: the DNSBL cache is only populated when a lookup completes,
+	 * so without these two guards every repeat of the same query inside
+	 * the 5s window allocated another ~1KB entry and issued another
+	 * targets * dnsbls (up to 256) outbound lookups... ie, an
+	 * unauthenticated, spoofable heap growth and query amplifier aimed at
+	 * the configured DNSBL operators.
+	 */
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->pending_dnsbl)) {
+		struct pending_dnsbl_query *iq = lws_container_of(d,
+					struct pending_dnsbl_query, list);
+
+		if (!strcmp(iq->domain, qname)) {
+			lwsl_info("%s: DNSBL lookups already in flight for "
+				  "this name, dropping\n", __func__);
+			return AUTH_DNS_DNSBL_HELD;
+		}
+	} lws_end_foreach_dll(d);
+
+	if ((uint32_t)lws_dll2_count(&vhd->pending_dnsbl) >=
+					LWS_AUTH_DNS_MAX_PENDING_DNSBL) {
+		lwsl_notice("%s: dnsbl pending queue limit reached from %s\n",
+			    __func__, peer_ip);
+		return AUTH_DNS_DNSBL_REFUSE;
+	}
+
+	q = calloc(1, sizeof(*q));
+	if (!q)
+		return AUTH_DNS_DNSBL_REFUSE;
+
+	q->wsi		= wsi;
+	q->vhd		= vhd;
+	q->is_tcp	= is_tcp;
+	lws_strncpy(q->domain, qname, sizeof(q->domain));
+
+	if (delayed_q) {
+		/* the query and its asker are those of the parked query */
+		q->sa46_peer	= delayed_q->sa46_peer;
+		q->packet_len	= delayed_q->packet_len;
+		memcpy(q->packet, delayed_q->packet, q->packet_len);
+	} else {
+		if (!is_tcp) {
+			const struct lws_udp *udp = lws_get_udp(wsi);
+
+			if (udp)
+				q->sa46_peer = udp->sa46;
+		}
+		/* the replay uses this as the packet end */
+		q->packet_len = pkt_len > sizeof(q->packet) ?
+					sizeof(q->packet) : pkt_len;
+		memcpy(q->packet, pkt, q->packet_len);
+	}
+
+	lws_dll2_add_tail(&q->list, &vhd->pending_dnsbl);
+	lws_sul_schedule(vhd->context, 0, &q->sul_timeout, dnsbl_timeout_cb,
+			 5 * LWS_US_PER_SEC);
+
+	lwsl_info("%s: holding query for DNSBL lookups (%d targets)\n",
+		  __func__, tg->count);
+
+	/*
+	 * Held at one while we issue them: the cb accounts for each lookup on
+	 * every outcome, including failing synchronously, so q can't go away
+	 * underneath us
+	 */
+	q->pending_lookups = 1;
+
+	for (i = 0; i < tg->count; i++)
+		for (b = 0; b < vhd->dnsbl_count; b++) {
+			char lookup[512];
+			int isbl;
+
+			lws_snprintf(lookup, sizeof(lookup), "%s.%s", tg->t[i],
+				     vhd->dnsbl[b]);
+			if (dnsbl_cache_lookup(vhd, lookup, &isbl))
+				continue;
+
+			q->pending_lookups++;
+			lws_async_dns_query(vhd->context, 0, lookup,
+					    LWS_ADNS_RECORD_A, dnsbl_query_cb,
+					    NULL, q, NULL);
+		}
+
+	if (--q->pending_lookups)
+		return AUTH_DNS_DNSBL_HELD; /* the cb replays it when done */
+
+	/* every lookup completed synchronously: they decided it already */
+
+	lws_sul_cancel(&q->sul_timeout);
+	listed = q->is_blacklisted;
+	lws_dll2_remove(&q->list);
+	free(q);
+
+	return listed ? AUTH_DNS_DNSBL_REFUSE : AUTH_DNS_DNSBL_PASS;
 }
 
 static int
@@ -2760,6 +3024,7 @@ callback_auth_dns(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		char pn[512]; /* purified copy of a wire name, for logging */
 #endif
 		struct pending_dns_query *delayed_q = NULL;
+		int dnsbl_check = vhd->has_dnsbl;
 
 		if (reason == LWS_CALLBACK_USER) {
 			/*
@@ -2781,6 +3046,17 @@ callback_auth_dns(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
 			delayed_q = pqdht;
 			lws_sa46_write_numeric_address(&delayed_q->sa46_peer, peer_ip, sizeof(peer_ip));
+
+			/*
+			 * A query the DNSBLs held is replayed while still on
+			 * pending_dnsbl: they have decided it, so it is only
+			 * checked against what they said, not asked about
+			 * again (2).  One a DHT fetch held is replayed off its
+			 * own list, and is checked like any other.
+			 */
+			if (dnsbl_check &&
+			    lws_dll2_owner(&pqdht->list) == &vhd->pending_dnsbl)
+				dnsbl_check = 2;
 		} else {
 			const struct lws_udp *udp = lws_get_udp(wsi);
 
@@ -2999,6 +3275,25 @@ callback_auth_dns(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		}
 
 		lwsl_info("found_rs? %p\n", found_rs);
+
+		if (cut && dnsbl_check) {
+			auth_dns_dnsbl_targets_t tg;
+
+			tg.count = 0;
+			auth_dns_dnsbl_target_name(&tg, qname);
+			auth_dns_dnsbl_target_referral(&tg, &matched_ce->idx,
+						       cut);
+
+			switch (auth_dns_dnsbl_gate(vhd, wsi, delayed_q, is_tcp,
+					p, is_tcp ? (size_t)req_len : len,
+					qname, &tg, peer_ip,
+					dnsbl_check == 2)) {
+			case AUTH_DNS_DNSBL_REFUSE:
+				goto send_refused;
+			case AUTH_DNS_DNSBL_HELD:
+				goto done;
+			}
+		}
 
 		if (cut) {
 			rp = auth_dns_referral(rp, dbuf, max_buf, flags, p + 12,
@@ -3505,146 +3800,22 @@ after_refused:
 
 			int added = 0;
 
-			if (vhd->has_dnsbl && reason == LWS_CALLBACK_RAW_RX) {
-				/* We found an answer, let's collect targets (qname + A/AAAA records) */
-				char targets[16][256];
-				int num_targets = 0;
-				int i;
-				int target_blacklisted = 0;
-				int missing_cache = 0;
+			if (dnsbl_check) {
+				auth_dns_dnsbl_targets_t tg;
 
-				/* Add qname */
-				lws_strncpy(targets[num_targets++], qname, sizeof(targets[0]));
+				tg.count = 0;
+				auth_dns_dnsbl_target_name(&tg, qname);
+				auth_dns_dnsbl_target_rrset(&tg, found_rs);
 
-				lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&found_rs->rr_list)) {
-					struct auth_dns_rr *rr = lws_container_of(d, struct auth_dns_rr, list);
-					if (found_rs->type == 1 && rr->wire_rdata_len == 4 && num_targets < 16) {
-						/* IPv4 A record */
-						const uint8_t *ip = rr->wire_rdata;
-						lws_snprintf(targets[num_targets++], sizeof(targets[0]), "%d.%d.%d.%d", ip[3], ip[2], ip[1], ip[0]);
-					} else if (found_rs->type == 28 && rr->wire_rdata_len == 16 && num_targets < 16) {
-						/* IPv6 AAAA record nibbles */
-						const uint8_t *ip = rr->wire_rdata;
-						char *out = targets[num_targets++];
-						int pos = 0;
-						for (int j = 15; j >= 0; j--) {
-							pos += lws_snprintf(out + pos, sizeof(targets[0]) - (size_t)pos, "%x.%x.", ip[j] & 0x0f, ip[j] >> 4);
-						}
-						out[pos - 1] = '\0'; /* strip last dot */
-					}
-				} lws_end_foreach_dll(d);
-
-				/* Check cache for all targets */
-				for (i = 0; i < num_targets; i++) {
-					int isbl = 0;
-					if (dnsbl_cache_lookup(vhd, targets[i], &isbl)) {
-						if (isbl) target_blacklisted = 1;
-					} else {
-						missing_cache = 1;
-					}
-				}
-
-				if (target_blacklisted) {
-					lwsl_notice("%s: Answer contains blacklisted target, dropping\n", __func__);
+				switch (auth_dns_dnsbl_gate(vhd, wsi, delayed_q,
+						is_tcp, p, is_tcp ?
+						(size_t)req_len : len, qname,
+						&tg, peer_ip,
+						dnsbl_check == 2)) {
+				case AUTH_DNS_DNSBL_REFUSE:
 					goto send_refused;
-				}
-
-				if (missing_cache) {
-					/*
-					 * C-244: the DNSBL cache is only
-					 * populated when a lookup completes,
-					 * so without these two guards every
-					 * repeat of the same query inside the
-					 * 5s window allocated another ~1KB
-					 * entry and issued another
-					 * targets * dnsbls (up to 256)
-					 * outbound lookups... ie, an
-					 * unauthenticated, spoofable heap
-					 * growth and query amplifier aimed at
-					 * the configured DNSBL operators.
-					 */
-
-					lws_start_foreach_dll(struct lws_dll2 *, d, lws_dll2_get_head(&vhd->pending_dnsbl)) {
-						struct pending_dnsbl_query *iq = lws_container_of(d, struct pending_dnsbl_query, list);
-
-						if (!strcmp(iq->domain, qname)) {
-							lwsl_info("%s: DNSBL lookups already in flight for this name, dropping\n", __func__);
-							goto done;
-						}
-					} lws_end_foreach_dll(d);
-
-					if ((uint32_t)lws_dll2_count(&vhd->pending_dnsbl) >=
-							LWS_AUTH_DNS_MAX_PENDING_DNSBL) {
-						lwsl_notice("%s: dnsbl pending queue limit reached from %s\n", __func__, peer_ip);
-						goto send_refused;
-					}
-
-					lwsl_info("%s: Suspending query for DNSBL lookups (%d targets)\n", __func__, num_targets);
-					struct pending_dnsbl_query *q = calloc(1, sizeof(*q));
-					if (!q) goto send_refused;
-					q->wsi = wsi;
-					q->vhd = vhd;
-					q->is_tcp = is_tcp;
-					lws_strncpy(q->domain, qname, sizeof(q->domain));
-					if (!is_tcp) {
-						const struct lws_udp *udp = lws_get_udp(wsi);
-						if (udp) q->sa46_peer = udp->sa46;
-					}
-					q->packet_len = is_tcp ? (size_t)req_len : len;
-					/* the replay uses this as the packet end */
-					if (q->packet_len > sizeof(q->packet))
-						q->packet_len = sizeof(q->packet);
-					memcpy(q->packet, p, q->packet_len);
-
-					lws_dll2_add_tail(&q->list, &vhd->pending_dnsbl);
-					lws_sul_schedule(vhd->context, 0, &q->sul_timeout, dnsbl_timeout_cb, 5 * LWS_US_PER_SEC);
-
-					q->pending_lookups = 1;
-
-					for (i = 0; i < num_targets; i++) {
-						int isbl = 0;
-						if (!dnsbl_cache_lookup(vhd, targets[i], &isbl)) {
-							int b;
-							for (b = 0; b < vhd->dnsbl_count; b++) {
-								char lookup[512];
-								lws_snprintf(lookup, sizeof(lookup), "%s.%s", targets[i], vhd->dnsbl[b]);
-#if (_LWS_ENABLED_LOGS & LLL_INFO)
-								lwsl_info("%s: Issuing DNSBL lookup for %s\n", __func__,
-									  lws_json_purify(pn, lookup, (int)sizeof(pn), NULL));
-#endif
-								q->pending_lookups++;
-
-								/*
-								 * The cb accounts for the
-								 * increment on every outcome,
-								 * including the synchronous
-								 * failure path.
-								 */
-								lws_async_dns_query(vhd->context, 0, lookup,
-										LWS_ADNS_RECORD_A, dnsbl_query_cb,
-										NULL, q, NULL);
-							}
-						}
-					}
-
-					q->pending_lookups--;
-
-					if (q->pending_lookups == 0) {
-						/* Immediate failure or synchronous cache? */
-						lws_sul_cancel(&q->sul_timeout);
-						int isbl = q->is_blacklisted;
-						lws_dll2_remove(&q->list);
-						free(q);
-
-						if (isbl) {
-							lwsl_notice("%s: Answer contains blacklisted target, dropping (sync)\n", __func__);
-							goto send_refused;
-						}
-						/* Proceed normally since no lookups pending and not blacklisted */
-					} else {
-						/* Let it fly */
-						goto done;
-					}
+				case AUTH_DNS_DNSBL_HELD:
+					goto done;
 				}
 			}
 
