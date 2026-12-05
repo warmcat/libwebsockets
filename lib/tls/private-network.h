@@ -293,6 +293,8 @@ struct lws_lws_tls {
 	 * the transport, see lws_tls_quic_handshake()
 	 */
 	unsigned int		peer_cert_refused:1;
+	/* what quic's completed handshake negotiated has been logged */
+	unsigned int		quic_hs_logged:1;
 #if defined(LWS_WITH_GNUTLS) && defined(LWS_WITH_TLS_SESSIONS)
 	/* the client cache has had this connection's session (gnutls) */
 	unsigned int		sess_cached:1;

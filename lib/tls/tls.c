@@ -278,6 +278,15 @@ lws_tls_quic_handshake(struct lws *wsi, int level, const uint8_t *in,
 	n = lws_tls_quic_advance_handshake(wsi, level, in, in_len, out,
 					   out_len);
 
+	/*
+	 * 0 is a completed handshake: say once what it negotiated, as the tcp
+	 * client and server do when theirs completes
+	 */
+	if (!n && !wsi->io->tls.quic_hs_logged) {
+		wsi->io->tls.quic_hs_logged = 1;
+		lws_tls_conn_info_log(wsi);
+	}
+
 #if defined(LWS_WITH_CLIENT)
 	/*
 	 * The handshake failed because the client's verify callback refused
