@@ -21,6 +21,10 @@
  *    (RFC 9001 5.8, RFC 9369 3.3.3), over the DCID of the Initial it
  *    answers, and a Retry is in the version of that Initial (RFC 9369 4.1)
  *
+ *  - each end's Initial packet numbers only go up: a packet number is never
+ *    used twice in a space (RFC 9000 12.3), and a client goes on with them
+ *    after a Retry, under its new keys (RFC 9000 17.2.5.3)
+ *
  * --retry: the server answers the client's first Initial with a Retry (run
  *	    with LWS_QUIC_FORCE_RETRY in the environment)
  *
@@ -93,7 +97,10 @@ static lws_sockaddr46 client_sa, server_sa;
 static struct qik_cid odcid, key_dcid, retry_scid;
 static uint32_t first_version;
 static int port_srv = 7730, do_retry, have_odcid, timed_out, completed, fails,
-	   retries_ok, retries_bad, initials_bad, foreign;
+	   retries_ok, retries_bad, initials_bad, foreign, pn_reused;
+/* the highest Initial packet number each end sent, and if it sent one yet */
+static uint64_t initial_pn_top[2];
+static int initial_pn_any[2];
 /* Initials that opened, by direction (0 client, 1 server) and version */
 static int initials[2][QIK_NVERS], initials_after_retry[2],
 	   handshakes[2][QIK_NVERS];
@@ -162,12 +169,13 @@ varint(const uint8_t *p, size_t len, uint64_t *v)
 /*
  * Open one Initial in place: pkt is the whole packet, pn_offset where its
  * packet number is.  Its keys are the client's or the server's, made from
- * dcid with the version's salt and labels.  Returns 0 if it authenticated.
+ * dcid with the version's salt and labels.  Returns 0 if it authenticated,
+ * with its packet number in *ppn.
  */
 static int
 open_initial(const struct qik_ver *v, int from_server,
 	     const struct qik_cid *dcid, uint8_t *pkt, size_t len,
-	     size_t pn_offset)
+	     size_t pn_offset, uint64_t *ppn)
 {
 	uint8_t initial[32], secret[32], key[16], iv[12], hp[16], mask[16],
 		tag[16];
@@ -234,6 +242,7 @@ open_initial(const struct qik_ver *v, int from_server,
 		r = 0;
 	if (lws_genaes_destroy(&ctx, NULL, 0))
 		r = 1;
+	*ppn = pn;
 
 bail:
 	lws_explicit_bzero(initial, sizeof(initial));
@@ -303,7 +312,7 @@ relay_inspect(int from_server, const uint8_t *in, size_t len)
 	const struct qik_ver *v;
 	struct qik_cid dcid, scid;
 	size_t pos, c, plen;
-	uint64_t u;
+	uint64_t u, pn;
 	int vi, type;
 
 	while (len >= 7 && (in[0] & 0x80)) {
@@ -374,10 +383,24 @@ relay_inspect(int from_server, const uint8_t *in, size_t len)
 
 			memcpy(pkt, in, plen);
 			if (have_odcid && !open_initial(v, from_server,
-						&key_dcid, pkt, plen, pos)) {
+					&key_dcid, pkt, plen, pos, &pn)) {
 				initials[from_server][vi]++;
 				if (retry_scid.len)
 					initials_after_retry[from_server]++;
+
+				if (initial_pn_any[from_server] &&
+				    pn <= initial_pn_top[from_server]) {
+					lwsl_err("  relay: a %s Initial with "
+						 "PN %llu, after PN %llu\n",
+						 from_server ? "server" :
+							       "client",
+						 (unsigned long long)pn,
+						 (unsigned long long)
+						 initial_pn_top[from_server]);
+					pn_reused++;
+				} else
+					initial_pn_top[from_server] = pn;
+				initial_pn_any[from_server] = 1;
 			} else {
 				lwsl_err("  relay: a %s %s Initial did not "
 					 "open with the keys it should have\n",
@@ -638,6 +661,7 @@ bail:
 	check(!initials_bad, "every Initial opened with the keys the RFCs "
 			     "give it");
 	check(!foreign, "nothing went in a version nobody offered");
+	check(!pn_reused, "each end's Initial packet numbers only went up");
 	check(initials[0][0] > 0 && initials[1][0] > 0,
 	      "Initials went both ways, in v1");
 	check(handshakes[0][0] > 0 && handshakes[1][0] > 0,
