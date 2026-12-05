@@ -296,6 +296,9 @@ struct search {
 	lws_sockaddr46          dead[LWS_DHT_SEARCH_DEAD];
 	int                     numdead;
 	int                     nextdead;
+	/* who asked for it, or NULL: then every consumer is told */
+	lws_dht_callback_t      *cb;
+	void                    *closure;
 	lws_dll2_t              list;                /* ctx ->searches membership */
 };
 
@@ -352,6 +355,8 @@ struct lws_dht_ctx {
 	lws_sorted_usec_list_t	sul;
 	lws_dht_callback_t	*cb;
 	void			*closure;
+	/* protocols sharing it, see lws_dht_attach() */
+	lws_dll2_owner_t	attached;
 
 	lws_dht_hash_t		*myid;
 
@@ -709,6 +714,18 @@ void lws_dht_clear_pending_notify(struct lws_dht_ctx *ctx, const uint8_t *tid, s
 void lws_dht_capture_announce(struct lws_dht_ctx *ctx, lws_dht_hash_t *hash, const struct sockaddr *fromaddr, unsigned short prt);
 #endif
 int is_martian(const struct lws_dht_ctx *ctx, const struct sockaddr *sa);
+/* tell the dht's creator, and every protocol attached to it, of an event */
+void
+lws_dht_emit(struct lws_dht_ctx *ctx, int event, const lws_dht_hash_t *ih,
+	     const void *data, size_t len, const struct sockaddr *from,
+	     size_t fromlen);
+/* lws_dht_emit() as a lws_dht_callback_t, with the ctx as its closure */
+lws_dht_callback_t lws_dht_emit_cb;
+/* a search's own callback and closure, or else lws_dht_emit_cb() */
+#define lws_dht_search_cb(_ctx, _sr) ((_sr)->cb ? (_sr)->cb : lws_dht_emit_cb)
+#define lws_dht_search_closure(_ctx, _sr) ((_sr)->cb ? (_sr)->closure : \
+							(void *)(_ctx))
+
 int lws_dht_ads_is_private(const struct sockaddr *sa);
 void lws_dht_bep42_own_id(struct lws_dht_ctx *ctx, const struct sockaddr *sa);
 int lws_dht_peer_known(struct lws_dht_ctx *ctx, const lws_dht_hash_t *id, const struct sockaddr *from);

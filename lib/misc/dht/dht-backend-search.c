@@ -1067,6 +1067,9 @@ lws_dht_search(struct lws_dht_ctx *ctx, const lws_dht_hash_t *id, int port, int 
 
 	sr->port	= (unsigned short)port;
 	sr->start_time	= ctx->now;
+	/* its events are for whoever asked for it, see lws_dht_search_cb() */
+	sr->cb		= callback;
+	sr->closure	= closure;
 
 	insert_search_bucket(ctx, b, sr);
 
@@ -1082,7 +1085,8 @@ lws_dht_search(struct lws_dht_ctx *ctx, const lws_dht_hash_t *id, int port, int 
 	if (sr->numnodes < SEARCH_NODES)
 		insert_search_bucket(ctx, find_bucket(ctx, ctx->myid, af), sr);
 
-	search_step(ctx, sr, callback, closure);
+	search_step(ctx, sr, lws_dht_search_cb(ctx, sr),
+		    lws_dht_search_closure(ctx, sr));
 	ctx->search_time = ctx->now;
 	return 1;
 }

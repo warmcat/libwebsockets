@@ -646,9 +646,7 @@ pass:
 		} lws_end_foreach_dll(d);
 	}
 
-	if (ctx->cb)
-		ctx->cb(ctx->closure, LWS_DHT_EVENT_DATA, NULL, buf, len,
-			from, fromlen);
+	lws_dht_emit(ctx, LWS_DHT_EVENT_DATA, NULL, buf, len, from, fromlen);
 
 	return 0;
 }
@@ -719,10 +717,10 @@ dht_on_state_change(struct lws_transport_sequencer *ts, int state, int status)
 	 * The callback may send, and so recycle sequencers, but not this one,
 	 * which we still have to destroy if the session failed (G-181)
 	 */
-	if (dts->ctx->cb) {
+	{
 		memcpy(&peer, &dts->sa, sizeof(peer));
 		dts->in_cb++;
-		dts->ctx->cb(dts->ctx->closure,
+		lws_dht_emit(dts->ctx,
 			     state == 0 ? LWS_DHT_EVENT_WRITE_COMPLETED :
 					  LWS_DHT_EVENT_WRITE_FAILED,
 			     NULL, (void *)(intptr_t)status, 0,
@@ -794,13 +792,10 @@ dht_on_writeable(struct lws_transport_sequencer *ts)
 	lws_dht_ts_t *dts = (lws_dht_ts_t *)lws_transport_sequencer_get_info(ts)->user_data;
 	struct sockaddr_storage peer;
 
-	if (!dts->ctx->cb)
-		return;
-
 	/* the consumer will send, and may recycle sequencers, not this one */
 	memcpy(&peer, &dts->sa, sizeof(peer));
 	dts->in_cb++;
-	dts->ctx->cb(dts->ctx->closure, LWS_DHT_EVENT_WRITEABLE, NULL, NULL, 0,
+	lws_dht_emit(dts->ctx, LWS_DHT_EVENT_WRITEABLE, NULL, NULL, 0,
 		     (struct sockaddr *)&peer, dts->salen);
 	dts->in_cb--;
 }
@@ -1512,10 +1507,8 @@ lws_dht_ip_vote(struct lws_dht_ctx *ctx, const struct sockaddr *from,
 	for (k = 0; k < num_peers; k++)
 		memcpy(&ci.peer_ss[k], &peers[k], sizeof(peers[k]));
 
-	if (ctx->cb)
-		ctx->cb(ctx->closure, af == AF_INET ?
-					LWS_DHT_EVENT_EXTERNAL_ADDR :
-					LWS_DHT_EVENT_EXTERNAL_ADDR6,
+	lws_dht_emit(ctx, af == AF_INET ? LWS_DHT_EVENT_EXTERNAL_ADDR :
+					  LWS_DHT_EVENT_EXTERNAL_ADDR6,
 			ret == LWS_DHT_EXTVOTE_SHIFT ? (const void *)"SHIFT" :
 						       NULL,
 			&ci, sizeof(ci), from, fromlen);
@@ -1747,6 +1740,110 @@ fail:
 	return NULL;
 }
 
+/* a protocol sharing the dht, see lws_dht_attach() */
+
+typedef struct lws_dht_attached {
+	lws_dll2_t		list;	/* ctx->attached */
+	lws_dht_callback_t	*cb;
+	void			*closure;
+} lws_dht_attached_t;
+
+void
+lws_dht_emit(struct lws_dht_ctx *ctx, int event, const lws_dht_hash_t *ih,
+	     const void *data, size_t len, const struct sockaddr *from,
+	     size_t fromlen)
+{
+	if (ctx->cb)
+		ctx->cb(ctx->closure, event, ih, data, len, from, fromlen);
+
+	/* a callback may detach itself */
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&ctx->attached)) {
+		lws_dht_attached_t *a = lws_container_of(d,
+						lws_dht_attached_t, list);
+
+		a->cb(a->closure, event, ih, data, len, from, fromlen);
+	} lws_end_foreach_dll_safe(d, d1);
+}
+
+void
+lws_dht_emit_cb(void *closure, int event, const lws_dht_hash_t *ih,
+		const void *data, size_t len, const struct sockaddr *from,
+		size_t fromlen)
+{
+	lws_dht_emit((struct lws_dht_ctx *)closure, event, ih, data, len,
+		     from, fromlen);
+}
+
+struct lws_dht_ctx *
+lws_dht_attach(struct lws_vhost *vhost, lws_dht_callback_t *cb, void *closure)
+{
+	struct lws_dht_ctx *ctx;
+	lws_dht_attached_t *a;
+
+	if (!vhost || !cb || lws_dll2_is_empty(&vhost->dht_owner))
+		return NULL;
+
+	ctx = lws_container_of(lws_dll2_get_head(&vhost->dht_owner),
+			       struct lws_dht_ctx, list);
+
+	a = lws_zalloc(sizeof(*a), __func__);
+	if (!a)
+		return NULL;
+
+	a->cb		= cb;
+	a->closure	= closure;
+	lws_dll2_add_tail(&a->list, &ctx->attached);
+
+	return ctx;
+}
+
+#if defined(LWS_WITH_DHT_BACKEND)
+static void
+lws_dht_cb_none(void *closure, int event, const lws_dht_hash_t *ih,
+		const void *data, size_t len, const struct sockaddr *from,
+		size_t fromlen)
+{
+	(void)closure; (void)event; (void)ih; (void)data; (void)len;
+	(void)from; (void)fromlen;
+}
+#endif
+
+void
+lws_dht_detach(struct lws_dht_ctx **pctx, void *closure)
+{
+	struct lws_dht_ctx *ctx = *pctx;
+
+	if (!ctx)
+		return;
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&ctx->attached)) {
+		lws_dht_attached_t *a = lws_container_of(d,
+						lws_dht_attached_t, list);
+
+		if (a->closure == closure) {
+			lws_dll2_remove(&a->list);
+			lws_free(a);
+		}
+	} lws_end_foreach_dll_safe(d, d1);
+
+#if defined(LWS_WITH_DHT_BACKEND)
+	/* its searches go on for the dht, but tell it nothing more */
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&ctx->searches)) {
+		struct search *sr = lws_container_of(d, struct search, list);
+
+		if (sr->cb && sr->closure == closure) {
+			sr->cb		= lws_dht_cb_none;
+			sr->closure	= NULL;
+		}
+	} lws_end_foreach_dll(d);
+#endif
+
+	*pctx = NULL;
+}
+
 void *
 lws_dht_get_closure(struct lws_dht_ctx *ctx)
 {
@@ -1781,6 +1878,15 @@ lws_dht_destroy(struct lws_dht_ctx **pctx)
 	}
 
 	lws_dll2_remove(&ctx->list);
+
+	while (!lws_dll2_is_empty(&ctx->attached)) {
+		lws_dht_attached_t *a = lws_container_of(
+				lws_dll2_get_head(&ctx->attached),
+				lws_dht_attached_t, list);
+
+		lws_dll2_remove(&a->list);
+		lws_free(a);
+	}
 
 	if (ctx->name)
 		lws_free(ctx->name);

@@ -6455,7 +6455,17 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 		vdi.fallback_nodes_path = fallback_nodes_path;
 		vdi.blacklist_cb = dht_dnssec_blacklist_cb;
 
-		vhd->dht = lws_dht_create(&vdi);
+		/*
+		 * Another protocol on the vhost, such as lws-dht-object-store,
+		 * may have made its dht already: then we share it, and it was
+		 * made to that protocol's dht pvos, not ours
+		 */
+		vhd->dht = lws_dht_attach(vhost, cb_dht, vhd);
+		if (vhd->dht)
+			lwsl_vhost_notice(vhd->vhost, "%s: sharing the vhost's "
+					  "dht", __func__);
+		else
+			vhd->dht = lws_dht_create(&vdi);
 		if (!vhd->dht) {
 			lwsl_vhost_err(vhd->vhost, "%s: failed to create DHT", __func__);
 			return -1;

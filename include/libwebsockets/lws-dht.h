@@ -452,7 +452,11 @@ typedef struct lws_dht_info {
  * \param info: initialization parameters
  *
  * A vhost has at most one dht: creating another on a vhost that has one
- * fails.  Use a vhost of its own for each dht.
+ * fails.  Use a vhost of its own for each dht, or have the other protocols
+ * that want to use the vhost's dht share it with lws_dht_attach().
+ *
+ * The dht belongs to the vhost from then on, and goes when the vhost does if
+ * nothing destroyed it before.
  *
  * \return pointer to DHT context or NULL on failure.
  */
@@ -460,11 +464,45 @@ LWS_VISIBLE LWS_EXTERN struct lws_dht_ctx *
 lws_dht_create(const lws_dht_info_t *info);
 
 /**
+ * lws_dht_attach() - share the dht a vhost already has
+ *
+ * \param vhost: the vhost whose dht to share
+ * \param cb: the attaching protocol's own event callback
+ * \param closure: its closure for \p cb, also naming it to lws_dht_detach()
+ *
+ * Several protocols can run over one dht, each registering its own verbs.  The
+ * dht is created by one of them, with its lws_dht_info_t deciding the port,
+ * id and policy; the others attach to it.  The dht's events then go to the
+ * creator's callback and to every attached one, each with its own closure.
+ * VALUES events for a search go only to the callback given to
+ * lws_dht_search(), or to everybody if it was given none.
+ *
+ * Attaching needs no detach: the attachment goes with the dht.
+ *
+ * \return the vhost's dht, or NULL if it has none or there is no memory
+ */
+LWS_VISIBLE LWS_EXTERN struct lws_dht_ctx *
+lws_dht_attach(struct lws_vhost *vhost, lws_dht_callback_t *cb, void *closure);
+
+/**
+ * lws_dht_detach() - stop sharing a dht
+ *
+ * \param pctx: the dht pointer lws_dht_attach() gave, set to NULL
+ * \param closure: the closure given to lws_dht_attach()
+ *
+ * The protocol's callback is told of no more events, including those of the
+ * searches it started with it.
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_dht_detach(struct lws_dht_ctx **pctx, void *closure);
+
+/**
  * lws_dht_get_closure() - Get the user closure pointer
  *
  * \param ctx: DHT context
  *
- * \return the closure pointer
+ * \return the closure pointer given to lws_dht_create(), not one given to
+ *	   lws_dht_attach()
  */
 LWS_VISIBLE LWS_EXTERN void *
 lws_dht_get_closure(struct lws_dht_ctx *ctx);
