@@ -18,6 +18,19 @@
  *    dropped, and progress never moves its deadline past that rate
  *  - what transfers in flight declared counts against the store quota
  *  - only an offset 0 chunk can open a transfer
+ *
+ * and, as a client, what it takes as the answer to its own PUT or GET, when
+ * anybody can send ACK, RSP or PUT for a key, since keys are public:
+ *
+ *  - a PUT of a whole, good object from a peer is stored, but finishes
+ *    nothing of the client's
+ *  - an ACK of the client's chunk in flight from another host, or another
+ *    port of the target's host, or for another length, is ignored; one for
+ *    another key is passed on, for another protocol sharing the dht; the
+ *    target's finishes the PUT
+ *  - a RSP to the client's GET from a host the GET did not go to opens
+ *    nothing; one for a key it did not ask for is passed on; the asked
+ *    host's finishes the GET
  */
 
 #include <libwebsockets.h>
@@ -34,11 +47,20 @@
 #define OST_STORE	"./ost-store"
 #define OST_TOTAL	1000
 #define OST_OBJECT	"an object a second host puts while the first trickles"
+#define OST_OBJECT2	"an object somebody puts to a client, unasked"
+#define OST_OBJECT3	"an object the client GETs from one host"
 
 static struct lws_context *context;
 static lws_sorted_usec_list_t sul_wait;
 static lws_usec_t t_start;
-static int fails;
+static int fails, completions, completion_result;
+
+static void
+ost_completion(void *closure, int result)
+{
+	completions++;
+	completion_result = result;
+}
 
 static int
 ost_expect(int cond, const char *what)
@@ -94,6 +116,137 @@ ost_chunk(struct vhd_dht_store *vhd, const char *hash, unsigned long long len,
 				from->sa4.sin_family == AF_INET ?
 					sizeof(struct sockaddr_in) :
 					sizeof(struct sockaddr_in6));
+}
+
+/* an ACK or RSP to the client, returning how the plugin dispatched it */
+
+static int
+ost_answer(struct vhd_dht_store *vhd, const char *verb, const char *hash,
+	   unsigned long long offset, unsigned long long len,
+	   const char *payload, const lws_sockaddr46 *from)
+{
+	struct lws_dht_verb_dispatch_args args;
+	struct lws_dht_msg msg;
+
+	memset(&msg, 0, sizeof(msg));
+	lws_strncpy(msg.verb, verb, sizeof(msg.verb));
+	lws_strncpy(msg.hash, hash, sizeof(msg.hash));
+	msg.offset	= offset;
+	msg.len		= len;
+	msg.payload	= payload;
+	msg.payload_len	= payload ? strlen(payload) : 0;
+
+	memset(&args, 0, sizeof(args));
+	args.ctx		= vhd->dht;
+	args.msg		= &msg;
+	args.from		= (const struct sockaddr *)from;
+	args.fromlen		= sizeof(struct sockaddr_in);
+	args.out_precedence	= LWS_DHT_VERB_RESULT_PROCEED;
+
+	if (!strcmp(verb, "ACK"))
+		verb_ack_handler(vhd->dht, vhd, &args);
+	else
+		verb_rsp_handler(vhd->dht, vhd, &args);
+
+	return (int)args.out_precedence;
+}
+
+static int
+ost_key(const char *obj, char *hex, size_t len)
+{
+	uint8_t digest[LWS_GENHASH_LARGEST];
+	struct lws_genhash_ctx hctx;
+
+	if (lws_genhash_init(&hctx, LWS_DHT_STORE_GENHASH) ||
+	    lws_genhash_update(&hctx, obj, strlen(obj)) ||
+	    lws_genhash_destroy(&hctx, digest))
+		return -1;
+
+	lws_hex_from_byte_array(digest,
+				(size_t)lws_genhash_size(LWS_DHT_STORE_GENHASH),
+				hex, len);
+
+	return 0;
+}
+
+static void
+ost_client_cases(struct vhd_dht_store *vhd)
+{
+	lws_sockaddr46 target, stranger, other_port;
+	char key[65], other[65];
+
+	/* room for these, whatever the cases before left in flight */
+	vhd->quota = vhd->store_bytes + vhd->inflight_bytes + 4096;
+
+	vhd->client_mode	= 1;
+	vhd->cb_completion	= ost_completion;
+	completions		= 0;
+
+	ost_v4(&target, 20, 7000);
+	ost_v4(&stranger, 21, 7000);
+	ost_v4(&other_port, 20, 7001);
+	ost_hash(other, 0x90);
+
+	/* somebody PUTs a good object to the client */
+
+	if (ost_key(OST_OBJECT2, key, sizeof(key))) {
+		ost_expect(0, "hash the object");
+		return;
+	}
+	ost_expect(!ost_chunk(vhd, key, strlen(OST_OBJECT2), 0, OST_OBJECT2,
+			      strlen(OST_OBJECT2), &stranger) && !completions,
+		   "a peer's PUT is stored, but finishes nothing of ours");
+
+	/* the client's last chunk is in flight to target */
+
+	vhd->cli_put_file	= "object";
+	vhd->bulk_sent		= 0;
+	vhd->bulk_total		= 10;
+	dht_obj_store_upload_chunk(vhd, key, &target, 10);
+
+	ost_answer(vhd, "ACK", key, 0, 10, NULL, &stranger);
+	ost_expect(!completions, "an ACK from another host is ignored");
+	ost_answer(vhd, "ACK", key, 0, 10, NULL, &other_port);
+	ost_expect(!completions,
+		   "an ACK from another port of the target's host is ignored");
+	ost_answer(vhd, "ACK", key, 0, 1000, NULL, &target);
+	ost_expect(!completions,
+		   "the target's ACK for another length is ignored");
+	ost_expect(ost_answer(vhd, "ACK", other, 0, 10, NULL, &target) ==
+						LWS_DHT_VERB_RESULT_PASS &&
+		   !completions, "an ACK for another key is passed on");
+	ost_answer(vhd, "ACK", key, 0, 10, NULL, &target);
+	ost_expect(completions == 1 && !completion_result,
+		   "the target's ACK of the chunk finishes the PUT");
+
+	vhd->cli_put_file	= NULL;
+	vhd->current_fragment_hash[0] = '\0';
+	completions		= 0;
+
+	/* the client GETs another object from target */
+
+	if (ost_key(OST_OBJECT3, key, sizeof(key)) ||
+	    dht_obj_store_request_add(vhd, key, &target)) {
+		ost_expect(0, "the GET");
+		return;
+	}
+
+	ost_answer(vhd, "RSP", key, 0, strlen(OST_OBJECT3), OST_OBJECT3,
+		   &stranger);
+	ost_expect(!dht_obj_store_find_fragment(vhd, key) && !completions,
+		   "a RSP from a host our GET did not go to opens nothing");
+	ost_expect(ost_answer(vhd, "RSP", other, 0, 10, "0123456789",
+			      &target) == LWS_DHT_VERB_RESULT_PASS &&
+		   !dht_obj_store_find_fragment(vhd, other),
+		   "a RSP for a key we did not GET is passed on");
+	ost_answer(vhd, "RSP", key, 0, strlen(OST_OBJECT3), OST_OBJECT3,
+		   &target);
+	ost_expect(completions == 1 && !completion_result &&
+		   !dht_obj_store_find_request(vhd, key),
+		   "the asked host's RSP finishes the GET");
+
+	vhd->cb_completion	= NULL;
+	vhd->client_mode	= 0;
 }
 
 /* how many transfers the host of from has in flight */
@@ -229,8 +382,10 @@ ost_wait_cb(lws_sorted_usec_list_t *sul)
 			return;
 		}
 		ost_expect(0, "plugin instantiated");
-	} else
+	} else {
 		ost_run(vhd);
+		ost_client_cases(vhd);
+	}
 
 	lws_default_loop_exit(context);
 }
