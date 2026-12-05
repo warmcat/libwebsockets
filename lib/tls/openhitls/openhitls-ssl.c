@@ -81,11 +81,36 @@ lws_openhitls_klog_dump(HITLS_Ctx *ctx, const char *line)
  * BSL_UIO helper functions
  */
 
+/*
+ * openHiTLS tells us the group as its IANA TLS Supported Groups number: name
+ * the ones a connection is likely to settle on as OpenSSL does
+ */
+static const struct {
+	uint16_t	id;
+	const char	*name;
+} hitls_groups[] = {
+	{ 0x0017, "secp256r1" },
+	{ 0x0018, "secp384r1" },
+	{ 0x0019, "secp521r1" },
+	{ 0x001d, "x25519" },
+	{ 0x001e, "x448" },
+	{ 0x0029, "SM2" },
+	{ 0x0200, "MLKEM512" },
+	{ 0x0201, "MLKEM768" },
+	{ 0x0202, "MLKEM1024" },
+	{ 0x11eb, "SecP256r1MLKEM768" },
+	{ 0x11ec, "X25519MLKEM768" },
+	{ 0x11ed, "SecP384r1MLKEM1024" },
+};
+
 int
 lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
 {
 	const HITLS_Cipher *cipher = HITLS_GetCurrentCipher(wsi->io->tls.ssl);
+	const char *v = NULL;
 	const uint8_t *p;
+	uint16_t u;
+	size_t n;
 
 	if (!cipher)
 		return -1;
@@ -96,7 +121,40 @@ lws_tls_backend_conn_info(struct lws *wsi, lws_tls_conn_info_t *ci)
 	if (p)
 		lws_strncpy(ci->cipher, (const char *)p, sizeof(ci->cipher));
 
-	/* the negotiated version and group are not reported here yet */
+	if (HITLS_GetNegotiatedVersion(wsi->io->tls.ssl, &u) == HITLS_SUCCESS)
+		switch (u) {
+		case HITLS_VERSION_TLS13:
+			v = "TLSv1.3";
+			break;
+		case HITLS_VERSION_TLS12:
+			v = "TLSv1.2";
+			break;
+		case HITLS_VERSION_TLS11:
+			v = "TLSv1.1";
+			break;
+		case HITLS_VERSION_TLS10:
+			v = "TLSv1";
+			break;
+		case HITLS_VERSION_DTLS12:
+			v = "DTLSv1.2";
+			break;
+		default:
+			break;
+		}
+	if (v)
+		lws_strncpy(ci->version, v, sizeof(ci->version));
+
+	if (HITLS_GetNegotiateGroup(wsi->io->tls.ssl, &u) == HITLS_SUCCESS &&
+	    u) {
+		for (n = 0; n < LWS_ARRAY_SIZE(hitls_groups); n++)
+			if (hitls_groups[n].id == u)
+				break;
+		if (n < LWS_ARRAY_SIZE(hitls_groups))
+			lws_strncpy(ci->group, hitls_groups[n].name,
+				    sizeof(ci->group));
+		else
+			lws_snprintf(ci->group, sizeof(ci->group), "0x%04x", u);
+	}
 
 	return 0;
 }
