@@ -5717,7 +5717,7 @@ h2_tx_frame(const struct transport *tp, uint8_t type, uint32_t sid, int nth,
 	for (o = 0; o + 9 <= tp->tx_len; o += 9 + f) {
 		f = ((size_t)tp->tx[o] << 16) | ((size_t)tp->tx[o + 1] << 8) |
 		    tp->tx[o + 2];
-		if (o + 9 + f > tp->tx_len)
+		if (f > sizeof(tp->tx) - 9 || o + 9 + f > tp->tx_len)
 			break;
 		if (tp->tx[o + 3] != type ||
 		    (lws_ser_ru32be(tp->tx + o + 5) & 0x7fffffff) != sid ||
