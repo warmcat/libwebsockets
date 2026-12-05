@@ -491,9 +491,92 @@ auth_dns_log_text(char *out, size_t olen, const char *in, size_t len)
  * Returns nonzero if the zone is to be refused.
  */
 
+/*
+ * While a zone loads, each RR line finds the RRset it belongs to by owner
+ * name, type and class.  A walk of the zone's list for each would be
+ * quadratic in the RRsets, and zone text can come from the DHT, so they are
+ * indexed by a hash of the three for the load: open addressing, the table
+ * doubling to stay at most half full.
+ */
+
+typedef struct auth_dns_load_idx {
+	struct auth_dns_rrset	**slot;
+	size_t			size;	/* a power of two, or 0 */
+	size_t			count;
+} auth_dns_load_idx_t;
+
+static size_t
+auth_dns_load_hash(const char *name, uint16_t type, uint16_t class_)
+{
+	uint32_t h = 2166136261u; /* FNV-1a */
+
+	while (*name)
+		h = (h ^ (uint8_t)*name++) * 16777619u;
+	h = (h ^ (uint32_t)type) * 16777619u;
+
+	return (h ^ (uint32_t)class_) * 16777619u;
+}
+
+static struct auth_dns_rrset **
+auth_dns_load_idx_slot(auth_dns_load_idx_t *ix, const char *name,
+		       uint16_t type, uint16_t class_)
+{
+	size_t i = auth_dns_load_hash(name, type, class_) & (ix->size - 1);
+
+	while (ix->slot[i] && (ix->slot[i]->type != type ||
+			       ix->slot[i]->class_ != class_ ||
+			       strcmp(ix->slot[i]->name, name)))
+		i = (i + 1) & (ix->size - 1);
+
+	return &ix->slot[i];
+}
+
 static int
-auth_dns_zone_line(struct auth_dns_zone *zone, const char *line, size_t len,
-		   char *last_name, size_t last_len, unsigned int line_no)
+auth_dns_load_idx_add(auth_dns_load_idx_t *ix, struct auth_dns_rrset *rs)
+{
+	if ((ix->count + 1) * 2 > ix->size) {
+		auth_dns_load_idx_t n;
+		size_t i;
+
+		n.size = ix->size ? ix->size * 2 : 256;
+		n.count = 0;
+		n.slot = lws_zalloc(n.size * sizeof(*n.slot), __func__);
+		if (!n.slot)
+			return 1;
+
+		for (i = 0; i < ix->size; i++)
+			if (ix->slot[i]) {
+				*auth_dns_load_idx_slot(&n, ix->slot[i]->name,
+							ix->slot[i]->type,
+							ix->slot[i]->class_) =
+								ix->slot[i];
+				n.count++;
+			}
+
+		lws_free(ix->slot);
+		*ix = n;
+	}
+
+	*auth_dns_load_idx_slot(ix, rs->name, rs->type, rs->class_) = rs;
+	ix->count++;
+
+	return 0;
+}
+
+static struct auth_dns_rrset *
+auth_dns_load_idx_find(auth_dns_load_idx_t *ix, const char *name,
+		       uint16_t type, uint16_t class_)
+{
+	if (!ix->size)
+		return NULL;
+
+	return *auth_dns_load_idx_slot(ix, name, type, class_);
+}
+
+static int
+auth_dns_zone_line(struct auth_dns_zone *zone, auth_dns_load_idx_t *ix,
+		   const char *line, size_t len, char *last_name,
+		   size_t last_len, unsigned int line_no)
 {
 	const char *s = line, *e = line + len, *f, *rd, *why;
 	struct auth_dns_rrset *rrset = NULL;
@@ -662,19 +745,7 @@ auth_dns_zone_line(struct auth_dns_zone *zone, const char *line, size_t len,
 	if (!have_ttl && zone->default_ttl[0])
 		ttl = (uint32_t)atoi(zone->default_ttl);
 
-	/* find existing rrset */
-	lws_start_foreach_dll(struct lws_dll2 *, d,
-			      lws_dll2_get_head(&zone->rrset_list)) {
-		struct auth_dns_rrset *rs = lws_container_of(d,
-					struct auth_dns_rrset, list);
-
-		if (rs->type == type && rs->class_ == class_ &&
-		    !strcmp(rs->name, cur_name)) {
-			rrset = rs;
-			break;
-		}
-	} lws_end_foreach_dll(d);
-
+	rrset = auth_dns_load_idx_find(ix, cur_name, type, class_);
 	if (!rrset) {
 		rrset = lws_zalloc(sizeof(*rrset), "auth_dns_rrset");
 		if (!rrset)
@@ -684,7 +755,7 @@ auth_dns_zone_line(struct auth_dns_zone *zone, const char *line, size_t len,
 		rrset->ttl = ttl;
 		lws_dll2_add_tail(&rrset->list, &zone->rrset_list);
 		rrset->name = lws_strdup(cur_name);
-		if (!rrset->name)
+		if (!rrset->name || auth_dns_load_idx_add(ix, rrset))
 			return 1;
 	}
 
@@ -754,9 +825,24 @@ lws_auth_dns_parse_zone_buf(const char *buf, size_t len, struct auth_dns_zone *z
 	int in_parens = 0, in_comment = 0, in_quote = 0, esc = 0;
 	char last_name[256] = "";
 	char line_accum[16384];
+	auth_dns_load_idx_t ix;
 	size_t lptr = 0;
+	int r = 1;
 
 	lwsl_notice("%s: Parsing zone buffer of length %zu\n", __func__, len);
+
+	/* what the zone has already, its lines add to */
+	memset(&ix, 0, sizeof(ix));
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&zone->rrset_list)) {
+		struct auth_dns_rrset *rs = lws_container_of(d,
+					struct auth_dns_rrset, list);
+
+		if (rs->name && !auth_dns_load_idx_find(&ix, rs->name,
+							rs->type, rs->class_) &&
+		    auth_dns_load_idx_add(&ix, rs))
+			goto bail;
+	} lws_end_foreach_dll(d);
 
 	/*
 	 * Gather each logical line (RFC 1035 5.1): ';' starts a comment and
@@ -773,17 +859,17 @@ lws_auth_dns_parse_zone_buf(const char *buf, size_t len, struct auth_dns_zone *z
 			lwsl_err("%s: line %u: NUL in zone text\n", __func__,
 				 line);
 
-			return 1;
+			goto bail;
 		}
 
 		if (c == '\n' && (p == end || !in_parens)) {
 			line_accum[lptr] = '\0';
 
-			if (lptr && auth_dns_zone_line(zone, line_accum, lptr,
-						       last_name,
+			if (lptr && auth_dns_zone_line(zone, &ix, line_accum,
+						       lptr, last_name,
 						       sizeof(last_name),
 						       line_start))
-				return 1;
+				goto bail;
 
 			lptr = 0;
 			in_comment = in_quote = esc = in_parens = 0;
@@ -822,13 +908,18 @@ lws_auth_dns_parse_zone_buf(const char *buf, size_t len, struct auth_dns_zone *z
 			lwsl_err("%s: line %u: logical line too long\n",
 				 __func__, line_start);
 
-			return 1;
+			goto bail;
 		}
 
 		line_accum[lptr++] = c;
 	}
 
-	return 0;
+	r = 0;
+
+bail:
+	lws_free(ix.slot);
+
+	return r;
 }
 
 void
