@@ -909,35 +909,12 @@ if (GENCERTS)
 endif()
 
 #
-# Copy OpenSSL dlls to the output directory on Windows.
-# (Otherwise we'll get an error when trying to run)
+# On Windows, lib/CMakeLists.txt copies the OpenSSL dlls that go with the
+# libraries we linked beside the executables we build
 #
-if (MSVC AND LWS_WITH_SSL AND NOT LWS_WITH_WOLFSSL)
-	if(OPENSSL_BIN_FOUND)
-		message("OpenSSL dlls found:")
-		message("  Libeay: ${LIBEAY_BIN}")
-		message("  SSLeay: ${SSLEAY_BIN}")
-
-		foreach(TARGET_BIN ${TEST_APP_LIST})
-			add_custom_command(TARGET ${TARGET_BIN}
-				POST_BUILD
-				COMMAND "${CMAKE_COMMAND}" -E copy "${LIBEAY_BIN}" "$<TARGET_FILE_DIR:${TARGET_BIN}>" VERBATIM)
-			add_custom_command(TARGET ${TARGET_BIN}
-				POST_BUILD
-				COMMAND "${CMAKE_COMMAND}" -E copy "${SSLEAY_BIN}" "$<TARGET_FILE_DIR:${TARGET_BIN}>" VERBATIM)
-
-			#
-			# Win32: if we are using libuv, also need to copy it in the output dir
-			#
-			if (MSVC AND LWS_WITH_LIBUV)
-				STRING(REPLACE ".lib" ".dll" LIBUV_BIN ${LIBUV_LIBRARIES})
-				add_custom_command(TARGET ${TARGET_BIN}
-					POST_BUILD
-					COMMAND "${CMAKE_COMMAND}" -E copy "${LIBUV_BIN}" "$<TARGET_FILE_DIR:${TARGET_BIN}>" VERBATIM)
-			endif()
-		endforeach()
-	endif()
-endif()
+set(OPENSSL_BIN_FOUND ${OPENSSL_BIN_FOUND} PARENT_SCOPE)
+set(LIBCRYPTO_BIN ${LIBCRYPTO_BIN} PARENT_SCOPE)
+set(LIBSSL_BIN ${LIBSSL_BIN} PARENT_SCOPE)
 
 	list(APPEND SOURCES
 		tls/lws-gencrypto-common.c

@@ -433,6 +433,32 @@ if (LWS_WITH_SHARED)
 endif()
 
 #
+# Windows finds a dll beside the executable before it looks on PATH, so put the
+# OpenSSL dlls that go with the libraries we linked where every executable we
+# build goes.  Otherwise whatever OpenSSL dlls of the same name are first on
+# PATH get loaded, eg, Strawberry Perl's, and those may be an older OpenSSL
+# than we were built against.
+#
+if (MSVC AND LWS_WITH_SSL AND NOT LWS_WITH_WOLFSSL AND OPENSSL_BIN_FOUND AND
+    LWS_LIBRARIES)
+	message("OpenSSL dlls: ${LIBCRYPTO_BIN} ${LIBSSL_BIN}")
+
+	get_property(_lws_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+	if (_lws_multi_config)
+		set(_lws_rt_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>")
+	else()
+		set(_lws_rt_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+	endif()
+
+	list(GET LWS_LIBRARIES 0 _lws_first_lib)
+	add_custom_command(TARGET ${_lws_first_lib} POST_BUILD
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${_lws_rt_dir}"
+		COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+			"${LIBCRYPTO_BIN}" "${LIBSSL_BIN}" "${_lws_rt_dir}"
+		VERBATIM)
+endif()
+
+#
 # expose the library private include dirs to plugins, test apps etc that are
 # part of the lib build but different targets 
 #
