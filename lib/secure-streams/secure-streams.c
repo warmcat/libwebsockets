@@ -905,11 +905,9 @@ lws_ss_slot_value_refused(const lws_ss_slot_exp_t *se, const char *out,
 		break;
 	}
 
-	while (len--) {
+	for (; len; len--, v++)
 		if (!*v || strchr(refuse, *v))
 			return 1;
-		v++;
-	}
 
 	return 0;
 }
