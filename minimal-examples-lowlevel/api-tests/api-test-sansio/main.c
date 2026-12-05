@@ -162,6 +162,10 @@
  * and lws takes it instead of the clock, so the bytes depend only on what
  * the test feeds.  Last, lws' timers run by the test's clock.
  *
+ * And quic (quic.c): an h3 client and server over the datagram edge, the
+ * network between them ours, each connection recorded from both ends with
+ * its packets opened, by the secrets the quic taps give.
+ *
  * Each connection's life is a transcript (transcripts/README.md): with
  * --transcripts <dir> what this run produces must be what is recorded
  * there, and --record <dir> writes them.
@@ -176,6 +180,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include "sansio-quic.h"
 
 /* the test's clock: a fixed start, so a run is the same whenever it is */
 #define T0_US		((lws_usec_t)1000 * LWS_US_PER_SEC)
@@ -7034,6 +7040,10 @@ main(int argc, const char **argv)
 
 	at(cx, 700000);
 	if (method_case_half(cx, vh_uri))
+		goto bail;
+
+	/* quic, over the datagram edge, each case in a context of its own */
+	if (quic_half(record_dir, check_dir))
 		goto bail;
 
 	result = 0;

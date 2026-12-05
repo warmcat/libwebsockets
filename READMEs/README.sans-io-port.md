@@ -22,8 +22,8 @@ only ported once there are transcripts to replay against it:
 |stage|C source|size in C (lines)|checked by|
 |---|---|---|---|
 |1|core: the connection state machine (`lib/sansio/wsi-state.c`, `wsi.c`, `close.c`), http (`lib/sansio/http`), h1 (`lib/sansio/h1`), ws (`lib/sansio/ws`)|http ~16.5k, h1 ~1.4k, ws ~6.2k|transcripts `h1-ws-server`, `h1-client-get`, `ws-client`; fuzz corpora `fuzz-h1`, `fuzz-ws`, `fuzz-ws-pmd`|
-|2|h2 (`lib/sansio/h2`: frames, `hpack.c`)|~8.8k|h2 transcripts (not written yet); `fuzz-h2`|
-|3|quic and h3 (`lib/sansio/quic`, `lib/sansio/h3`, `qpack.c`)|~13.5k|datagram transcripts (not written yet); `fuzz-qpack`|
+|2|h2 (`lib/sansio/h2`: frames, `hpack.c`)|~8.8k|the `h2-*` and `h2c-*` transcripts; `fuzz-h2`|
+|3|quic and h3 (`lib/sansio/quic`, `lib/sansio/h3`, `qpack.c`)|~23k|the `quic-*` transcripts, below packet protection; `fuzz-qpack`|
 |4|mqtt (`lib/sansio/mqtt`)|~4.4k|mqtt transcripts (not written yet)|
 
 Stage 1 can start now.  The later stages wait for their transcripts in C
@@ -161,7 +161,11 @@ they land:
    connection needs.  The port replays them in its tests: the same bytes at
    the same times must produce the same bytes and events.  C checks itself
    against the same files in every build, so they only change with a
-   deliberate change to lws' behaviour, whose commit says why.
+   deliberate change to lws' behaviour, whose commit says why.  The
+   `quic-*` ones are under real tls, whose bytes differ every run: they
+   give each packet opened, and the secrets each end's tls gave it, and
+   the port replays them below packet protection with a tls of its own
+   that hands it the recorded CRYPTO bytes and secrets.
 
  - **Seeded random.**  A transcript with a nonzero `seed` depends on lws'
    random (a ws client's key and masks).  C draws it from xoshiro256**
