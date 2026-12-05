@@ -27,8 +27,7 @@ only ported once there are transcripts to replay against it:
 |4|mqtt (`lib/sansio/mqtt`)|~4.4k|mqtt transcripts (not written yet)|
 
 Stage 1 can start now.  The later stages wait for their transcripts in C
-(README.sans-io-split.md, "Open before it is done", item 2) and, for quic,
-for the C behaviour debts under "Do not copy" below to be fixed first.
+(README.sans-io-split.md, "Open before it is done", item 2).
 
 The layout agreed for the Rust side: one repo, one Cargo workspace, member
 crates under `crates/`: `lws-core` (the connection machine, time, the
@@ -148,9 +147,6 @@ C behaviour known to be wrong and not yet fixed
 port must not reproduce, and whose fixes in C will change transcripts when
 they land:
 
- - a quic frame in flight counts as buffered output, so an h3 file
-   response goes one fragment per round trip, and the loop spins after the
-   client vanishes;
  - a mux stream holding parked rx may not get the service pass that should
    drain it (unverified);
  - the status a kept-warm connection's joiner sees when it is established

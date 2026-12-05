@@ -711,9 +711,12 @@ on and marked done here, like the staging above.
    through the datagram edge (`recv_dgram` / `send_dgram` in the
    transport ops), mqtt, and a case under tls.
 3. Behaviour left over from the split:
-   - a quic frame in flight counts as buffered output, so an h3 file
-     response goes one fragment per round trip, and the loop spins after
-     the client vanishes;
+   - a quic frame in flight counted as buffered output, so an h3 file
+     response went one fragment per round trip, and the loop spun after
+     the client vanished (done: only a partial send holds a writer back,
+     be016d1f3, and only unsent bytes re-arm a completing or closing
+     stream, a02f8fdad; a completion and a close still wait for the acks,
+     as they should);
    - mux streams on the parked-rx list: they have no fd, so the forced
      service pass they cause may not be able to reach them (unverified);
    - the keep-warm join's status at ESTABLISHED (parked).
