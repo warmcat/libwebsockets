@@ -32,12 +32,20 @@ if(OPENSSL_FOUND)
       # the regex matched - so we assume OpenSSL release >= 1.1
       set(OVNR "${CMAKE_MATCH_1}") # OpenSSL version number
       set(ORNR "${CMAKE_MATCH_2}") # OpenSSL release number
-      set(CRYPTO32_NAME "libcrypto-${OVNR}_${ORNR}.dll")
-      set(CRYPTO64_NAME "libcrypto-${OVNR}_${ORNR}-x64.dll")
+
+      # 1.1 names its dlls for the release, eg, libcrypto-1_1-x64.dll, but
+      # from 3.0 only the major version is in the name: libcrypto-3-x64.dll
+      if (OVNR GREATER_EQUAL 3)
+        set(_lws_ossl_dll_ver "${OVNR}")
+      else()
+        set(_lws_ossl_dll_ver "${OVNR}_${ORNR}")
+      endif()
+      set(CRYPTO32_NAME "libcrypto-${_lws_ossl_dll_ver}.dll")
+      set(CRYPTO64_NAME "libcrypto-${_lws_ossl_dll_ver}-x64.dll")
       message(VERBOSE "CRYPTO32_NAME=${CRYPTO32_NAME}")
       message(VERBOSE "CRYPTO64_NAME=${CRYPTO64_NAME}")
-      set(SSL32_NAME "libssl-${OVNR}_${ORNR}.dll")
-      set(SSL64_NAME "libssl-${OVNR}_${ORNR}-x64.dll")
+      set(SSL32_NAME "libssl-${_lws_ossl_dll_ver}.dll")
+      set(SSL64_NAME "libssl-${_lws_ossl_dll_ver}-x64.dll")
       message(VERBOSE "SSL32_NAME=${SSL32_NAME}")
       message(VERBOSE "SSL64_NAME=${SSL64_NAME}")
 
@@ -52,12 +60,27 @@ if(OPENSSL_FOUND)
       endif()
       message(VERBOSE "OPENSSL_EXECUTABLE_BIN_PATH=${OPENSSL_EXECUTABLE_BIN_PATH}")
 
+      #
+      # The dlls that go with the import libraries we linked are in the
+      # package's bin dir, beside its lib dir: look there first.  The openssl
+      # executable found on PATH may belong to some other OpenSSL entirely,
+      # eg, Strawberry Perl's, with older dlls of the same name.
+      #
+      set(_lws_ossl_lib_bin_paths "")
+      foreach(_lws_ossl_lib ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
+        if (EXISTS "${_lws_ossl_lib}")
+          get_filename_component(_lws_ossl_lib_dir "${_lws_ossl_lib}" DIRECTORY)
+          list(APPEND _lws_ossl_lib_bin_paths "${_lws_ossl_lib_dir}/../bin")
+        endif()
+      endforeach()
+      message(VERBOSE "OpenSSL lib bin paths=${_lws_ossl_lib_bin_paths}")
+
       unset(LIBCRYPTO_BIN)         # clear 
       unset(LIBCRYPTO_BIN CACHE)   # clear as well, because otherwise find_file might use it
       find_file(LIBCRYPTO_BIN
         NO_DEFAULT_PATH
         NAMES ${CRYPTO32_NAME} ${CRYPTO64_NAME}
-        PATHS ${OPENSSL_EXECUTABLE_PATH} ${OPENSSL_EXECUTABLE_BIN_PATH}
+        PATHS ${_lws_ossl_lib_bin_paths} ${OPENSSL_EXECUTABLE_PATH} ${OPENSSL_EXECUTABLE_BIN_PATH}
       )
       message(VERBOSE "LIBCRYPTO_BIN=${LIBCRYPTO_BIN}")
 
@@ -66,7 +89,7 @@ if(OPENSSL_FOUND)
 		  find_file(LIBSSL_BIN
         NO_DEFAULT_PATH
         NAMES ${SSL32_NAME} ${SSL64_NAME}
-        PATHS ${OPENSSL_EXECUTABLE_PATH} ${OPENSSL_EXECUTABLE_BIN_PATH}
+        PATHS ${_lws_ossl_lib_bin_paths} ${OPENSSL_EXECUTABLE_PATH} ${OPENSSL_EXECUTABLE_BIN_PATH}
       )
       message(VERBOSE "LIBSSL_BIN=${LIBSSL_BIN}")
 
