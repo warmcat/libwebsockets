@@ -7,7 +7,7 @@ include(LwsCheckRequirements)
 include(CTest)
 
 set(SAMP lws-api-test-sansio)
-set(SRCS main.c)
+set(SRCS main.c quic.c)
 
 set(requirements 1)
 require_lws_config(LWS_ROLE_H1 1 requirements)
@@ -18,6 +18,10 @@ require_lws_config(LWS_WITHOUT_SERVER 0 requirements)
 if (requirements AND NOT WIN32)
 
 	add_executable(${SAMP} ${SRCS})
+	# the quic cases' server cert: RSA, so its signature is the same
+	# length each run, and so are the handshakes' CRYPTO frames
+	target_compile_definitions(${SAMP} PRIVATE
+		SANSIO_QUIC_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../api-test-ws-close")
 
 	# what lws does must still be what transcripts/ records
 	add_test(NAME api-test-sansio COMMAND lws-api-test-sansio
