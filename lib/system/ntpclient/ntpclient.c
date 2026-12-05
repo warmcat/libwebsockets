@@ -42,6 +42,8 @@ struct vhd_ntpc {
 	uint16_t			retry_count_write;
 
 	char				set_time;
+	/* txts is the nonce of a request we sent, so a reply can echo it */
+	char				txts_live;
 };
 
 /*
@@ -201,6 +203,7 @@ callback_ntpc(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		lwsl_debug("%s: LWS_CALLBACK_RAW_CLOSE\n", __func__);
 do_close_l:
 		v->wsi_udp = NULL;
+		v->txts_live = 0;
 
 		/* cancel any pending write retry */
 		lws_sul_cancel(&v->sul_write);
@@ -231,7 +234,13 @@ do_close_l:
 			const uint8_t *r = (const uint8_t *)in;
 			uint8_t stratum = r[1];
 
-			if ((r[0] & 7) != LWSNTPC_MODE_SERVER ||
+			/*
+			 * Until a request went, and once its reply was taken,
+			 * there is no nonce: txts is zero, which a forged
+			 * reply could echo as easily as anything else
+			 */
+			if (!v->txts_live ||
+			    (r[0] & 7) != LWSNTPC_MODE_SERVER ||
 			    (r[0] >> 6) == 3 || !stratum || stratum > 15 ||
 			    lws_timingsafe_bcmp(r + 24, v->txts, 8)) {
 				lwsl_wsi_notice(wsi, "ignoring bad ntp reply");
@@ -239,6 +248,7 @@ do_close_l:
 			}
 		}
 		memset(v->txts, 0, sizeof(v->txts));
+		v->txts_live = 0;
 
 		/*
 		 * Seconds since the ntp epoch of 1900; below 1970 it must be
@@ -309,14 +319,17 @@ do_close_l:
 		 * Timestamp: use a random nonce so a reply must have seen
 		 * our request
 		 */
+		v->txts_live = 0;
 		if (lws_get_random(wsi->a.context, v->txts, sizeof(v->txts)) !=
 							sizeof(v->txts))
 			goto retry_conn;
 		memcpy(pkt + LWS_PRE + 40, v->txts, sizeof(v->txts));
 
 		if (lws_write(wsi, pkt + LWS_PRE, sizeof(pkt) - LWS_PRE, 0) ==
-						  sizeof(pkt) - LWS_PRE)
+						  sizeof(pkt) - LWS_PRE) {
+			v->txts_live = 1;
 			break;
+		}
 
 		lwsl_err("%s: Failed to write ntp client req\n", __func__);
 
