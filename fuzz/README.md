@@ -220,8 +220,8 @@ transport under the listener is the whole network.  Initials are protected
 with keys anyone can derive (`lws_quic_seal_client_initial()`).  The
 Handshake and 1-RTT keys come from a TLS handshake the harness doesn't do:
 instead, the fuzzing build of lws tells it the secrets each connection
-installs and the handshake bytes it sends (`lws_quic_fuzz_set_taps()`,
-only in `LWS_WITH_FUZZERS` builds).  With the ClientHello it sent, that is
+installs and the handshake bytes it sends (`lws_quic_set_taps()`,
+only in builds that are never deployed).  With the ClientHello it sent, that is
 the transcript its Finished is made from, and the secrets are what it
 protects its packets with (`lws_quic_seal_packet()`).  So the fuzzer's
 frames reach the established connection: streams and flow control, key

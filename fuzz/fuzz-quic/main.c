@@ -55,7 +55,7 @@
  * handshake it hasn't done, and its Finished authenticates bytes that
  * differ every run.  The fuzzing build of lws tells the harness each
  * secret its connections install, and the handshake bytes they send
- * (lws_quic_fuzz_set_taps()): with the ClientHello the fuzzer gave, that's
+ * (lws_quic_set_taps()): with the ClientHello the fuzzer gave, that's
  * the transcript, so the harness can make the Finished, and protect
  * Handshake and 1-RTT packets (lws_quic_seal_packet()).  Then everything an
  * established connection does is in reach: its frames, streams and flow
@@ -360,7 +360,7 @@ fzq_tap_crypto_tx(struct lws *wsi, const uint8_t *peer_scid,
 	}
 }
 
-static const lws_quic_fuzz_taps_t fzq_taps = {
+static const lws_quic_taps_t fzq_taps = {
 	.secret		= fzq_tap_secret,
 	.crypto_tx	= fzq_tap_crypto_tx,
 };
@@ -945,7 +945,7 @@ LLVMFuzzerInitialize(int *argc, char ***argv)
 	if (!cx)
 		return 1;
 	fzq_set_now();
-	lws_quic_fuzz_set_taps(cx, &fzq_taps);
+	lws_quic_set_taps(cx, &fzq_taps);
 
 	/*
 	 * A vhost doing tls with h3 in its alpn, but listening on nothing:

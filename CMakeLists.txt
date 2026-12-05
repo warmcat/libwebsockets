@@ -217,12 +217,18 @@ if (LWS_WITH_SYS_ASYNC_DNS)
 	# depends on SMD being built in
 	set(LWS_WITH_SYS_SMD ON)
 endif()
-option(LWS_WITH_SYS_FAULT_INJECTION "Enable fault injection support" OFF)
+option(LWS_WITH_SYS_FAULT_INJECTION "Enable fault injection support.  For tests, never for deployment: it hands its QUIC connections' keys to whoever asks (lws_quic_set_taps())" OFF)
 option(LWS_WITH_SYS_METRICS "Lws Metrics API" OFF)
 option(LWS_WITH_LATENCY "Event loop latency tracking and monitoring (see ../READMEs/README.LWS_WITH_LATENCY.md)" OFF)
 option(LWS_WITH_UPNG "Enable stateful PNG stream decoder" ON)
 option(LWS_WITH_GZINFLATE "Enable internal minimal gzip inflator" ON)
 option(LWS_WITH_FUZZERS "Build libFuzzer targets against untrusted-input parsers in ./fuzz (needs clang).  Never for deployment: the lib is instrumented, and hands its QUIC connections' keys to the fuzz targets" OFF)
+# The quic taps (lws_quic_set_taps()) hand out connections' traffic secrets,
+# so they are only in builds that are never deployed: fuzzing ones, and fault
+# injection ones, whose tests record and check quic connections by them
+if (LWS_WITH_FUZZERS OR LWS_WITH_SYS_FAULT_INJECTION)
+	set(LWS_WITH_QUIC_TAPS 1)
+endif()
 option(LWS_WITH_JPEG "Enable stateful JPEG stream decoder" ON)
 option(LWS_WITH_SVG "Enable stateful SVG linewise renderer" ON)
 option(LWS_WITH_GIF "Enable stateful GIF linewise decoder" ON)

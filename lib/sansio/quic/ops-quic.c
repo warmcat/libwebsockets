@@ -4862,10 +4862,10 @@ lws_tls_quic_tx_crypto_cb(struct lws *wsi, int level, const uint8_t *buf, size_t
 	if (!qn)
 		return -1;
 
-#if defined(LWS_WITH_FUZZERS)
-	if (wsi->a.context->quic_fuzz_taps &&
-	    wsi->a.context->quic_fuzz_taps->crypto_tx)
-		wsi->a.context->quic_fuzz_taps->crypto_tx(wsi, qn->peer_iscid.id,
+#if defined(LWS_WITH_QUIC_TAPS)
+	if (wsi->a.context->quic_taps &&
+	    wsi->a.context->quic_taps->crypto_tx)
+		wsi->a.context->quic_taps->crypto_tx(wsi, qn->peer_iscid.id,
 				qn->peer_iscid.len, level, buf, len);
 #endif
 

@@ -582,16 +582,16 @@ lws_quic_set_keys(struct lws *wsi, enum lws_tls_quic_secret_type type, const uin
 	/* For simplicity, we just mark valid and rely on tx/rx logic */
 	k->valid = 1;
 
-#if defined(LWS_WITH_FUZZERS)
-	if (wsi->a.context->quic_fuzz_taps &&
-	    wsi->a.context->quic_fuzz_taps->secret) {
+#if defined(LWS_WITH_QUIC_TAPS)
+	if (wsi->a.context->quic_taps &&
+	    wsi->a.context->quic_taps->secret) {
 		static const enum lws_tls_quic_aead aeads[] = {
 			LWS_TLS_QUIC_AEAD_AES_128_GCM,
 			LWS_TLS_QUIC_AEAD_CHACHA20_POLY1305,
 			LWS_TLS_QUIC_AEAD_AES_256_GCM,
 		};
 
-		wsi->a.context->quic_fuzz_taps->secret(wsi, qn->peer_iscid.id,
+		wsi->a.context->quic_taps->secret(wsi, qn->peer_iscid.id,
 				qn->peer_iscid.len, type,
 				aeads[k->cipher_type % LWS_ARRAY_SIZE(aeads)],
 				secret, k->secret_len);
@@ -2053,11 +2053,11 @@ bail:
 	return ret;
 }
 
-#if defined(LWS_WITH_FUZZERS)
+#if defined(LWS_WITH_QUIC_TAPS)
 void
-lws_quic_fuzz_set_taps(struct lws_context *cx, const lws_quic_fuzz_taps_t *taps)
+lws_quic_set_taps(struct lws_context *cx, const lws_quic_taps_t *taps)
 {
-	cx->quic_fuzz_taps = taps;
+	cx->quic_taps = taps;
 }
 #endif
 
