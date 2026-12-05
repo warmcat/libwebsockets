@@ -160,7 +160,7 @@ If you catastrophically lose access to the single TOFU administrator account or 
 The plugin maintains several core tables natively initialized within SQLite:
 1. `users`: Stores core credentials (`uid`, `username`, `password_hash`, `totp_secret`).
 2. `services` & `grants`: Inventory of consuming endpoints/services and join tables that give a `uid` a specific `grant_level` for a given `service_id`.
-3. `oauth_clients`: Stores registered OAuth2 consumers (`client_id`, `client_secret_hash`, `redirect_uris`, `name`).
+3. `oauth_clients`: Stores registered OAuth2 consumers (`client_id`, `client_secret_hash`, `redirect_uris`, `name`).  A code is only minted for a known `client_id`, and sent only to one of that client's own `redirect_uris`.
 4. `oauth_codes`: Tracks ephemeral authorization codes during the OAuth2 exchange, including structural PKCE challenges (`code`, `client_id`, `uid`, `redirect_uri`, `expires`, `code_challenge`, `code_challenge_method`).
 5. `auth_sessions`: Maintains short-lived stateless HttpOnly cookies allowing transparent redirect resolutions (`session_id`, `uid`, `expires`).
 6. `devices`: One row per paired device-flow credential (`device_id`, `uid`, `name`, `created`); deleting a row revokes that device's token.

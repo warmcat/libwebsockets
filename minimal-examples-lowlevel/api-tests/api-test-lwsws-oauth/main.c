@@ -1622,6 +1622,37 @@ scenario_login(void)
 				     "code to redirect with: '%s'", body);
 
 	/*
+	 * (3b) now we have a session on the auth server, the same authorize
+	 * request with no client_id.  A code is only for a client's own
+	 * registered URI, and with no client there is none: it must be
+	 * refused, not matched against every client's URIs and minted.
+	 */
+
+	{
+		char path[1024], *q;
+
+		lws_strncpy(path, url_path(authorize), sizeof(path));
+		q = strchr(path, '?');
+		if (q)
+			*q = '\0';
+		lws_snprintf(p, sizeof(p), "%s?client_id=&redirect_uri=%s"
+			     "&response_type=code&state=%s&code_challenge=%s"
+			     "&code_challenge_method=S256", path, ruri, state,
+			     chal);
+
+		if (req_full(JAR_AUTH, port_auth, p, NULL))
+			return fail("login", "unable to GET %s", p);
+
+		if (status != 400 || strstr(loc, "code=") ||
+		    strstr(body, "code="))
+			return fail("login", "authorize with no client_id "
+				    "answered %u, wanted a 400: Location '%s'",
+				    status, loc);
+
+		lwsl_user("login: authorize with no client_id refused\n");
+	}
+
+	/*
 	 * (4) the callback.  This is the hop that matters most: the BFF
 	 * exchanges the code at the auth server's /api/token over its own
 	 * server-to-server connection, and then plants the session cookies.

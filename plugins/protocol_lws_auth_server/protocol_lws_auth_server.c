@@ -2023,9 +2023,50 @@ auth_parse_grants_edit(const char *in, auth_grant_edit_t *g, int max)
 	return n;
 }
 
+/*
+ * Is redirect_uri one the client client_id registered?  A code is only ever
+ * minted for, and sent to, a client's own URI: without a client_id there is
+ * no client, and no URI is its.
+ */
 static int
 auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 			 const char *client_id, const char *redirect_uri)
+{
+	const char *uris;
+	sqlite3_stmt *stmt;
+	int valid = 0;
+
+	if (!client_id || !client_id[0] ||
+	    !redirect_uri || !redirect_uri[0] ||
+	    lws_auth_redirect_uri_unsafe(redirect_uri))
+		return 0;
+
+	if (sqlite3_prepare_v2(vhd->db, "SELECT redirect_uris FROM "
+			       "oauth_clients WHERE client_id = ?", -1, &stmt,
+			       NULL) != SQLITE_OK)
+		return 0;
+
+	sqlite3_bind_text(stmt, 1, client_id, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		uris = (const char *)sqlite3_column_text(stmt, 0);
+		if (uris)
+			valid = lws_auth_redirect_uri_listed(redirect_uri,
+							     uris);
+	} else
+		lwsl_info("%s: no oauth_clients row for client_id='%s'\n",
+			  __func__, client_id);
+	sqlite3_finalize(stmt);
+
+	return valid;
+}
+
+/*
+ * Is redirect_uri one any client registered?  Only for where we send the
+ * browser back to with no code, eg, after a native login or a logout.
+ */
+static int
+auth_redirect_uri_registered(struct per_vhost_data__auth_server *vhd,
+			     const char *redirect_uri)
 {
 	const char *uris;
 	sqlite3_stmt *stmt;
@@ -2035,31 +2076,18 @@ auth_verify_redirect_uri(struct per_vhost_data__auth_server *vhd,
 	    lws_auth_redirect_uri_unsafe(redirect_uri))
 		return 0;
 
-	if (client_id && client_id[0]) {
-		if (sqlite3_prepare_v2(vhd->db, "SELECT redirect_uris FROM oauth_clients WHERE client_id = ?", -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_text(stmt, 1, client_id, -1, SQLITE_STATIC);
-			if (sqlite3_step(stmt) == SQLITE_ROW) {
-				uris = (const char *)sqlite3_column_text(stmt, 0);
-				if (uris)
-					valid = lws_auth_redirect_uri_listed(
-							redirect_uri, uris);
-			} else {
-				lwsl_info("%s: no oauth_clients row for client_id='%s'\n",
-					  __func__, client_id);
-			}
-			sqlite3_finalize(stmt);
-		}
-	} else {
-		if (sqlite3_prepare_v2(vhd->db, "SELECT redirect_uris FROM oauth_clients", -1, &stmt, NULL) == SQLITE_OK) {
-			while (!valid && sqlite3_step(stmt) == SQLITE_ROW) {
-				uris = (const char *)sqlite3_column_text(stmt, 0);
-				if (uris)
-					valid = lws_auth_redirect_uri_listed(
-							redirect_uri, uris);
-			}
-			sqlite3_finalize(stmt);
-		}
+	if (sqlite3_prepare_v2(vhd->db, "SELECT redirect_uris FROM "
+			       "oauth_clients", -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	while (!valid && sqlite3_step(stmt) == SQLITE_ROW) {
+		uris = (const char *)sqlite3_column_text(stmt, 0);
+		if (uris)
+			valid = lws_auth_redirect_uri_listed(redirect_uri,
+							     uris);
 	}
+	sqlite3_finalize(stmt);
+
 	return valid;
 }
 
@@ -2571,7 +2599,7 @@ lws_auth_api_sso_exchange(struct lws *wsi, struct per_vhost_data__auth_server *v
 		char alt_uri[512];
 
 		if (auth_sso_app_uri(redirect_uri, alt_uri, sizeof(alt_uri)) ||
-		    !auth_verify_redirect_uri(vhd, NULL, alt_uri)) {
+		    !auth_redirect_uri_registered(vhd, alt_uri)) {
 			pss->http_response_code = HTTP_STATUS_BAD_REQUEST;
 			len = lws_snprintf(pl + LWS_PRE, sizeof(pl) - LWS_PRE, "{\"error\":\"Untrusted redirect URI\"}");
 			lwsl_wsi_notice(wsi, "denied: untrusted redirect_uri "
@@ -3871,7 +3899,7 @@ lws_auth_api_login(struct lws *wsi, struct per_vhost_data__auth_server *vhd,
 
 	/* Emulate OAuth2 whitelist logic for native SSO redirect_uri requests */
 	if ((!client_id || !client_id[0]) && redirect_uri && redirect_uri[0]) {
-		if (!auth_verify_redirect_uri(vhd, NULL, redirect_uri)) {
+		if (!auth_redirect_uri_registered(vhd, redirect_uri)) {
 			pss->http_response_code = HTTP_STATUS_BAD_REQUEST;
 			len = lws_snprintf(pl + LWS_PRE, sizeof(pl) - LWS_PRE, "{\"error\":\"Untrusted redirect URI\"}");
 			goto send;
@@ -5398,7 +5426,7 @@ callback_auth_server(struct lws *wsi, enum lws_callback_reasons reason,
 
 			lws_get_urlarg_by_name_safe(wsi, "redirect_uri=", redirect_uri, sizeof(redirect_uri));
 			lws_urldecode(redirect_uri, redirect_uri, sizeof(redirect_uri));
-			if (!redirect_uri[0] || !auth_verify_redirect_uri(vhd, NULL, redirect_uri))
+			if (!redirect_uri[0] || !auth_redirect_uri_registered(vhd, redirect_uri))
 				lws_strncpy(redirect_uri, "/", sizeof(redirect_uri));
 
 #if (_LWS_ENABLED_LOGS & LLL_NOTICE)
