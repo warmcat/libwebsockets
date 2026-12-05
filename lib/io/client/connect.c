@@ -403,9 +403,11 @@ __lws_client_connect_via_info(const struct lws_client_connect_info *i)
 	/*
 	 * The tls backends read and write the connection's fd themselves, so
 	 * over a transport their records would go to transport_fd, the poll
-	 * handle, past the transport's ops
+	 * handle, past the transport's ops.  Not for a role riding datagrams
+	 * (quic): its tls handshake is inside its own packets
 	 */
-	if (i->transport && (i->ssl_connection & LCCSCF_USE_SSL)) {
+	if (i->transport && (i->ssl_connection & LCCSCF_USE_SSL) &&
+	    !lws_rops_fidx(wsi->role_ops, LWS_ROPS_rx_dgram)) {
 		lwsl_wsi_err(wsi, "tls over a transport is not supported");
 		goto bail;
 	}

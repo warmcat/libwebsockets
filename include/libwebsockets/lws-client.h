@@ -298,7 +298,10 @@ struct lws_client_connect_info {
 	 * transport_fd is its place in the poll set.  The fd is the
 	 * connection's from this call on, and is closed with it.  Such a
 	 * connection can't use LCCSCF_USE_SSL (the tls backends would read
-	 * and write the fd directly), and can't be restarted by a redirect
+	 * and write the fd directly), except over quic (alpn "h3", or method
+	 * "QUIC"), whose tls is inside its packets: it is carried by the
+	 * transport's datagram ops, and with no dns, address must be
+	 * numeric.  It can't be restarted by a redirect
 	 * or a digest auth retry.  It joins no connection there already is,
 	 * but a later request for the same host and port that has no
 	 * transport of its own may join it, as it may any other: on h2, as

@@ -1656,6 +1656,11 @@ lws_io_udp_transfer_socket(struct lws *wsi, struct lws *nwsi)
 #endif
 #endif
 	nwsi->io->desc = wsi->io->desc;
+	/* a transport in place of the socket goes with it */
+	nwsi->io->transport = wsi->io->transport;
+	nwsi->io->transport_opaque = wsi->io->transport_opaque;
+	wsi->io->transport = NULL;
+	wsi->io->transport_opaque = NULL;
 	memcpy(nwsi->io->pstack, wsi->io->pstack, sizeof(nwsi->io->pstack));
 	nwsi->io->pstack_count = wsi->io->pstack_count;
 #if defined(LWS_WITH_TLS_PASSTHROUGH) && defined(LWS_ROLE_QUIC)

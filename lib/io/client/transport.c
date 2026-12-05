@@ -401,6 +401,27 @@ lws_client_connect_transport(struct lws *wsi)
 		goto failed;
 	}
 
+#if defined(LWS_WITH_UDP)
+	/*
+	 * A role riding datagrams (quic) sends each one to its peer, which
+	 * no dns lookup or connect found for it here: it is the address it
+	 * was given, which must be numeric
+	 */
+	if (wsi->io->udp) {
+		const char *ads = lws_wsi_client_stash_item(wsi, CIS_ADDRESS,
+						_WSI_TOKEN_CLIENT_PEER_ADDRESS);
+
+		if (!ads || lws_sa46_parse_numeric_address(ads,
+						&wsi->io->udp->sa46)) {
+			cce = "transport needs a numeric peer address";
+			goto failed;
+		}
+		sa46_sockport(&wsi->io->udp->sa46, htons(wsi->c_port));
+		wsi->io->pstack[0].sa46 = wsi->io->udp->sa46;
+		lws_io_set_peer(wsi, &wsi->io->udp->sa46);
+	}
+#endif
+
 	if (wsi->a.context->event_loop_ops->sock_accept &&
 	    wsi->a.context->event_loop_ops->sock_accept(wsi)) {
 		cce = "transport sock accept";
@@ -419,6 +440,15 @@ lws_client_connect_transport(struct lws *wsi)
 	if (wsi->a.protocol)
 		wsi->a.protocol->callback(wsi, LWS_CALLBACK_WSI_CREATE,
 					  wsi->user_space, NULL, 0);
+
+	/*
+	 * It is under the deadline a dialed connection is from its connect:
+	 * a role whose handshake goes on after the transport is up, as quic's
+	 * does inside its packets, keeps it until the handshake is done, and
+	 * without it a client the peer never answers probes for ever
+	 */
+	lws_set_timeout(wsi, PENDING_TIMEOUT_AWAITING_CONNECT_RESPONSE,
+			wsi->a.vhost->connect_timeout_secs);
 
 	return lws_client_connect_4_established(wsi, NULL, 0);
 
