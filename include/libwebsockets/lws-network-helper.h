@@ -160,6 +160,9 @@ lws_canonical_hostname(struct lws_context *context);
  *	While a client is still connecting on fd, it is the address it is
  *	trying, as lws_get_peer_simple() reports: with several attempts
  *	racing, the one started last.
+ *
+ *	A peer that is not yet known, as lws_get_peer_simple() describes,
+ *	gives zero-length strings, and nonzero is returned.
  */
 LWS_VISIBLE LWS_EXTERN int LWS_WARN_UNUSED_RESULT
 lws_get_peer_addresses(struct lws *wsi, lws_sockfd_type fd, char *name,
@@ -174,7 +177,17 @@ lws_get_peer_addresses(struct lws *wsi, lws_sockfd_type fd, char *name,
  *
  * This provides a 123.123.123.123 type IP address in name from the
  * peer that has connected to wsi.  Returns name, or NULL with name empty if
- * wsi has no connection.
+ * wsi has no connection, or its peer is not yet known.
+ *
+ * The peer of a connection that came to us is not yet known until something
+ * proved its address (lws_peer_effective() is at least
+ * LWS_PEER_CRED_VOUCHED): until then, it is only where datagrams that anyone
+ * could have written say they are from.  Eg, a QUIC server connection's peer
+ * is not yet known until QUIC validated the client's address, and requests
+ * in 0-RTT early data (LWS_SERVER_OPTION_ALLOW_EARLY_DATA) come before that.
+ * Whatever matches the address against an allow list, binds something to
+ * it or counts it must treat NULL as not knowing who the peer is, never as
+ * some address.
  *
  * While a client is still connecting, it is the address it is trying, as
  * told to LWS_CALLBACK_CONNECTING for each address in turn.  With several

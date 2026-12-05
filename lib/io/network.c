@@ -213,6 +213,24 @@ lws_get_addresses(struct lws_vhost *vh, void *ads, char *name,
 }
 
 /*
+ * Whether the effective peer entry e of the connection cw is who its peer is,
+ * as far as lws reports it.  The peer of a connection we made is who we chose
+ * to reach.  The peer of one that came to us is only known once something
+ * proved it, LWS_PEER_CRED_VOUCHED or better: below that it is hearsay, eg,
+ * where datagrams anyone could have written say they come from, and is not
+ * yet known.  Taking it for the peer, eg, to match an allow list or count
+ * towards a statistic, would believe whoever wrote it.
+ */
+#if (defined(LWS_WITH_UDP) && defined(LWS_ROLE_QUIC)) || \
+    defined(LWS_WITH_TLS_PASSTHROUGH)
+static int
+lws_io_peer_known(struct lws *cw, const lws_peer_entry_t *e)
+{
+	return e->cred >= LWS_PEER_CRED_VOUCHED || lwsi_role_client(cw);
+}
+#endif
+
+/*
  * While a client's connect() is still out, its socket has no peer to ask
  * getpeername() for, but the address it is trying is known: the peer stack
  * holds it from just before the connect(), as each address is tried in turn
@@ -279,9 +297,13 @@ lws_get_peer_simple(struct lws *wsi, char *name, size_t namelen)
 	if (wsi->quic.qn) {
 		lws_peer_entry_t e;
 
-		/* the netconn told IO its committed path's peer */
-		if (lws_peer_effective(wsi, &e))
-			e.sa46 = wsi->io->pstack[0].sa46;
+		/*
+		 * The netconn told IO its committed path's peer.  A server's
+		 * is not yet known until QUIC validates the client's address:
+		 * 0-RTT requests come before that
+		 */
+		if (lws_peer_effective(wsi, &e) || !lws_io_peer_known(wsi, &e))
+			goto not_known;
 		lws_sa46_write_numeric_address(&e.sa46, name, namelen);
 		return name;
 	}
@@ -298,9 +320,12 @@ lws_get_peer_simple(struct lws *wsi, char *name, size_t namelen)
 
 		/*
 		 * A claim above the transport, eg the client a trusted proxy
-		 * named in its PROXY v2 header: the effective entry
+		 * named in its PROXY v2 header: the effective entry, if it is
+		 * known
 		 */
 		if (!lws_peer_effective(wsi, &e)) {
+			if (!lws_io_peer_known(wsi, &e))
+				goto not_known;
 			lws_sa46_write_numeric_address(&e.sa46, name, namelen);
 			return name;
 		}
@@ -316,6 +341,15 @@ lws_get_peer_simple(struct lws *wsi, char *name, size_t namelen)
 	}
 
 	return lws_get_peer_simple_fd(wsi->io->desc.sockfd, name, namelen);
+
+#if (defined(LWS_WITH_UDP) && defined(LWS_ROLE_QUIC)) || \
+    defined(LWS_WITH_TLS_PASSTHROUGH)
+not_known:
+	if (namelen)
+		name[0] = '\0';
+
+	return NULL;
+#endif
 }
 
 const char *
@@ -378,11 +412,16 @@ lws_get_peer_addresses(struct lws *wsi, lws_sockfd_type fd, char *name,
 
 		/*
 		 * A claim above the transport, eg the client a trusted proxy
-		 * named in its PROXY v2 header: the effective entry
+		 * named in its PROXY v2 header: the effective entry, if it is
+		 * known
 		 */
-		if (!lws_peer_effective(wsi, &e))
+		if (!lws_peer_effective(wsi, &e)) {
+			if (!lws_io_peer_known(wsi, &e))
+				return 1;
+
 			return lws_get_addresses(wsi->a.vhost, &e.sa46,
 						 name, name_len, rip, rip_len);
+		}
 	}
 #endif
 

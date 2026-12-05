@@ -25,6 +25,11 @@ openssl-family ones (BoringSSL, AWS-LC, quictls, wolfSSL) never do, lws having
 no replay protection for early data there.  Against those servers, cli2's
 request must arrive in 1-RTT, whether or not the client tried 0-RTT first.
 
+A request the server takes as 0-RTT comes before QUIC validated the client's
+address, which anyone could have written: the server must find its peer not
+yet known, `lws_get_peer_simple()` giving NULL and an empty string.  Every
+other request's validated client must be reported.
+
 `cli2` and `cli3` need the session `cli1` saved, and are reported as skipped
 if `cli1` fails.
 

@@ -293,7 +293,10 @@
 	 * Only gnutls builds honour it.  A gnutls older than 3.8.4 accepts
 	 * none over QUIC: those gnutls crash a server that takes it.  The
 	 * openssl-family backends never accept it, lws having no replay
-	 * protection for early data there */
+	 * protection for early data there.  A QUIC client's address is not
+	 * validated yet when its early data comes, so anyone may have written
+	 * it: lws_get_peer_simple() reports the peer of such a request as not
+	 * yet known */
 
 #define LWS_SERVER_OPTION_CPD_BYPASS                            (1ll << 48)
         /**< (CTX) Bypass Captive Portal Detection and immediately assume internet is OK */
