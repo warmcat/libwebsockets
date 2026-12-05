@@ -660,6 +660,7 @@ start_flood_client(void)
 static void
 tick_cb(lws_sorted_usec_list_t *sul)
 {
+	lws_sockfd_type fd;
 	lws_sockaddr46 srv;
 	int n;
 
@@ -792,8 +793,13 @@ tick_cb(lws_sorted_usec_list_t *sul)
 			return;
 		}
 		sa46_sockport(&srv, htons((uint16_t)port));
+		fd = lws_get_socket_fd(relay_out);
+		if (fd == LWS_SOCK_INVALID) {
+			fail("relay socket");
+			return;
+		}
 		for (n = 0; n < CGA_FLOOD; n++)
-			(void)sendto(lws_get_socket_fd(relay_out),
+			(void)sendto(fd,
 				     (const char *)initials[n],
 				     LWS_POSIX_LENGTH_CAST(initial_len[n]), 0,
 				     sa46_sockaddr(&srv), sa46_socklen(&srv));

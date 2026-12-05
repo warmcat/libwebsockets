@@ -172,10 +172,11 @@ static void
 relay_sendto(struct lws *wsi, const void *buf, size_t len,
 	     const lws_sockaddr46 *to)
 {
-	if (wsi && to->sa4.sin_family)
-		(void)sendto(lws_get_socket_fd(wsi), (const char *)buf,
-			     LWS_POSIX_LENGTH_CAST(len), 0, sa46_sockaddr(to),
-			     sa46_socklen(to));
+	lws_sockfd_type fd = lws_get_socket_fd(wsi);
+
+	if (fd != LWS_SOCK_INVALID && to->sa4.sin_family)
+		(void)sendto(fd, (const char *)buf, LWS_POSIX_LENGTH_CAST(len),
+			     0, sa46_sockaddr(to), sa46_socklen(to));
 }
 
 static int

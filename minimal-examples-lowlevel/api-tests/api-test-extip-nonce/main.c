@@ -84,6 +84,7 @@ static int
 en_send(const lws_sockaddr46 *to, char type, const uint8_t *nonce,
 	const uint8_t *more, size_t more_len, const char *addr)
 {
+	lws_sockfd_type fd;
 	uint8_t d[128];
 	size_t n = 0, al = addr ? strlen(addr) : 0;
 
@@ -104,9 +105,12 @@ en_send(const lws_sockaddr46 *to, char type, const uint8_t *nonce,
 		n += al;
 	}
 
-	return sendto(lws_get_socket_fd(tester), (const char *)d,
-		      LWS_POSIX_LENGTH_CAST(n), 0, sa46_sockaddr(to),
-		      sa46_socklen(to)) != (ssize_t)n;
+	fd = lws_get_socket_fd(tester);
+	if (fd == LWS_SOCK_INVALID)
+		return 1;
+
+	return sendto(fd, (const char *)d, LWS_POSIX_LENGTH_CAST(n), 0,
+		      sa46_sockaddr(to), sa46_socklen(to)) != (ssize_t)n;
 }
 
 /* the plugin's server's reply i: type, our nonce echoed, and what follows */
