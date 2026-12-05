@@ -1677,6 +1677,70 @@ upgrade_refusals_half(struct lws_context *cx)
 	return 0;
 }
 
+struct uri_case {
+	const char	*name;
+	const char	*req;
+	const char	*body; /* NULL: refused with status */
+	const char	*status;
+};
+
+/*
+ * Each request on a connection of its own on vh, answered by its body, or
+ * refused with its status; "case <cn>" in what is logged
+ */
+static int
+uri_cases(struct lws_context *cx, struct lws_vhost *vh, int cn,
+	  const struct uri_case *c, size_t count)
+{
+	static struct transport tp;
+	const uint8_t *b;
+	struct lws *wsi;
+	size_t n;
+	int sv[2];
+
+	for (n = 0; n < count; n++) {
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+			lwsl_err("socketpair failed\n");
+			return 1;
+		}
+		close(sv[1]);
+		if (tp_register(&tp, sv[0]))
+			return 1;
+		wsi = lws_adopt_socket_vhost(vh, sv[0]);
+		if (!wsi) {
+			lwsl_err("adopt failed\n");
+			return 1;
+		}
+		lws_set_transport(wsi, &tops, &tp);
+		tr_begin(c[n].name, "server", 0);
+
+		feed(cx, &tp, c[n].req, strlen(c[n].req));
+		if (!c[n].body) {
+			if ((!tp.shutdown && !tp.closed) || tp.tx_len < 13 ||
+			    memcmp(tp.tx, c[n].status, 13)) {
+				lwsl_err("case %d: %s: not refused\n", cn,
+					 c[n].name);
+				lwsl_hexdump_err(tp.tx, tp.tx_len);
+				return 1;
+			}
+		} else {
+			b = find_bytes(tp.tx, tp.tx_len, "\r\n\r\n");
+			if (tp.tx_len < 13 || memcmp(tp.tx, "HTTP/1.1 200 ", 13) ||
+			    !b || (size_t)(tp.tx + tp.tx_len - (b + 4)) !=
+							strlen(c[n].body) ||
+			    memcmp(b + 4, c[n].body, strlen(c[n].body))) {
+				lwsl_err("case %d: %s: wrong\n", cn, c[n].name);
+				lwsl_hexdump_err(tp.tx, tp.tx_len);
+				return 1;
+			}
+		}
+		if (tr_end())
+			return 1;
+	}
+
+	return 0;
+}
+
 /*
  * 13: what lws makes of an h1 request line and headers, on a vhost whose
  * app answers with the path and args lws gave it.  The path's dot segments
@@ -1696,12 +1760,7 @@ upgrade_refusals_half(struct lws_context *cx)
 static int
 uri_half(struct lws_context *cx, struct lws_vhost *vh)
 {
-	static const struct {
-		const char	*name;
-		const char	*req;
-		const char	*body; /* NULL: refused with status */
-		const char	*status;
-	} c[] = {
+	static const struct uri_case c[] = {
 		{ "h1-uri-dotdot-args", "GET /x/..?a=b HTTP/1.1\r\n"
 			"Host: sansio-uri\r\n\r\n", "/\na=b", NULL },
 		{ "h1-uri-dot-args", "GET /x/.?a=b HTTP/1.1\r\n"
@@ -1751,52 +1810,35 @@ uri_half(struct lws_context *cx, struct lws_vhost *vh)
 		{ "h1-host-unknown", "GET /x HTTP/1.1\r\n"
 			"Host: nowhere\r\n\r\n", "sansio ok\n", NULL },
 	};
-	static struct transport tp;
-	const uint8_t *b;
-	struct lws *wsi;
-	size_t n;
-	int sv[2];
 
-	for (n = 0; n < LWS_ARRAY_SIZE(c); n++) {
-		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
-			lwsl_err("socketpair failed\n");
-			return 1;
-		}
-		close(sv[1]);
-		if (tp_register(&tp, sv[0]))
-			return 1;
-		wsi = lws_adopt_socket_vhost(vh, sv[0]);
-		if (!wsi) {
-			lwsl_err("adopt failed\n");
-			return 1;
-		}
-		lws_set_transport(wsi, &tops, &tp);
-		tr_begin(c[n].name, "server", 0);
-
-		feed(cx, &tp, c[n].req, strlen(c[n].req));
-		if (!c[n].body) {
-			if ((!tp.shutdown && !tp.closed) || tp.tx_len < 13 ||
-			    memcmp(tp.tx, c[n].status, 13)) {
-				lwsl_err("case 13: %s: not refused\n",
-					 c[n].name);
-				lwsl_hexdump_err(tp.tx, tp.tx_len);
-				return 1;
-			}
-		} else {
-			b = find_bytes(tp.tx, tp.tx_len, "\r\n\r\n");
-			if (tp.tx_len < 13 || memcmp(tp.tx, "HTTP/1.1 200 ", 13) ||
-			    !b || (size_t)(tp.tx + tp.tx_len - (b + 4)) !=
-							strlen(c[n].body) ||
-			    memcmp(b + 4, c[n].body, strlen(c[n].body))) {
-				lwsl_err("case 13: %s: wrong\n", c[n].name);
-				lwsl_hexdump_err(tp.tx, tp.tx_len);
-				return 1;
-			}
-		}
-		if (tr_end())
-			return 1;
-	}
+	if (uri_cases(cx, vh, 13, c, LWS_ARRAY_SIZE(c)))
+		return 1;
 	lwsl_user("case 13: h1 request line and header handling: PASS\n");
+
+	return 0;
+}
+
+/*
+ * 61: a method is case-sensitive (RFC 9110 9.1), and the ones lws knows are
+ * uppercase: the same letters in another case are a method lws does not
+ * know, refused with 501.  "HEaD" taken as HEAD would be answered with no
+ * body, where a front reading it as the RFC does waits for one.
+ */
+static int
+method_case_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static const struct uri_case c[] = {
+		{ "h1-reqline-method-lowercase", "get /x HTTP/1.1\r\n"
+			"Host: sansio-uri\r\n\r\n", NULL, "HTTP/1.1 501 " },
+		{ "h1-reqline-method-mixed-case", "HEaD /x HTTP/1.1\r\n"
+			"Host: sansio-uri\r\n\r\n", NULL, "HTTP/1.1 501 " },
+	};
+
+	if (uri_cases(cx, vh, 61, c, LWS_ARRAY_SIZE(c)))
+		return 1;
+
+	lwsl_user("case 61: a method in another case is not the method: "
+		  "PASS\n");
 
 	return 0;
 }
@@ -6989,6 +7031,10 @@ main(int argc, const char **argv)
 	if (h2_client_ws_half(cx, vh))
 		goto bail;
 #endif
+
+	at(cx, 700000);
+	if (method_case_half(cx, vh_uri))
+		goto bail;
 
 	result = 0;
 

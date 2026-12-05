@@ -1755,7 +1755,7 @@ lws_parse(struct lws *wsi, unsigned char *buf, int *len)
 	struct lws_context *context = wsi->a.context;
 	unsigned int n, m, refusal = HTTP_STATUS_BAD_REQUEST;
 	const unsigned char *start = buf;
-	int r, pos, total = *len;
+	int r, pos, total = *len, method_case;
 	unsigned char c;
 
 	assert(wsi->stream.ah);
@@ -2065,6 +2065,20 @@ swallow:
 			    lws_h1_srv_strict(wsi) && lws_h1_method_seen(ah))
 				goto bad_name;
 
+			/*
+			 * RFC 9110 9.1: a method is case-sensitive, and the
+			 * ones lws knows are all uppercase, so a request line's
+			 * first token with a lowercase letter is none of them:
+			 * "HEaD" is no HEAD.  Taken as one, its answer has no
+			 * body, where a front reading it as the RFC does waits
+			 * for one and takes the next answer as it.  The
+			 * lextable is lowercase, so the case is seen here,
+			 * before the byte is folded, and the byte then fails
+			 * to match as any other would
+			 */
+			method_case = c >= 'a' && c <= 'z' &&
+				      lws_h1_srv_awaits_request_line(wsi);
+
 			if (c >= 'A' && c <= 'Z')
 				c = (unsigned char)(c + 'a' - 'A');
 			/*
@@ -2133,6 +2147,9 @@ swallow:
 				break;
 
 			while (1) {
+				if (method_case)
+					goto nope;
+
 				if (lextable_h1[pos] & (1 << 7)) {
 					/* 1-byte, fail on mismatch */
 					if ((lextable_h1[pos] & 0x7f) != c) {
