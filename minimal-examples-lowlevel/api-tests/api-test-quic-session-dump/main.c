@@ -25,6 +25,12 @@
  *  - cli3 has the same session loaded without the flag, as a tls over tcp
  *    session: its h3 connection must not resume it, nor send 0-RTT
  *
+ * For each request, the server also asks who the client is: a request it
+ * took as 0-RTT came before QUIC validated the client's address, which
+ * anyone could have written, so lws_get_peer_simple() must report the peer
+ * as not yet known.  Any other request comes from a validated client, which
+ * it reports.
+ *
  * Only a gnutls quic server takes 0-RTT, and not before gnutls 3.8.4.  The
  * openssl-family ones (BoringSSL, AWS-LC, quictls, wolfSSL) never do, since
  * lws has no replay protection for early data there.  Where the server takes
@@ -83,7 +89,8 @@ static struct lws_vhost *vh_cli[CLI_COUNT];
 static lws_sorted_usec_list_t sul_next, sul_watchdog, sul_save;
 static const char *server_addr = "localhost", *certs = ".";
 static int port = 7681, cur = -1, failures, skipped, result = 1;
-static char case_over, completed, early_cb, srv_early, session_loaded;
+static char case_over, completed, early_cb, srv_early, srv_peer_known,
+	    session_loaded;
 static unsigned int status;
 
 /* the session saved from cli1, as an app would keep it on disk */
@@ -147,6 +154,11 @@ case_finish(const char *why)
 		why = srv_early ? "the server received the request as 0-RTT" :
 				  "the server did not receive the request "
 				  "as 0-RTT";
+
+	/* known only once validated, which a 0-RTT request comes before */
+	if (!why && srv_peer_known == srv_early)
+		why = srv_early ? "the 0-RTT request's peer was reported" :
+				  "the validated client was not reported";
 
 	if (why) {
 		lwsl_err("case %d (%s): FAIL: %s\n", cur, cases[cur].name, why);
@@ -236,6 +248,17 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 		/* the request arrived under the client's early data keys */
 		srv_early = lws_tls_0rtt_status(wsi) ==
 						LWS_0RTT_STATUS_ACCEPTED;
+
+		{
+			char peer[64];
+
+			srv_peer_known = !!lws_get_peer_simple(wsi, peer,
+							       sizeof(peer));
+			if (srv_peer_known != !!peer[0])
+				srv_peer_known = 2; /* matches neither */
+			lwsl_user("%s: peer %s\n", __func__,
+				  srv_peer_known ? peer : "not yet known");
+		}
 
 		if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK,
 						"text/plain",
@@ -347,6 +370,7 @@ next_case(lws_sorted_usec_list_t *sul)
 	completed = 0;
 	early_cb = 0;
 	srv_early = 0;
+	srv_peer_known = 0;
 	status = 0;
 
 	lws_sul_schedule(context, 0, &sul_watchdog, watchdog_cb,

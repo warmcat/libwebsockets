@@ -354,7 +354,9 @@ lws_interceptor_issue_cookie(struct lws *wsi, const char *redirect_uri)
 	if (!vhd)
 		return 1;
 
-	lws_io_peer_address(wsi, ip, sizeof(ip));
+	/* the cookie is the peer's: one not yet known gets none */
+	if (!lws_io_peer_address(wsi, ip, sizeof(ip)))
+		return 1;
 
 #if (_LWS_ENABLED_LOGS & LLL_NOTICE)
 	{
@@ -478,7 +480,15 @@ lws_interceptor_check(struct lws *wsi, const struct lws_protocols *prot)
 	memcpy(sub_claim, cp, claim_len);
 	sub_claim[claim_len] = '\0';
 
-	lws_io_peer_address(wsi, ip, sizeof(ip));
+	/*
+	 * Only for the peer it was given to.  One not yet known, eg, sending
+	 * QUIC 0-RTT, can't be told from anyone who wrote its address
+	 */
+	if (!lws_io_peer_address(wsi, ip, sizeof(ip))) {
+		lwsl_vhost_info(vhd->vhost, "%s: peer not yet known", __func__);
+		lws_interceptor_inject_header(wsi, vhd, NULL);
+		return vhd->always_pass ? 0 : 1;
+	}
 	if (strcmp(sub_claim, ip)) {
 		struct lws_interceptor_cidr *cidr = vhd->cidr_head;
 		lws_sockaddr46 sa46, sa46_sub;
@@ -576,8 +586,13 @@ lws_interceptor_handle_http(struct lws *wsi, void *user, const struct lws_interc
 		return 1;
 	}
 
-	lws_io_peer_address(wsi, ip, sizeof(ip));
-
+	/*
+	 * The cookies we mint and check here are the peer's.  One not yet
+	 * known, eg, sending QUIC 0-RTT, is sent back to ask again, which it
+	 * does once it is known
+	 */
+	if (!lws_io_peer_address(wsi, ip, sizeof(ip)))
+		return lws_interceptor_redirect(wsi, uri);
 
 	if (lws_get_urlarg_by_name(wsi, "lws_interceptor_ok", junk, sizeof(junk))) {
 		lws_interceptor_location(wsi, loc, sizeof(loc), uri, 1, 0);
