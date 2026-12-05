@@ -89,7 +89,10 @@ struct vhd_dht_store {
 	uint64_t			inflight_bytes; /* declared, not yet in */
 	uint32_t			get_tokens;
 
+	/* the chunk of ours in flight, which only its target's ACK answers */
 	char				current_fragment_hash[LWS_GENHASH_LARGEST * 2 + 1];
+	lws_sockaddr46			upload_sa;
+	size_t				upload_chunk;
 
 	uint32_t			manifest_fragments_requested;
 	uint32_t			manifest_fragments_completed;
@@ -160,6 +163,7 @@ struct dht_request {
 	lws_dll2_t			list;
 	lws_sorted_usec_list_t		sul_timeout;
 	struct vhd_dht_store		*vhd;
+	lws_sockaddr46			asked;	/* only its host may answer */
 	char				hash[LWS_GENHASH_LARGEST * 2 + 1];
 };
 
@@ -322,18 +326,24 @@ dht_obj_store_req_timeout_cb(lws_sorted_usec_list_t *sul)
 }
 
 static int
-dht_obj_store_request_add(struct vhd_dht_store *vhd, const char *hash)
+dht_obj_store_request_add(struct vhd_dht_store *vhd, const char *hash,
+			  const lws_sockaddr46 *asked)
 {
 	struct dht_request *req;
 
-	if (dht_obj_store_find_request(vhd, hash))
+	req = dht_obj_store_find_request(vhd, hash);
+	if (req) {
+		/* the GET goes to there now */
+		req->asked = *asked;
 		return 0;
+	}
 
 	req = calloc(1, sizeof(*req));
 	if (!req)
 		return -1;
 
 	req->vhd = vhd;
+	req->asked = *asked;
 	lws_strncpy(req->hash, hash, sizeof(req->hash));
 	lws_dll2_add_tail(&req->list, &vhd->requests);
 	lws_sul_schedule(vhd->context, 0, &req->sul_timeout,
@@ -715,8 +725,11 @@ verb_put_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd, const struc
 	if (dht_obj_store_ingest(ctx, vhd, msg, from, fromlen, &completed))
 		return -1;
 
-	if (completed && vhd->client_mode && vhd->cb_completion)
-		vhd->cb_completion(vhd->cb_closure, 0);
+	/*
+	 * A PUT is a peer storing something with us, whoever it is: it is
+	 * never the answer to anything a client of ours asked for, which ends
+	 * on an ACK of its PUT, or a RSP to its GET
+	 */
 
 	lws_dht_msg_gen(ack, sizeof(ack), "ACK", msg->hash, msg->offset,
 			(unsigned long long)msg->payload_len);
@@ -794,18 +807,75 @@ fail:
 	return -1;
 }
 
+/* is from the endpoint, address and port, that our chunk in flight went to? */
+
 static int
-verb_ack_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd, const struct lws_dht_msg *msg,
-		 const struct sockaddr *from, size_t fromlen)
+dht_obj_store_from_upload_target(const struct vhd_dht_store *vhd,
+				 const struct sockaddr *from)
 {
+	const lws_sockaddr46 *f = (const lws_sockaddr46 *)from;
+
+	if (!f || !vhd->upload_sa.sa4.sin_family ||
+	    f->sa4.sin_family != vhd->upload_sa.sa4.sin_family ||
+	    lws_sa46_compare_ads(&vhd->upload_sa, f))
+		return 0;
+
+#if defined(LWS_WITH_IPV6)
+	if (f->sa4.sin_family == AF_INET6)
+		return f->sa6.sin6_port == vhd->upload_sa.sa6.sin6_port;
+#endif
+
+	return f->sa4.sin_port == vhd->upload_sa.sa4.sin_port;
+}
+
+/* the chunk is about to go to sa46: only its ACK, from there, counts */
+
+static void
+dht_obj_store_upload_chunk(struct vhd_dht_store *vhd, const char *hash,
+			   const lws_sockaddr46 *sa46, size_t len)
+{
+	lws_strncpy(vhd->current_fragment_hash, hash,
+		    sizeof(vhd->current_fragment_hash));
+	vhd->upload_sa		= *sa46;
+	vhd->upload_chunk	= len;
+}
+
+static int
+verb_ack_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd,
+		 struct lws_dht_verb_dispatch_args *args)
+{
+	const struct lws_dht_msg *msg = args->msg;
+
 	(void)ctx;
-	(void)from;
-	(void)fromlen;
 
 	lwsl_user("%s: ACK for %s offset %llu\n", __func__, msg->hash, msg->offset);
 
-	if (!vhd->client_mode)
+	/*
+	 * An ACK only means something about a chunk of ours in flight.  One
+	 * about anything else may be for another protocol sharing the dht,
+	 * such as lws-dht-dnssec's own upload, so pass it on
+	 */
+
+	if (!vhd->client_mode || !vhd->current_fragment_hash[0] ||
+	    strcmp(msg->hash, vhd->current_fragment_hash)) {
+		args->out_precedence = LWS_DHT_VERB_RESULT_PASS;
 		return 0;
+	}
+
+	/*
+	 * Anybody can send an ACK, and the key is public: only the node the
+	 * chunk went to can say it has it, and only for that chunk
+	 */
+
+	if (!dht_obj_store_from_upload_target(vhd, args->from) ||
+	    msg->offset != vhd->bulk_sent || msg->len != vhd->upload_chunk) {
+		lwsl_notice("%s: ignoring ACK for %s offset %llu len %llu, "
+			    "not the target's for our chunk\n", __func__,
+			    msg->hash, msg->offset, msg->len);
+		return 0;
+	}
+
+	vhd->current_fragment_hash[0] = '\0';
 
 	if (vhd->cli_put_file) {
 		vhd->bulk_sent += msg->len;
@@ -830,9 +900,12 @@ verb_ack_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd, const struc
 }
 
 static int
-verb_rsp_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd, const struct lws_dht_msg *msg,
-		 const struct sockaddr *from, size_t fromlen)
+verb_rsp_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd,
+		 struct lws_dht_verb_dispatch_args *args)
 {
+	const struct lws_dht_msg *msg = args->msg;
+	const struct sockaddr *from = args->from;
+	size_t fromlen = args->fromlen;
 	struct dht_request *req;
 	int completed;
 
@@ -847,10 +920,27 @@ verb_rsp_handler(struct lws_dht_ctx *ctx, struct vhd_dht_store *vhd, const struc
 
 	req = dht_obj_store_find_request(vhd, msg->hash);
 	if (!req) {
-		lwsl_notice("%s: unsolicited RSP for %s ignored\n", __func__,
-			    msg->hash);
+		/* maybe another protocol sharing the dht asked for it */
+		lwsl_info("%s: RSP for %s is not to a GET of ours\n", __func__,
+			  msg->hash);
+		args->out_precedence = LWS_DHT_VERB_RESULT_PASS;
 
-		return -1;
+		return 0;
+	}
+
+	/*
+	 * The key is public, so anybody can send a RSP for it: only the host
+	 * our GET went to can open the transfer.  Later chunks must come from
+	 * the address that opened it, see dht_obj_store_ingest()
+	 */
+
+	if (!dht_obj_store_find_fragment(vhd, msg->hash) &&
+	    (!from || !lws_dht_same_host((const struct sockaddr *)&req->asked,
+					 from))) {
+		lwsl_notice("%s: refusing RSP for %s from a host our GET did "
+			    "not go to\n", __func__, msg->hash);
+
+		return 0;
 	}
 
 	if (dht_obj_store_ingest(ctx, vhd, msg, from, fromlen, &completed))
@@ -1009,6 +1099,7 @@ dht_obj_store_sul_put_cb(void *v)
 	memcpy(packet, header, (size_t)hlen);
 	memcpy(packet + hlen, buf + 256, (size_t)n);
 
+	dht_obj_store_upload_chunk(vhd, hash_hex, &sa46, (size_t)n);
 	lws_dht_send_data(vhd->dht, (struct sockaddr *)&sa46, packet, (size_t)(hlen + n));
 }
 
@@ -1029,7 +1120,7 @@ dht_obj_store_sul_get_cb(void *v)
 
 	/* only a RSP matching this is allowed to make us write anything */
 
-	if (dht_obj_store_request_add(vhd, vhd->cli_get_hash))
+	if (dht_obj_store_request_add(vhd, vhd->cli_get_hash, &sa46))
 		return;
 
 	lws_dht_msg_gen(buf, sizeof(buf), "GET", vhd->cli_get_hash, 0, 1024);
@@ -1084,6 +1175,7 @@ dht_obj_store_sul_bulk_cb(void *v)
 	memcpy(packet, header, (size_t)hlen);
 	memcpy(packet + hlen, buf, sizeof(buf));
 
+	dht_obj_store_upload_chunk(vhd, hash_hex, &sa46, sizeof(buf));
 	lws_dht_send_data(vhd->dht, (struct sockaddr *)&sa46, packet, (size_t)hlen + sizeof(buf));
 }
 
@@ -1150,8 +1242,8 @@ callback_dht_object_store(struct lws* wsi, enum lws_callback_reasons reason,
 
 		if (!strcmp(args->msg->verb, "PUT")) return verb_put_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
 		if (!strcmp(args->msg->verb, "GET")) return verb_get_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
-		if (!strcmp(args->msg->verb, "ACK")) return verb_ack_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
-		if (!strcmp(args->msg->verb, "RSP")) return verb_rsp_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
+		if (!strcmp(args->msg->verb, "ACK")) return verb_ack_handler(args->ctx, vhd, args);
+		if (!strcmp(args->msg->verb, "RSP")) return verb_rsp_handler(args->ctx, vhd, args);
 		if (!strcmp(args->msg->verb, "NONC_REQ")) return verb_nonce_req_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
 		if (!strcmp(args->msg->verb, "NONC_RSP")) return verb_nonce_rsp_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
 		if (!strcmp(args->msg->verb, "SIGN_REQ")) return verb_sign_req_handler(args->ctx, vhd, args->msg, args->from, args->fromlen);
