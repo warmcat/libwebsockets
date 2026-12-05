@@ -761,6 +761,7 @@ static const lws_sa46_range_t ranges4[] = {
 									 * broadcast */
 };
 
+#if defined(LWS_WITH_IPV6)
 static const lws_sa46_range_t ranges6[] = {
 	{ { 0 },			128, LWS_SA46_SCOPE_UNUSABLE }, /* :: */
 	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
@@ -789,6 +790,7 @@ static const struct {
 	{ { 0, 0x64, 0xff, 0x9b },			96, 12 }, /* NAT64 */
 	{ { 0x20, 0x02 },				16,  2 }, /* 6to4 */
 };
+#endif
 
 static int
 lws_sa46_prefix_match(const uint8_t *a, const uint8_t *pfx, unsigned int bits)
