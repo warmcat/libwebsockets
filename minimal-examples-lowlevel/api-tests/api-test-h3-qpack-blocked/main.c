@@ -522,6 +522,11 @@ main(int argc, const char **argv)
 	 * part 5 has its 9 redirected requests' connections open at once
 	 */
 	info.fd_limit_per_thread = 0;
+	/*
+	 * a request referring to the entry has its whole cookie, nearly the
+	 * default 4096 of header space by itself, besides its other headers
+	 */
+	info.max_http_header_data = 8192;
 
 	lwsl_user("LWS API selftest: h3 qpack blocked streams\n");
 
