@@ -135,19 +135,34 @@ lws_struct_sq3_deser_cb(void *priv, int cols, char **cv, char **cn)
  * Call this with an LSM_SCHEMA map, its colname is the table name and its
  * type information describes the toplevel type.  Schema is dereferenced and
  * put in args before the actual sq3 query, which is given the child map.
+ *
+ * The filter is program text, with a ? placeholder for each of the nargs
+ * values in args, which are bound to the prepared statement, never put in
+ * the text.
  */
 
 int
-lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
-			   const lws_struct_map_t *schema, lws_dll2_owner_t *o,
-			   struct lwsac **ac, int start, int _limit)
+lws_struct_sq3_deserialize_bound(sqlite3 *pdb, const char *filter,
+				 const char * const *args, int nargs,
+				 const char *order,
+				 const lws_struct_map_t *schema,
+				 lws_dll2_owner_t *o, struct lwsac **ac,
+				 int start, int _limit)
 {
-	int limit = _limit < 0 ? -_limit : _limit, subsequent = 0;
-	char *s, *p, *end;
+	int limit = _limit < 0 ? -_limit : _limit, subsequent = 0, cols, m,
+	    r, ret = -1;
+	sqlite3_stmt *stmt = NULL;
+	char *s = NULL, *p, *end, **cv = NULL;
+	const char *tail;
 	lws_struct_args_t a;
 	size_t n, len;
 
 	lws_dll2_owner_clear(o);
+	memset(&a, 0, sizeof(a));
+	a.ac = *ac;
+
+	if (nargs < 0 || (nargs && !args))
+		goto bail;
 
 	if (!order)
 		order = "_lws_idx";
@@ -167,7 +182,7 @@ lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
 
 	s = malloc(len);
 	if (!s)
-		return -1;
+		goto bail;
 
 	p = s;
 	end = s + len;
@@ -202,22 +217,73 @@ lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
 
 	if (p >= end - 1) {
 		lwsl_err("%s: statement too long\n", __func__);
-		free(s);
-
-		return -1;
+		goto bail;
 	}
 
-	memset(&a, 0, sizeof(a));
-	a.ac = *ac;
+	if (sqlite3_prepare_v2(pdb, s, -1, &stmt, &tail) != SQLITE_OK ||
+	    !stmt) {
+		lwsl_err("%s: %s: fail %s\n", __func__, sqlite3_errmsg(pdb), s);
+		goto bail;
+	}
+
+	/*
+	 * It is one statement, the one we wrote: a filter or order can't
+	 * end it and start another.  And it binds exactly the values given,
+	 * neither leaving a placeholder NULL nor dropping a value.
+	 */
+
+	while (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r')
+		tail++;
+	if (*tail) {
+		lwsl_err("%s: more than one statement: %s\n", __func__, s);
+		goto bail;
+	}
+	if (sqlite3_bind_parameter_count(stmt) != nargs) {
+		lwsl_err("%s: %d values for %d placeholders\n", __func__,
+			 nargs, sqlite3_bind_parameter_count(stmt));
+		goto bail;
+	}
+	for (m = 0; m < nargs; m++)
+		if (sqlite3_bind_text(stmt, m + 1, args[m], -1,
+				      SQLITE_STATIC) != SQLITE_OK) {
+			lwsl_err("%s: bind %d: %s\n", __func__, m,
+				 sqlite3_errmsg(pdb));
+			goto bail;
+		}
+
+	cols = sqlite3_column_count(stmt);
+	cv = malloc(sizeof(char *) * (size_t)(cols ? cols * 2 : 1));
+	if (!cv)
+		goto bail;
+
 	a.cb_arg = o; /* lws_dll2_owner tracking query result objects */
 	a.map_st[0]  = schema->child_map;
 	a.map_entries_st[0] = schema->child_map_size;
 	a.dest_len = schema->aux; /* size of toplevel object to allocate */
 	a.toplevel_dll2_ofs = schema->ofs;
 
-	if (sqlite3_exec(pdb, s, lws_struct_sq3_deser_cb, &a, NULL) != SQLITE_OK) {
+	/* each row as sqlite3_exec() would give it: text, or NULL */
+
+	while ((r = sqlite3_step(stmt)) == SQLITE_ROW) {
+		for (m = 0; m < cols; m++) {
+			cv[m] = (char *)sqlite3_column_text(stmt, m);
+			cv[cols + m] = (char *)sqlite3_column_name(stmt, m);
+			if (!cv[cols + m])
+				goto bail; /* OOM */
+		}
+		if (lws_struct_sq3_deser_cb(&a, cols, cv, cv + cols))
+			goto bail;
+	}
+	if (r != SQLITE_DONE) {
 		lwsl_err("%s: %s: fail %s\n", __func__, sqlite3_errmsg(pdb), s);
-		free(s);
+		goto bail;
+	}
+
+	*ac = a.ac;
+	ret = 0;
+
+bail:
+	if (ret) {
 		/*
 		 * The rows already listed on o live in the ac we free, which
 		 * also holds anything the caller's *ac held: leave neither
@@ -226,13 +292,21 @@ lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
 		lws_dll2_owner_clear(o);
 		lwsac_free(&a.ac);
 		*ac = NULL;
-		return -1;
 	}
-
+	sqlite3_finalize(stmt);
+	free(cv);
 	free(s);
-	*ac = a.ac;
 
-	return 0;
+	return ret;
+}
+
+int
+lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
+			   const lws_struct_map_t *schema, lws_dll2_owner_t *o,
+			   struct lwsac **ac, int start, int limit)
+{
+	return lws_struct_sq3_deserialize_bound(pdb, filter, NULL, 0, order,
+						schema, o, ac, start, limit);
 }
 
 /*

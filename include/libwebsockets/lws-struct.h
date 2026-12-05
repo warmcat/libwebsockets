@@ -541,18 +541,53 @@ lws_struct_sq3_upsert(sqlite3 *pdb, const char *table,
 		      const lws_struct_map_t *map, size_t map_entries, const void *data,
 		      const char *where_col);
 
-/*
- * sqlite3 -> struct(s) in lwsac
+/**
+ * lws_struct_sq3_deserialize_bound() - sqlite3 -> struct(s) in lwsac
  *
- * SECURITY: \p filter and \p order are spliced into the generated SQL text
- * verbatim -- there is no escaping, quoting or binding of either.  They must
- * be program-constructed constants; passing anything derived from network,
- * file or user input is SQL injection.  Restrict a query by user-supplied
- * data by preparing the statement yourself with sqlite3_prepare_v2() and
- * sqlite3_bind_*() instead.  The statement is allocated to fit the schema's
- * columns, \p filter and \p order, so their length is not limited.
+ * \param pdb: the open database
+ * \param filter: NULL, or SQL text appended to the WHERE clause, eg,
+ *		 " and name = ?", with a ? placeholder for each value
+ * \param args: NULL, or the nargs values, as strings, bound in order to the
+ *	       placeholders in \p filter
+ * \param nargs: how many values are in \p args
+ * \param order: NULL for "_lws_idx", or the column to order the results by
+ * \param schema: an LSM_SCHEMA map, its colname is the table name
+ * \param o: the owner the result structs are listed on
+ * \param ac: the lwsac the results are allocated in
+ * \param start: how many of the matching rows to skip
+ * \param limit: the most rows to return; negative orders them descending
+ *
+ * Restrict the query by data, eg, from the network, a file or a user, with
+ * a ? in \p filter for each value and the values in \p args.  The values are
+ * bound to the prepared statement and are never part of the SQL text, so they
+ * need no escaping, and can't change the statement whatever they hold.
+ * SQLite compares a bound string with an INTEGER column numerically.
+ *
+ * \p filter and \p order themselves are spliced into the SQL text verbatim,
+ * so they must be program-constructed constants.  The statement is allocated
+ * to fit the schema's columns, \p filter and \p order, so their length is not
+ * limited.  It is refused if it is not exactly one statement, or if the number
+ * of placeholders isn't \p nargs.
+ *
+ * Returns 0, or nonzero on failure, when \p o is empty and *\p ac was freed
+ * and set to NULL.
  */
+LWS_VISIBLE LWS_EXTERN int
+lws_struct_sq3_deserialize_bound(sqlite3 *pdb, const char *filter,
+				 const char * const *args, int nargs,
+				 const char *order,
+				 const lws_struct_map_t *schema,
+				 lws_dll2_owner_t *o, struct lwsac **ac,
+				 int start, int limit);
 
+/**
+ * lws_struct_sq3_deserialize() - sqlite3 -> struct(s) in lwsac, no values
+ *
+ * lws_struct_sq3_deserialize_bound() with no values to bind: \p filter is
+ * only program text.  Never build \p filter or \p order from data, that is
+ * SQL injection: use lws_struct_sq3_deserialize_bound() with the data as
+ * values.
+ */
 LWS_VISIBLE LWS_EXTERN int
 lws_struct_sq3_deserialize(sqlite3 *pdb, const char *filter, const char *order,
 			   const lws_struct_map_t *schema, lws_dll2_owner_t *o,
