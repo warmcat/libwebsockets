@@ -1417,6 +1417,22 @@ lws_login_mount_pmo(struct lws_vhost *vh, const struct lws_http_mount *m,
  * of the URI with no such length limit.  Callers must therefore fail closed
  * on 1.
  */
+/*
+ * A ws upgrade: h1's Upgrade:, or the extended CONNECT of h2 / h3.  Browsers
+ * send the page's cookies with one whatever page opened it, and SameSite=Lax
+ * doesn't stop a page on a sibling host: a cookie may admit one only from a
+ * page of the same authority, which a browser always says in its Origin.
+ */
+static int
+lws_login_ws_upgrade_foreign(struct lws *wsi)
+{
+	if (!lws_hdr_total_length(wsi, WSI_TOKEN_UPGRADE) &&
+	    !lws_hdr_total_length(wsi, WSI_TOKEN_CONNECT))
+		return 0;
+
+	return !!lws_http_origin_check(wsi, NULL, LWS_HOC_REQUIRE_ORIGIN);
+}
+
 static int
 lws_login_request_uri(struct lws *wsi, char *uri, size_t len)
 {
@@ -2890,7 +2906,18 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 			}
 		}
 
-		ja = lws_login_ja_create(wsi, vhd, lws_login_jwt_auth_cb, NULL);
+		/*
+		 * A ws upgrade from a page of somewhere else is judged as if
+		 * it brought no cookie: its cookie is the browser's, not its
+		 * page's
+		 */
+		if (lws_login_ws_upgrade_foreign(wsi)) {
+			lwsl_info("%s: ws upgrade not from a page of ours: "
+				  "its cookie admits nothing\n", __func__);
+			ja = NULL;
+		} else
+			ja = lws_login_ja_create(wsi, vhd,
+						 lws_login_jwt_auth_cb, NULL);
 		/* an authentic but expired cookie is not a live session: this
 		 * is the gate that grants access, it must decide it here just
 		 * as the LWS_CALLBACK_HTTP path does */

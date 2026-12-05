@@ -31,6 +31,11 @@
  * The client gives an origin, as a browser always does on a ws upgrade, and
  * each time the server must see it in the request's Origin header, over h2
  * and h3 as over h1.
+ *
+ * A browser sends the cookie with a ws upgrade whatever page opened it, so
+ * the cookie may only admit an upgrade from a page of the same authority.
+ * The same upgrades again, but from a page of another site, over h1, h2 and
+ * h3, and with no Origin at all, must not be admitted by the cookie.
  */
 
 #include <libwebsockets.h>
@@ -50,16 +55,32 @@ static char cookie[1024];
 /* the Origin a page of the server's own sends: https://<server> */
 static char origin_own[128];
 
+/* whose page the upgrade says it is from */
+enum {
+	ORG_OWN,	/* the server's own: the cookie admits it */
+	ORG_FOREIGN,	/* another site's: the cookie admits nothing */
+	ORG_NONE,	/* no Origin, which no browser sends: nor this */
+};
+
+#define WSH2_FOREIGN	"evil.example"
+
 static const struct {
 	const char	*name;
 	const char	*alpn;
 	int		h2;		/* 1 = must be encapsulated in h2 / h3 */
+	int		org;		/* ORG_ */
 } steps[] = {
-	{ "ws-h1", "http/1.1", 0 },
-	{ "ws-h2", "h2", 1 },
+	{ "ws-h1", "http/1.1", 0, ORG_OWN },
+	{ "ws-h2", "h2", 1, ORG_OWN },
 #if defined(LWS_ROLE_H3)
-	{ "ws-h3", "h3", 1 },
+	{ "ws-h3", "h3", 1, ORG_OWN },
 #endif
+	{ "ws-h1 from another site", "http/1.1", 0, ORG_FOREIGN },
+	{ "ws-h2 from another site", "h2", 1, ORG_FOREIGN },
+#if defined(LWS_ROLE_H3)
+	{ "ws-h3 from another site", "h3", 1, ORG_FOREIGN },
+#endif
+	{ "ws-h1 without Origin", "http/1.1", 0, ORG_NONE },
 };
 
 /* what the server side of the current step saw */
@@ -81,7 +102,14 @@ step_end(int failed)
 {
 	lws_sul_cancel(&sul_timeout);
 
-	if (!failed && (!got_established || strcmp(got_state, "3") ||
+	if (steps[step].org != ORG_OWN) {
+		/* refused, or let in anonymous, but never as the cookie's */
+		if (!failed && got_established && !strcmp(got_state, "3")) {
+			lwsl_err("%s: FAIL '%s': admitted by its cookie\n",
+				 __func__, steps[step].name);
+			failed = 1;
+		}
+	} else if (!failed && (!got_established || strcmp(got_state, "3") ||
 			strcmp(got_service, WSH2_SVC))) {
 		lwsl_err("%s: FAIL '%s': established %d, state '%s', "
 			 "service '%s', expected state 3 for '%s'\n", __func__,
@@ -90,7 +118,8 @@ step_end(int failed)
 		failed = 1;
 	}
 
-	if (!failed && strcmp(got_origin, origin_own)) {
+	if (!failed && steps[step].org == ORG_OWN &&
+	    strcmp(got_origin, origin_own)) {
 		lwsl_err("%s: FAIL '%s': Origin '%s', expected '%s'\n",
 			 __func__, steps[step].name, got_origin, origin_own);
 		failed = 1;
@@ -179,6 +208,14 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+		/* what an upgrade the cookie does not admit should see */
+		if (steps[step].org != ORG_OWN) {
+			lwsl_user("%s: '%s': refused: %s\n", __func__,
+				  steps[step].name,
+				  in ? (const char *)in : "(null)");
+			step_end(0);
+			break;
+		}
 		lwsl_err("%s: '%s': connection error: %s\n", __func__,
 			 steps[step].name, in ? (const char *)in : "(null)");
 		step_end(1);
@@ -256,7 +293,9 @@ step_start(void)
 	i.port			= port;
 	i.path			= "/app";
 	i.host			= server;
-	i.origin		= server;
+	i.origin		= steps[step].org == ORG_OWN ? server :
+				  steps[step].org == ORG_FOREIGN ? WSH2_FOREIGN :
+								   NULL;
 	i.ssl_connection	= LCCSCF_USE_SSL | LCCSCF_ALLOW_SELFSIGNED |
 				  LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK;
 	i.alpn			= steps[step].alpn;

@@ -32,6 +32,8 @@ When a mount is protected by an `interceptor-path` (such as `lws-login`), **both
 
 If an unauthorized client (such as a headless script like `-camshow` or a browser without a valid session cookie) attempts to negotiate a WebSocket connection against a protected mount, the connection is proactively intercepted and immediately rejected with an `HTTP 401 Unauthorized` status during the HTTP phase of the handshake, cleanly dropping the socket.
 
+A browser sends its session cookie with a WebSocket upgrade whatever page opened it, and `SameSite=Lax` doesn't stop a page on a sibling host from opening one.  So the cookie only admits an upgrade, over h1, h2 or h3, whose `Origin` is the page's own: `https://` and the authority the upgrade was sent to.  An upgrade from a page of another site, or with no `Origin`, which no browser sends, is judged as if it had no cookie: refused, or let in anonymous on an `unauth-allow` mount.  A non-browser client with a session cookie must send the `Origin` of the site it upgrades to.
+
 Nothing about the request lets it past the bouncer without a session: not its path's spelling, not the subprotocol it asks for, and not any `x-lws-login-*` header it carries.  Anything that must be reachable without a session, such as the pre-authentication "waiting room" for headless devices, goes on a mount the bouncer does not gate.  See [Headless Device Authorization](#headless-device-authorization) below.
 
 
