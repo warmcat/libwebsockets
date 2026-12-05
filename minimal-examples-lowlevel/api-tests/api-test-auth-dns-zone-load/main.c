@@ -19,7 +19,8 @@
  *
  * It also loads the same zone for a quarter of the owners first: four times
  * the text must take about four times as long, not sixteen.  More than
- * ZL_MAX_GROWTH times as long fails.
+ * ZL_MAX_GROWTH times as long fails.  Each size is timed as the best of
+ * ZL_TRIES loads, so a stall on a busy host isn't taken for growth.
  */
 
 #include <libwebsockets.h>
@@ -29,6 +30,7 @@
 
 #define ZL_OWNERS	20000
 #define ZL_MAX_GROWTH	8
+#define ZL_TRIES	3
 
 static const char zone_head[] =
 	"$ORIGIN example.com.\n"
@@ -90,6 +92,27 @@ zl_load(struct auth_dns_zone *z, int owners)
 	return t ? t : 1;
 }
 
+/* the quickest of ZL_TRIES loads, z keeps the last */
+
+static lws_usec_t
+zl_best(struct auth_dns_zone *z, int owners)
+{
+	lws_usec_t best = -1, t;
+	int n;
+
+	for (n = 0; n < ZL_TRIES; n++) {
+		if (n)
+			lws_auth_dns_free_zone(z);
+		t = zl_load(z, owners);
+		if (t < 0)
+			return -1;
+		if (best < 0 || t < best)
+			best = t;
+	}
+
+	return best;
+}
+
 int
 main(int argc, const char **argv)
 {
@@ -103,9 +126,9 @@ main(int argc, const char **argv)
 	lws_set_log_level(LLL_USER | LLL_ERR | LLL_WARN, NULL);
 	lwsl_user("LWS API Test - auth dns zone load\n");
 
-	t_quarter = zl_load(&z, ZL_OWNERS / 4);
+	t_quarter = zl_best(&z, ZL_OWNERS / 4);
 	lws_auth_dns_free_zone(&z);
-	t = zl_load(&z, ZL_OWNERS);
+	t = zl_best(&z, ZL_OWNERS);
 	if (t_quarter < 0 || t < 0) {
 		lws_auth_dns_free_zone(&z);
 		return 1;
