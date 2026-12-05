@@ -3371,7 +3371,14 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 		 */
 		struct lws_quic_cid valid_retry_scid, odcid = dcid;
 		memset(&valid_retry_scid, 0, sizeof(valid_retry_scid));
-		if (getenv("LWS_QUIC_FORCE_RETRY")) {
+		/*
+		 * The vhost asks for every client's address to be validated
+		 * by a Retry first, or the environment does, for a test that
+		 * has no say over the vhost's options
+		 */
+		if ((wsi->a.vhost && lws_check_opt(wsi->a.vhost->options,
+				  LWS_SERVER_OPTION_QUIC_FORCE_RETRY)) ||
+		    getenv("LWS_QUIC_FORCE_RETRY")) {
 			int scid_pos_tmp = 6 + dcid_len;
 			size_t t_off = (size_t)scid_pos_tmp + 1 + scid.len;
 			uint64_t t_len = 0;
