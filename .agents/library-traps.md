@@ -676,6 +676,14 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    the new wsi.  Any evlib whose per-wsi data names its wsi, or is
    registered with the loop by address, must implement it (uloop does
    not: G-471).
+ - **QUIC connection IDs** (cid-quic.c, 0c690b406): only a CID in
+   `qn->loc_cids` reaches a connection, both in the listener's
+   `lws_quic_find_child_by_dcid()` and in the short header check, so a new
+   kind of CID must be added there.  Every CID lws issues is
+   `LWS_QUIC_CID_LEN` (8): short header DCIDs are read at that length before
+   the connection is known.  Reset tokens for them use the listener's vhost
+   secret, as the resets the listener sends do.  Watch CIDs on the wire with
+   `quic_cid_rotate` (api-test-quic-cid).
  - **QUIC passthrough relay state is under the context lock** since
    G-482 (161039597): entry points take `lws_context_lock()`, helpers
    assert it, and a pending Initial is driven only by the listener it
