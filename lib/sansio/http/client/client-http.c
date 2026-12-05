@@ -2852,6 +2852,33 @@ lws_h1_client_head_frames_body(const char *head, const char *end)
 	return 0;
 }
 
+int
+lws_http_client_origin(struct lws *wsi, int tls, char *buf, size_t len)
+{
+	const char *origin = lws_wsi_client_stash_item(wsi, CIS_ORIGIN,
+						      _WSI_TOKEN_CLIENT_ORIGIN);
+	char v6[64];
+	int n;
+
+	if (!origin)
+		return 0;
+
+	if (lws_check_opt(wsi->a.context->options,
+			  LWS_SERVER_OPTION_JUST_USE_RAW_ORIGIN))
+		n = lws_snprintf(buf, len, "%s", origin);
+	else
+		/* the origin's host is an authority, like Host's */
+		n = lws_snprintf(buf, len, "%s://%s", tls ? "https" : "http",
+				 lws_http_client_authority(origin, v6,
+							   sizeof(v6)));
+
+	/* a cut-short origin would claim somewhere else */
+	if (n <= 0 || (size_t)n >= len - 1)
+		return -1;
+
+	return n;
+}
+
 char *
 lws_generate_client_handshake(struct lws *wsi, char *pkt, size_t pkt_len)
 {
@@ -2939,22 +2966,17 @@ lws_generate_client_handshake(struct lws *wsi, char *pkt, size_t pkt_len)
 							    sizeof(v6)));
 	}
 
-	const char *origin = lws_wsi_client_stash_item(wsi, CIS_ORIGIN, _WSI_TOKEN_CLIENT_ORIGIN);
-	if (origin) {
-		char v6[64];
+	{
+		char ob[256];
+		int ol = lws_http_client_origin(wsi,
+					!!(wsi->flags & LCCSCF_USE_SSL),
+					ob, sizeof(ob));
 
-		if (lws_check_opt(wsi->a.context->options,
-				  LWS_SERVER_OPTION_JUST_USE_RAW_ORIGIN))
+		if (ol < 0)
+			return NULL;
+		if (ol)
 			p += lws_snprintf(p,  lws_ptr_diff_size_t(end, p),
-					  "Origin: %s\x0d\x0a", origin);
-		else
-			/* the origin's host is an authority, like Host's */
-			p += lws_snprintf(p,  lws_ptr_diff_size_t(end, p),
-					  "Origin: %s://%s\x0d\x0a",
-					  wsi->flags & LCCSCF_USE_SSL ?
-							 "https" : "http",
-					  lws_http_client_authority(origin, v6,
-								    sizeof(v6)));
+					  "Origin: %s\x0d\x0a", ob);
 	}
 
 	if (wsi->flags & LCCSCF_HTTP_MULTIPART_MIME) {

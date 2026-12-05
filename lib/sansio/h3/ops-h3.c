@@ -250,6 +250,17 @@ lws_h3_client_handshake_composed(struct lws *wsi)
 				(unsigned char *)path, n, &p, end))
 		return -1;
 
+	/* as on h1 and h2, after every pseudo-header: :path was the last */
+	{
+		char ob[256];
+
+		n = lws_http_client_origin(wsi, 1, ob, sizeof(ob));
+		if (n < 0 || (n && lws_add_http3_header_by_token(wsi,
+					WSI_TOKEN_ORIGIN, (unsigned char *)ob,
+					n, &p, end)))
+			return -1;
+	}
+
 #if defined(LWS_ROLE_WS)
 	if (wsi->do_ws) {
 		/* the subprotocols we ask for, not our origin */

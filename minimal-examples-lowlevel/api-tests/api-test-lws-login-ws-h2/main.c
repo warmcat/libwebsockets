@@ -20,12 +20,17 @@
  * was then let through as anonymous, and its backend never saw them as the
  * admin they are.
  *
- * Here one TLS vhost serving h2 and h1 runs the real lws-login plugin, with
- * "default-service" as its vhost-wide service, gating a ws protocol behind
- * a mount whose lws-login mount says "app-svc".  The client upgrades to it
- * with a session token holding app-svc:2 only, once over h1 and once over h2,
- * and the ws protocol reports what lws-login stamped.  Both times it must be
- * x-lws-login-state 3 (an admin of the app) for service "app-svc".
+ * Here one TLS vhost serving h2 and h1, and h3 where the build has it, runs
+ * the real lws-login plugin, with "default-service" as its vhost-wide
+ * service, gating a ws protocol behind a mount whose lws-login mount says
+ * "app-svc".  The client upgrades to it with a session token holding
+ * app-svc:2 only, over h1, h2 and h3, and the ws protocol reports what
+ * lws-login stamped.  Each time it must be x-lws-login-state 3 (an admin of
+ * the app) for service "app-svc".
+ *
+ * The client gives an origin, as a browser always does on a ws upgrade, and
+ * each time the server must see it in the request's Origin header, over h2
+ * and h3 as over h1.
  */
 
 #include <libwebsockets.h>
@@ -42,18 +47,23 @@ static lws_sorted_usec_list_t sul_timeout;
 static int port = 7681, result = 1, step;
 static const char *server = "127.0.0.1";
 static char cookie[1024];
+/* the Origin a page of the server's own sends: https://<server> */
+static char origin_own[128];
 
 static const struct {
 	const char	*name;
 	const char	*alpn;
-	int		h2;		/* 1 = must be encapsulated in h2 */
+	int		h2;		/* 1 = must be encapsulated in h2 / h3 */
 } steps[] = {
 	{ "ws-h1", "http/1.1", 0 },
 	{ "ws-h2", "h2", 1 },
+#if defined(LWS_ROLE_H3)
+	{ "ws-h3", "h3", 1 },
+#endif
 };
 
 /* what the server side of the current step saw */
-static char got_state[8], got_service[64];
+static char got_state[8], got_service[64], got_origin[64];
 static int got_established, step_failed;
 
 /*
@@ -77,6 +87,12 @@ step_end(int failed)
 			 "service '%s', expected state 3 for '%s'\n", __func__,
 			 steps[step].name, got_established, got_state,
 			 got_service, WSH2_SVC);
+		failed = 1;
+	}
+
+	if (!failed && strcmp(got_origin, origin_own)) {
+		lwsl_err("%s: FAIL '%s': Origin '%s', expected '%s'\n",
+			 __func__, steps[step].name, got_origin, origin_own);
 		failed = 1;
 	}
 
@@ -114,6 +130,12 @@ static int
 callback_app(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	     void *in, size_t len)
 {
+	/* the upgrade's headers are still there to look at */
+	if (reason == LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION &&
+	    lws_hdr_copy(wsi, got_origin, sizeof(got_origin),
+			 WSI_TOKEN_ORIGIN) < 0)
+		lws_strncpy(got_origin, "-", sizeof(got_origin));
+
 	if (reason == LWS_CALLBACK_ESTABLISHED) {
 		got_established = 1;
 		if (lws_http_get_onward_header(wsi, LWS_LOGIN_HDR_STATE,
@@ -147,7 +169,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	}
 
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
-		/* a test of ws-over-h2 that fell back to h1 tests nothing */
+		/* a test of ws over h2 / h3 that fell back to h1 tests nothing */
 		if ((lws_get_network_wsi(wsi) != wsi) != steps[step].h2) {
 			lwsl_err("%s: '%s': %sencapsulated in h2\n", __func__,
 				 steps[step].name, steps[step].h2 ? "not " : "");
@@ -225,7 +247,7 @@ step_start(void)
 
 	got_established = 0;
 	step_failed = 0;
-	got_state[0] = got_service[0] = '\0';
+	got_state[0] = got_service[0] = got_origin[0] = '\0';
 
 	memset(&i, 0, sizeof(i));
 	i.context		= context;
@@ -238,6 +260,8 @@ step_start(void)
 	i.ssl_connection	= LCCSCF_USE_SSL | LCCSCF_ALLOW_SELFSIGNED |
 				  LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK;
 	i.alpn			= steps[step].alpn;
+	/* a test of ws over h3 that fell back to tcp tests nothing */
+	i.disable_h3_fallback	= 1;
 	i.protocol		= WSH2_PROT;
 	i.local_protocol_name	= WSH2_PROT;
 
@@ -309,9 +333,11 @@ int main(int argc, const char **argv)
 	if ((p = lws_cmdline_option(argc, argv, "--server")))
 		server = p;
 
+	lws_snprintf(origin_own, sizeof(origin_own), "https://%s", server);
+
 	signal(SIGINT, sigint_handler);
 
-	lwsl_user("LWS API selftest: lws-login gates ws over h1 and h2\n");
+	lwsl_user("LWS API selftest: lws-login gates ws over h1, h2 and h3\n");
 
 	info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
 		       LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
@@ -330,7 +356,12 @@ int main(int argc, const char **argv)
 	/* the app vhost: lws-login gating the ws app, over h2 or h1 */
 	info.port			= port;
 	info.vhost_name			= "app";
+	/* an alpn naming h3 brings up a quic listener on the port too */
+#if defined(LWS_ROLE_H3)
+	info.alpn			= "h2,http/1.1,h3";
+#else
 	info.alpn			= "h2,http/1.1";
+#endif
 	info.pprotocols			= pprotocols_srv;
 	info.mounts			= &mount_root;
 	info.pvo			= &pvo_login;

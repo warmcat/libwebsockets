@@ -936,6 +936,18 @@ lws_confirm_host_header(struct lws *wsi);
 const char *
 lws_http_client_authority(const char *host, char *buf, size_t len);
 
+#if defined(LWS_WITH_CLIENT)
+/*
+ * The Origin a client request carries, if its caller gave one, into buf: on
+ * h1, h2 and h3 alike.  Its scheme is https if tls, else http, and its host
+ * an authority, like the request's; with LWS_SERVER_OPTION_JUST_USE_RAW_ORIGIN,
+ * it is what the caller gave.  Returns its length, 0 if there is none, or -1
+ * if it does not fit, when the request must fail rather than claim another.
+ */
+int
+lws_http_client_origin(struct lws *wsi, int tls, char *buf, size_t len);
+#endif
+
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_H3)
 /*
  * Nonzero if an h2 / h3 request carries both :authority and Host and they

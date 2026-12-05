@@ -4394,8 +4394,6 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 		simp = wsi->stash->cis[CIS_ADDRESS];
 	}
 
-//	n = lws_hdr_total_length(wsi, _WSI_TOKEN_CLIENT_ORIGIN);
-//	simp = lws_hdr_simple_ptr(wsi, _WSI_TOKEN_CLIENT_ORIGIN);
 	/*
 	 * h2 carries the request authority in the :authority pseudo-header,
 	 * not a Host header (RFC 7540 8.1.2.3).  Sending only Host (as this
@@ -4410,6 +4408,18 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 				WSI_TOKEN_HTTP_COLON_AUTHORITY,
 				(unsigned char *)simp, n, &p, end))
 		goto fail_length;
+
+	/* as on h1, after every pseudo-header: :authority was the last */
+	{
+		char ob[256];
+
+		n = lws_http_client_origin(wsi, lws_is_ssl(nwsi), ob,
+					   sizeof(ob));
+		if (n < 0 || (n && lws_add_http_header_by_token(wsi,
+					WSI_TOKEN_ORIGIN, (unsigned char *)ob,
+					n, &p, end)))
+			goto fail_length;
+	}
 
 #if defined(LWS_ROLE_WS)
 	if (wsi->do_ws) {
