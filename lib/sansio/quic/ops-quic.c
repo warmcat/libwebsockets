@@ -149,8 +149,8 @@ lws_quic_fi_window(struct lws *wsi, const char *fi_name, uint64_t limit)
 }
 
 /*
- * A client took a Retry: what it had in flight in Initial is sent again, from
- * the start of the reset Initial PN space, in the order it was first sent
+ * A client took a Retry: what it had in flight in Initial is sent again, under
+ * new PNs, in the order it was first sent
  */
 static void
 lws_quic_initial_requeue(struct lws_quic_netconn *qn)
@@ -3744,6 +3744,8 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 				    pkt_version == nwsi->quic.qn->version) {
 					size_t tag_pos = (size_t)n - 16;
 					size_t tok_pos = 7u + pdcid.len + pscid.len;
+					uint64_t pn_tx;
+
 					if (n >= 16 && tag_pos >= tok_pos) {
 						if (!lws_quic_validate_retry_tag(pkt_version, nwsi->quic.qn->rem_cid.id, nwsi->quic.qn->rem_cid.len, p, tag_pos, &p[tag_pos])) {
 							/*
@@ -3769,16 +3771,21 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 							 * Our Initial keys are made
 							 * from the CID the server
 							 * chose now (RFC 9001 5.2),
-							 * and the new ones start the
-							 * Initial packet number space
-							 * again.  Failing, they
+							 * but the Initial packet
+							 * number space goes on: a
+							 * client must not reset it
+							 * after a Retry (RFC 9000
+							 * 17.2.5.3).  Failing, they
 							 * replace nothing.
 							 */
+							pn_tx = nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL] ?
+								nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL]->pn_tx : 0;
 							if (lws_quic_derive_initial_keys(nwsi, &pscid)) {
 								lwsl_wsi_err(wsi, "QUIC RX: Initial key derivation failed");
 								n = 0;
 								break;
 							}
+							nwsi->quic.qn->keys[LWS_QUIC_LEVEL_INITIAL]->pn_tx = pn_tx;
 							nwsi->quic.qn->retry_scid = pscid;
 							nwsi->quic.qn->rem_cid = pscid;
 							nwsi->quic.qn->retry_token_len = tag_pos - tok_pos;
@@ -3789,11 +3796,9 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 							/*
 							 * The server kept nothing of
 							 * what we sent in Initial: it
-							 * goes again, under the reset
-							 * PNs, and is no longer in
-							 * flight (RFC 9002 6.3).  Left
-							 * there, in_flight would no
-							 * longer be in PN order
+							 * goes again, under new PNs,
+							 * and is no longer in flight
+							 * (RFC 9002 6.3)
 							 */
 							lws_quic_initial_requeue(nwsi->quic.qn);
 							
