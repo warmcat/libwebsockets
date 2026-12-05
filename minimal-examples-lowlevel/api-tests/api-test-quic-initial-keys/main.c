@@ -24,8 +24,22 @@
  * --retry: the server answers the client's first Initial with a Retry (run
  *	    with LWS_QUIC_FORCE_RETRY in the environment)
  *
- * Each Initial must open with the keys it should have, and the client must
- * get its answer over the connection.
+ * --v2: both ends offer QUIC v2 (LWS_SERVER_OPTION_QUIC_LATEST_VERSION).  The
+ *	 client starts in v1 and offers v2 in its transport parameters, the
+ *	 server chooses v2 from its ClientHello (RFC 9368 compatible version
+ *	 negotiation), so the server's Initials are in v2, and any the client
+ *	 sends once it heard one.  Handshake packets are v2 both ways (RFC
+ *	 9369 4.1).  Their keys come from TLS, which the relay doesn't have,
+ *	 but the handshake only completes if both ends made them with v2's
+ *	 labels.
+ *
+ * --v2 --fault-injection "wsi/quic_tp_chosen_original": the server's
+ *	 transport parameters name v1 as the version it chose, though its
+ *	 packets are in v2.  The client must refuse the connection (RFC 9368
+ *	 4), and get no answer.
+ *
+ * Otherwise each Initial must open with the keys it should have, and the
+ * client must get its answer over the connection.
  */
 
 #include <libwebsockets.h>
@@ -92,7 +106,8 @@ static struct lws *relay_cli, *relay_srv;
 static lws_sockaddr46 client_sa, server_sa;
 static struct qik_cid odcid, key_dcid, retry_scid;
 static uint32_t first_version;
-static int port_srv = 7730, do_retry, have_odcid, timed_out, completed, fails,
+static int port_srv = 7730, do_retry, do_v2, bad_chosen, have_odcid, timed_out,
+	   completed, conn_error, fails,
 	   retries_ok, retries_bad, initials_bad, foreign;
 /* Initials that opened, by direction (0 client, 1 server) and version */
 static int initials[2][QIK_NVERS], initials_after_retry[2],
@@ -477,8 +492,9 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		break;
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
-		lwsl_err("%s: connection error: %s\n", __func__,
-			 in ? (const char *)in : "(null)");
+		lwsl_notice("%s: connection error: %s\n", __func__,
+			    in ? (const char *)in : "(null)");
+		conn_error = 1;
 		lws_default_loop_exit(cx);
 		break;
 
@@ -530,9 +546,12 @@ main(int argc, const char **argv)
 	cert = lws_cmdline_option(argc, argv, "--cert");
 	key = lws_cmdline_option(argc, argv, "--key");
 	do_retry = !!lws_cmdline_option(argc, argv, "--retry");
+	do_v2 = !!lws_cmdline_option(argc, argv, "--v2");
+	p = lws_cmdline_option(argc, argv, "--fault-injection");
+	bad_chosen = p && strstr(p, "quic_tp_chosen_original");
 	if (!cert || !key || port_srv < 1 || port_srv > 65535) {
 		lwsl_err("Usage: %s -p <port> --cert <cert> --key <key> "
-			 "[--retry]\n", argv[0]);
+			 "[--retry] [--v2]\n", argv[0]);
 		return 1;
 	}
 	if (do_retry && !getenv("LWS_QUIC_FORCE_RETRY")) {
@@ -543,12 +562,16 @@ main(int argc, const char **argv)
 
 	signal(SIGINT, sigint_handler);
 
-	lwsl_user("LWS API selftest: QUIC Initial keys%s\n",
-		  do_retry ? ", after a Retry" : "");
+	lwsl_user("LWS API selftest: QUIC Initial keys%s%s\n",
+		  do_retry ? ", after a Retry" : "",
+		  do_v2 ? ", moving to v2" : "");
 
 	info.fd_limit_per_thread = 0;
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS |
 		       LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+	if (do_v2)
+		/* client and server offer v2 */
+		info.options |= LWS_SERVER_OPTION_QUIC_LATEST_VERSION;
 	cx = lws_create_context(&info);
 	if (!cx) {
 		lwsl_err("lws init failed\n");
@@ -634,14 +657,41 @@ bail:
 			  handshakes[1][n]);
 
 	check(!timed_out, "it completed in time");
+
+	if (bad_chosen) {
+		check(!completed && conn_error,
+		      "the client refused a connection whose server named "
+		      "another version than it chose");
+		goto done;
+	}
+
 	check(completed, "the client got its answer");
 	check(!initials_bad, "every Initial opened with the keys the RFCs "
 			     "give it");
 	check(!foreign, "nothing went in a version nobody offered");
-	check(initials[0][0] > 0 && initials[1][0] > 0,
-	      "Initials went both ways, in v1");
-	check(handshakes[0][0] > 0 && handshakes[1][0] > 0,
-	      "Handshake packets went both ways, in v1");
+	check(first_version == QIK_V1, "the client started in v1");
+
+	if (do_v2) {
+		/*
+		 * The server may answer Initials that came before it had the
+		 * whole ClientHello in v1 (RFC 9369 4.1), but what it sends
+		 * after is v2.  The client's Handshake packets show it moved:
+		 * it may send no Initial after it heard, as the server's
+		 * Handshake packets come with its Initial, and they end its
+		 * Initials.
+		 */
+		check(initials[1][1] > 0, "the server's Initials went in v2");
+		check(!handshakes[0][0] && !handshakes[1][0] &&
+		      handshakes[0][1] > 0 && handshakes[1][1] > 0,
+		      "Handshake packets went both ways, only in v2");
+	} else {
+		check(initials[0][0] > 0 && initials[1][0] > 0 &&
+		      !initials[0][1] && !initials[1][1],
+		      "Initials went both ways, only in v1");
+		check(handshakes[0][0] > 0 && handshakes[1][0] > 0 &&
+		      !handshakes[0][1] && !handshakes[1][1],
+		      "Handshake packets went both ways, only in v1");
+	}
 
 	if (do_retry) {
 		check(retries_ok == 1 && !retries_bad,
@@ -653,6 +703,7 @@ bail:
 	} else
 		check(!retries_ok && !retries_bad, "no Retry came");
 
+done:
 	lwsl_user("Completed: %s\n", fails ? "FAIL" : "PASS");
 
 	return !!fails;

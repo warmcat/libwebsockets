@@ -27,17 +27,60 @@
 
 extern const struct lws_role_ops role_ops_h3;
 
-static const uint8_t quic_v1_initial_salt[20] = {
-	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3,
-	0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-	0xcc, 0xbb, 0x7f, 0x0a
+/*
+ * What each QUIC version protects its packets with: the salt its Initial
+ * secrets are extracted with, the labels its packet protection keys are
+ * expanded from their secrets with, for every level and key update, and the
+ * key and nonce of its Retry integrity tag.  v1 is RFC 9001 5.2, 5.1, 6.1
+ * and 5.8, v2 is RFC 9369 3.3.
+ */
+typedef struct lws_quic_vparams {
+	uint32_t	version;
+	uint8_t		initial_salt[20];
+	const char	*l_key, *l_iv, *l_hp, *l_ku;
+	uint8_t		retry_key[16];
+	uint8_t		retry_nonce[12];
+} lws_quic_vparams_t;
+
+static const lws_quic_vparams_t vparams[] = {
+	{
+		LWS_QUIC_VERSION_1,
+		{ 0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+		  0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a },
+		"quic key", "quic iv", "quic hp", "quic ku",
+		{ 0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+		  0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e },
+		{ 0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2,
+		  0x23, 0x98, 0x25, 0xbb }
+	}, {
+		LWS_QUIC_VERSION_2,
+		{ 0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93,
+		  0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9 },
+		"quicv2 key", "quicv2 iv", "quicv2 hp", "quicv2 ku",
+		{ 0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2,
+		  0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92 },
+		{ 0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99,
+		  0x90, 0xef, 0xb0, 0x4a }
+	},
 };
 
-static const uint8_t quic_v2_initial_salt[20] = {
-	0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb,
-	0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
-	0xf9, 0xbd, 0x2e, 0xd9
-};
+static const lws_quic_vparams_t *
+lws_quic_vparams(uint32_t version)
+{
+	size_t n;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(vparams); n++)
+		if (vparams[n].version == version)
+			return &vparams[n];
+
+	return NULL;
+}
+
+int
+lws_quic_version_known(uint32_t version)
+{
+	return !!lws_quic_vparams(version);
+}
 
 /*
  * RFC 9001 5.3 / 5.4: the QUIC packet-protection AEAD and the header-protection
@@ -73,28 +116,32 @@ lws_quic_cipher_type(struct lws *wsi, size_t secret_len)
 }
 
 static int
-lws_quic_derive_key_iv_hp(uint8_t *secret, size_t secret_len, uint8_t cipher_type,
-			  uint8_t *iv, size_t iv_len,
+lws_quic_derive_key_iv_hp(uint32_t version, uint8_t *secret, size_t secret_len,
+			  uint8_t cipher_type, uint8_t *iv, size_t iv_len,
 			  struct lws_gencrypto_keyelem *el_aead, uint8_t *key_aead,
 			  struct lws_gencrypto_keyelem *el_hp, uint8_t *key_hp)
 {
+	const lws_quic_vparams_t *vp = lws_quic_vparams(version);
 	int ret = -1;
 	size_t key_len = (cipher_type == 1 || cipher_type == 2) ? 32 : 16;
 	enum lws_genhmac_types hash_type = (secret_len == 48) ? LWS_GENHMAC_TYPE_SHA384 : LWS_GENHMAC_TYPE_SHA256;
 
-	/* 1. Derive "quic key" */
-	if (lws_genhkdf_expand_label(hash_type, secret, secret_len,
-				     "quic key", NULL, 0, key_aead, key_len))
+	if (!vp)
 		goto bail;
 
-	/* 2. Derive "quic iv" (12 bytes) */
+	/* 1. Derive the AEAD key, "quic key" in v1 */
 	if (lws_genhkdf_expand_label(hash_type, secret, secret_len,
-				     "quic iv", NULL, 0, iv, iv_len))
+				     vp->l_key, NULL, 0, key_aead, key_len))
 		goto bail;
 
-	/* 3. Derive "quic hp" */
+	/* 2. Derive the iv (12 bytes), "quic iv" in v1 */
 	if (lws_genhkdf_expand_label(hash_type, secret, secret_len,
-				     "quic hp", NULL, 0, key_hp, key_len))
+				     vp->l_iv, NULL, 0, iv, iv_len))
+		goto bail;
+
+	/* 3. Derive the header protection key, "quic hp" in v1 */
+	if (lws_genhkdf_expand_label(hash_type, secret, secret_len,
+				     vp->l_hp, NULL, 0, key_hp, key_len))
 		goto bail;
 
 	el_aead->buf = key_aead;
@@ -108,36 +155,31 @@ bail:
 	return ret;
 }
 
-int
-lws_quic_derive_initial_keys(struct lws *wsi, const struct lws_quic_cid *dcid)
+/*
+ * Initial keys of a version, made from dcid (RFC 9001 5.2, RFC 9369 3.3):
+ * read the peer's side, write our own
+ */
+static struct lws_quic_keys *
+lws_quic_initial_keys_make(struct lws_quic_netconn *qn,
+			   const struct lws_quic_cid *dcid, uint32_t version)
 {
-	struct lws_quic_netconn *qn = wsi->quic.qn;
-	uint8_t initial_secret[32];
-	uint8_t client_secret[32];
-	uint8_t server_secret[32];
+	const lws_quic_vparams_t *vp = lws_quic_vparams(version);
+	uint8_t initial_secret[32], client_secret[32], server_secret[32];
+	uint8_t *rx_secret, *tx_secret;
 	struct lws_quic_keys *k;
 	int ret = -1;
 
-	const uint8_t *salt;
-	size_t salt_len;
+	if (!vp)
+		return NULL;
 
-	if (!qn)
-		return -1;
 	k = lws_zalloc(sizeof(*k), "quic_keys_initial");
 	if (!k)
-		return -1;
+		return NULL;
+	k->version = version;
 
-	if (wsi->quic.qn->original_version == LWS_QUIC_VERSION_2) {
-		salt = quic_v2_initial_salt;
-		salt_len = sizeof(quic_v2_initial_salt);
-	} else {
-		salt = quic_v1_initial_salt;
-		salt_len = sizeof(quic_v1_initial_salt);
-	}
-
-	/* 1. Extract Initial Secret from DCID and Fixed Salt */
-	if (lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, salt,
-				salt_len, dcid->id, dcid->len,
+	/* 1. Extract Initial Secret from DCID and the version's salt */
+	if (lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, vp->initial_salt,
+				sizeof(vp->initial_salt), dcid->id, dcid->len,
 				initial_secret))
 		goto bail;
 
@@ -153,36 +195,20 @@ lws_quic_derive_initial_keys(struct lws *wsi, const struct lws_quic_cid *dcid)
 		goto bail;
 
 	/* 3. Derive Key, IV, and HP context for both directions */
-	if (qn->is_server) {
-		/* Server RX is Client secret, TX is Server secret */
-		if (lws_quic_derive_key_iv_hp(client_secret, 32, 0, k->iv_rx, sizeof(k->iv_rx),
-					      &k->el_aead_rx, k->key_aead_rx, &k->el_hp_rx, k->key_hp_rx))
-			goto bail;
-		if (lws_quic_derive_key_iv_hp(server_secret, 32, 0, k->iv_tx, sizeof(k->iv_tx),
-					      &k->el_aead_tx, k->key_aead_tx, &k->el_hp_tx, k->key_hp_tx))
-			goto bail;
-	} else {
-		/* Client RX is Server secret, TX is Client secret */
-		if (lws_quic_derive_key_iv_hp(server_secret, 32, 0, k->iv_rx, sizeof(k->iv_rx),
-					      &k->el_aead_rx, k->key_aead_rx, &k->el_hp_rx, k->key_hp_rx))
-			goto bail;
-		if (lws_quic_derive_key_iv_hp(client_secret, 32, 0, k->iv_tx, sizeof(k->iv_tx),
-					      &k->el_aead_tx, k->key_aead_tx, &k->el_hp_tx, k->key_hp_tx))
-			goto bail;
-	}
+	rx_secret = qn->is_server ? client_secret : server_secret;
+	tx_secret = qn->is_server ? server_secret : client_secret;
+
+	if (lws_quic_derive_key_iv_hp(version, rx_secret, 32, 0, k->iv_rx,
+				      sizeof(k->iv_rx), &k->el_aead_rx,
+				      k->key_aead_rx, &k->el_hp_rx,
+				      k->key_hp_rx) ||
+	    lws_quic_derive_key_iv_hp(version, tx_secret, 32, 0, k->iv_tx,
+				      sizeof(k->iv_tx), &k->el_aead_tx,
+				      k->key_aead_tx, &k->el_hp_tx,
+				      k->key_hp_tx))
+		goto bail;
+
 	k->valid = 1;
-	qn->initial_dcid = *dcid;
-
-	/*
-	 * A second derivation replaces the first: a client wsi bound as quic
-	 * for the user's h3 alpn is bound again by the connect path when it
-	 * finds a learned alt-svc, and starts over with new connection ids,
-	 * and a client taking a Retry goes on with keys from the CID in it
-	 */
-	if (qn->keys[LWS_QUIC_LEVEL_INITIAL])
-		lws_quic_keys_destroy(qn->keys[LWS_QUIC_LEVEL_INITIAL]);
-	qn->keys[LWS_QUIC_LEVEL_INITIAL] = k;
-
 	ret = 0;
 
 bail:
@@ -191,10 +217,112 @@ bail:
 	lws_explicit_bzero(server_secret, sizeof(server_secret));
 
 	if (ret) {
-		lws_free(k);
+		lws_quic_keys_destroy(k);
+		return NULL;
 	}
 
-	return ret;
+	return k;
+}
+
+int
+lws_quic_derive_initial_keys(struct lws *wsi, const struct lws_quic_cid *dcid)
+{
+	struct lws_quic_netconn *qn = wsi->quic.qn;
+	struct lws_quic_keys *k;
+
+	if (!qn)
+		return -1;
+
+	k = lws_quic_initial_keys_make(qn, dcid, qn->version);
+	if (!k)
+		return -1;
+
+	/*
+	 * A second derivation replaces the first: a client wsi bound as quic
+	 * for the user's h3 alpn is bound again by the connect path when it
+	 * finds a learned alt-svc, and starts over with new connection ids,
+	 * and a client taking a Retry goes on with keys from the CID in it.
+	 * Any of the other version's were from the old DCID.
+	 */
+	if (qn->keys[LWS_QUIC_LEVEL_INITIAL])
+		lws_quic_keys_destroy(qn->keys[LWS_QUIC_LEVEL_INITIAL]);
+	qn->keys[LWS_QUIC_LEVEL_INITIAL] = k;
+	lws_quic_keys_destroy(qn->keys_initial_other);
+	qn->keys_initial_other = NULL;
+	qn->initial_dcid = *dcid;
+
+	return 0;
+}
+
+/*
+ * The Initial keys a received Initial of this version opens with: ours, or
+ * the other version's, made from the same DCID the first time one comes.
+ * After a compatible version negotiation (RFC 9368), the server still gets
+ * the client's Initials of the version it started in until the client hears
+ * of the new one, and the client gets the server's Initials in the new one
+ * before it knows it is moving (RFC 9369 4.1).  The caller decides which
+ * versions it takes at all.  NULL once the Initial keys are discarded, or
+ * for a version we have no keys for.
+ */
+struct lws_quic_keys *
+lws_quic_initial_rx_keys(struct lws *nwsi, uint32_t version)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	struct lws_quic_keys *k;
+
+	if (!qn || !qn->keys[LWS_QUIC_LEVEL_INITIAL])
+		return NULL;
+
+	k = qn->keys[LWS_QUIC_LEVEL_INITIAL];
+	if (k->version == version)
+		return k;
+
+	if (qn->keys_initial_other &&
+	    qn->keys_initial_other->version == version)
+		return qn->keys_initial_other;
+
+	k = lws_quic_initial_keys_make(qn, &qn->initial_dcid, version);
+	if (!k)
+		return NULL;
+
+	lws_quic_keys_destroy(qn->keys_initial_other);
+	qn->keys_initial_other = k;
+
+	return k;
+}
+
+/*
+ * The connection moves to a compatible version (RFC 9368 2.3): what we send
+ * from now on is in it, our Initials too, under its keys.  The Initial
+ * packet number space goes on as it was.  The other version's Initial keys
+ * are kept for reading, until the Initial keys are discarded.
+ */
+int
+lws_quic_set_version(struct lws *nwsi, uint32_t version)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	struct lws_quic_keys *k, *nk;
+
+	if (!qn || !lws_quic_version_known(version))
+		return -1;
+
+	if (qn->version == version)
+		return 0;
+
+	k = qn->keys[LWS_QUIC_LEVEL_INITIAL];
+	if (k && k->version != version) {
+		nk = lws_quic_initial_rx_keys(nwsi, version);
+		if (!nk)
+			return -1;
+
+		nk->pn_tx = k->pn_tx;
+		qn->keys[LWS_QUIC_LEVEL_INITIAL] = nk;
+		qn->keys_initial_other = k;
+	}
+
+	qn->version = version;
+
+	return 0;
 }
 
 int
@@ -378,6 +506,16 @@ lws_quic_set_keys(struct lws *wsi, enum lws_tls_quic_secret_type type, const uin
 			return -1;
 		allocd = 1;
 
+		/*
+		 * The version we are in: a server has chosen it before TLS
+		 * saw the ClientHello, and a client has moved to it before
+		 * TLS saw the ServerHello.  0-RTT is the client's before it
+		 * can hear of another version, so it is in the one it
+		 * started in (RFC 9369 4.1).
+		 */
+		k->version = level == LWS_QUIC_LEVEL_EARLY ?
+					qn->original_version : qn->version;
+
 		/* Inherit packet number spaces between 0-RTT and 1-RTT */
 		if (level == LWS_QUIC_LEVEL_APP && qn->keys[LWS_QUIC_LEVEL_EARLY]) {
 			k->pn_tx = qn->keys[LWS_QUIC_LEVEL_EARLY]->pn_tx;
@@ -400,7 +538,7 @@ lws_quic_set_keys(struct lws *wsi, enum lws_tls_quic_secret_type type, const uin
 #if defined(LWS_WITH_QUIC_DEBUG_SET_KEYS)
                 lws_quic_dbg_set_keys(wsi, type, secret, secret_len, k, 1, 0);
 #endif
-                if (lws_quic_derive_key_iv_hp(k->secret_rx, k->secret_len, k->cipher_type, k->iv_rx, sizeof(k->iv_rx),
+                if (lws_quic_derive_key_iv_hp(k->version, k->secret_rx, k->secret_len, k->cipher_type, k->iv_rx, sizeof(k->iv_rx),
                                               &k->el_aead_rx, k->key_aead_rx, &k->el_hp_rx, k->key_hp_rx)) {
 			if (allocd) {
 				qn->keys[level] = NULL;
@@ -424,7 +562,7 @@ lws_quic_set_keys(struct lws *wsi, enum lws_tls_quic_secret_type type, const uin
 #if defined(LWS_WITH_QUIC_DEBUG_SET_KEYS)
                 lws_quic_dbg_set_keys(wsi, type, secret, secret_len, k, 0, 0);
 #endif
-                if (lws_quic_derive_key_iv_hp(k->secret_tx, k->secret_len, k->cipher_type, k->iv_tx, sizeof(k->iv_tx),
+                if (lws_quic_derive_key_iv_hp(k->version, k->secret_tx, k->secret_len, k->cipher_type, k->iv_tx, sizeof(k->iv_tx),
                                               &k->el_aead_tx, k->key_aead_tx, &k->el_hp_tx, k->key_hp_tx)) {
 			if (allocd) {
 				qn->keys[level] = NULL;
@@ -586,23 +724,27 @@ lws_quic_update_keys(struct lws_quic_keys *k, int is_rx)
 	 * commit them into k once everything succeeded, and funnel every exit
 	 * through bail: so new_secret is always wiped.
 	 */
+	const lws_quic_vparams_t *vp = lws_quic_vparams(k->version);
 	uint8_t new_secret[48];
 	uint8_t new_key[32];
 	uint8_t new_iv[12];
 	uint8_t *cur_secret;
 	int ret = -1;
 
+	if (!vp)
+		return -1;
+
 	size_t key_len = (k->cipher_type == 0) ? 16 : 32;
 
 	if (is_rx) {
                 enum lws_genhmac_types hash_type = (k->secret_len == 48) ? LWS_GENHMAC_TYPE_SHA384 : LWS_GENHMAC_TYPE_SHA256;
 		cur_secret = k->secret_rx;
-                if (lws_genhkdf_expand_label(hash_type, cur_secret, k->secret_len, "quic ku", NULL, 0, new_secret, k->secret_len))
+                if (lws_genhkdf_expand_label(hash_type, cur_secret, k->secret_len, vp->l_ku, NULL, 0, new_secret, k->secret_len))
 			goto bail;
 
-                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, "quic key", NULL, 0, new_key, key_len))
+                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, vp->l_key, NULL, 0, new_key, key_len))
 			goto bail;
-                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, "quic iv", NULL, 0, new_iv, 12))
+                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, vp->l_iv, NULL, 0, new_iv, 12))
 			goto bail;
 
 		memcpy(k->secret_rx, new_secret, k->secret_len);
@@ -619,12 +761,12 @@ lws_quic_update_keys(struct lws_quic_keys *k, int is_rx)
         } else {
                 enum lws_genhmac_types hash_type = (k->secret_len == 48) ? LWS_GENHMAC_TYPE_SHA384 : LWS_GENHMAC_TYPE_SHA256;
 		cur_secret = k->secret_tx;
-                if (lws_genhkdf_expand_label(hash_type, cur_secret, k->secret_len, "quic ku", NULL, 0, new_secret, k->secret_len))
+                if (lws_genhkdf_expand_label(hash_type, cur_secret, k->secret_len, vp->l_ku, NULL, 0, new_secret, k->secret_len))
 			goto bail;
 
-                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, "quic key", NULL, 0, new_key, key_len))
+                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, vp->l_key, NULL, 0, new_key, key_len))
 			goto bail;
-                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, "quic iv", NULL, 0, new_iv, 12))
+                if (lws_genhkdf_expand_label(hash_type, new_secret, k->secret_len, vp->l_iv, NULL, 0, new_iv, 12))
 			goto bail;
 
 		memcpy(k->secret_tx, new_secret, k->secret_len);
@@ -1139,6 +1281,32 @@ lws_tls_quic_rx_crypto(struct lws *wsi, int level, const uint8_t *buf, size_t le
 			return 0;
 		}
 
+		/*
+		 * A server's transport parameters name the version it chose,
+		 * and its handshake keys are made with that version's labels
+		 * (RFC 9369 3.3.2), as soon as TLS has the ClientHello.  So
+		 * the server chooses from the ClientHello now, before TLS sees
+		 * it, and only then gives TLS its transport parameters.
+		 */
+#if defined(LWS_WITH_SERVER)
+		if (qn->is_server && !qn->tp_set) {
+			if (level == LWS_QUIC_LEVEL_INITIAL &&
+			    lws_check_opt(wsi->a.context->options,
+				LWS_SERVER_OPTION_QUIC_LATEST_VERSION) &&
+			    qn->version == LWS_QUIC_VERSION_1 &&
+			    lws_quic_client_hello_offers(buf, complete_len,
+						LWS_QUIC_VERSION_2)) {
+				if (lws_quic_set_version(wsi, LWS_QUIC_VERSION_2))
+					return -1;
+				lwsl_wsi_info(wsi, "QUIC: client offers v2, "
+						   "moving to it (RFC 9368)");
+			}
+			if (lws_quic_server_set_tp(wsi))
+				return -1;
+			qn->tp_set = 1;
+		}
+#endif
+
 		n = lws_io_tls_quic_handshake(wsi, level, buf, complete_len, NULL, NULL);
 
 		{
@@ -1219,9 +1387,16 @@ error_handling:
 		if (lws_io_tls_quic_get_tp(wsi, &peer_tp, &peer_tp_len) == 0 && peer_tp) {
 			lwsl_wsi_debug(wsi, "Got peer_tp, len %zu, parsing...", peer_tp_len);
 			wsi->quic.qn->tp_parsed = 1;
-			if (lws_quic_parse_transport_parameters(wsi, peer_tp, peer_tp_len) < 0) {
+			int tpr = lws_quic_parse_transport_parameters(wsi,
+							peer_tp, peer_tp_len);
+
+			if (tpr < 0) {
 				lwsl_wsi_err(wsi, "QUIC transport parameters validation failed");
-				lws_quic_enter_closing_state(wsi, LWS_QUIC_ERR_TRANSPORT_PARAMETER_ERROR, 0, 0);
+				lws_quic_enter_closing_state(wsi,
+					tpr == LWS_QUIC_TP_ERR_VERSION ?
+					LWS_QUIC_ERR_VERSION_NEGOTIATION :
+					LWS_QUIC_ERR_TRANSPORT_PARAMETER_ERROR,
+					0, 0);
 				return -1;
 			}
 		} else {
@@ -1515,26 +1690,20 @@ lws_quic_stateless_reset_token(struct lws_vhost *vh, const uint8_t *cid,
 	return 0;
 }
 
-static const uint8_t quic_v1_retry_key[] = {
-        0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
-        0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e
-};
-static const uint8_t quic_v1_retry_nonce[] = {
-        0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2,
-        0x23, 0x98, 0x25, 0xbb
-};
-
+/* the Retry's integrity tag, with the key and nonce of its version */
 int
-lws_quic_validate_retry_tag(struct lws_quic_netconn *qn,
+lws_quic_validate_retry_tag(uint32_t version,
 			    const uint8_t *orig_dcid, size_t orig_dcid_len,
 			    const uint8_t *pkt, size_t len, const uint8_t *tag)
 {
+	const lws_quic_vparams_t *vp = lws_quic_vparams(version);
         struct lws_genaes_ctx aead;
         uint8_t computed_tag[16];
         uint8_t pseudo_pkt[2048];
         size_t pseudo_len;
 
-        if (!orig_dcid_len || len + 1 + orig_dcid_len > sizeof(pseudo_pkt))
+        if (!vp || !orig_dcid_len ||
+	    len + 1 + orig_dcid_len > sizeof(pseudo_pkt))
                 return -1;
 
         pseudo_pkt[0] = (uint8_t)orig_dcid_len;
@@ -1543,15 +1712,15 @@ lws_quic_validate_retry_tag(struct lws_quic_netconn *qn,
         pseudo_len = 1 + orig_dcid_len + len;
 
         struct lws_gencrypto_keyelem keys[1];
-        keys[0].buf = (uint8_t *)quic_v1_retry_key;
-        keys[0].len = sizeof(quic_v1_retry_key);
+        keys[0].buf = (uint8_t *)vp->retry_key;
+        keys[0].len = sizeof(vp->retry_key);
 
         if (lws_genaes_create(&aead, LWS_GAESO_ENC, LWS_GAESM_GCM, keys, LWS_GAESP_NO_PADDING, NULL))
                 return -1;
 
         size_t iv_len = 12;
         if (lws_genaes_crypt(&aead, pseudo_pkt, pseudo_len,
-                             NULL, (uint8_t *)quic_v1_retry_nonce, computed_tag, &iv_len, 16)) {
+                             NULL, (uint8_t *)vp->retry_nonce, computed_tag, &iv_len, 16)) {
                 lws_genaes_destroy(&aead, NULL, 0);
                 return -1;
         }
@@ -1713,14 +1882,16 @@ lws_quic_validate_retry_token(struct lws *wsi, const uint8_t *token, size_t toke
 }
 
 int
-lws_quic_create_retry_tag(const uint8_t *client_dcid, size_t dcid_len,
+lws_quic_create_retry_tag(uint32_t version,
+			  const uint8_t *client_dcid, size_t dcid_len,
                           const uint8_t *pkt, size_t len, uint8_t *tag_out)
 {
+	const lws_quic_vparams_t *vp = lws_quic_vparams(version);
         struct lws_genaes_ctx aead;
         uint8_t pseudo_pkt[2048];
         size_t pseudo_len;
 
-        if (!dcid_len || len + 1 + dcid_len > sizeof(pseudo_pkt))
+        if (!vp || !dcid_len || len + 1 + dcid_len > sizeof(pseudo_pkt))
                 return -1;
 
         pseudo_pkt[0] = (uint8_t)dcid_len;
@@ -1729,15 +1900,15 @@ lws_quic_create_retry_tag(const uint8_t *client_dcid, size_t dcid_len,
         pseudo_len = 1 + dcid_len + len;
 
         struct lws_gencrypto_keyelem keys[1];
-        keys[0].buf = (uint8_t *)quic_v1_retry_key;
-        keys[0].len = sizeof(quic_v1_retry_key);
+        keys[0].buf = (uint8_t *)vp->retry_key;
+        keys[0].len = sizeof(vp->retry_key);
 
         if (lws_genaes_create(&aead, LWS_GAESO_ENC, LWS_GAESM_GCM, keys, LWS_GAESP_NO_PADDING, NULL))
                 return -1;
 
         size_t iv_len = 12;
         if (lws_genaes_crypt(&aead, pseudo_pkt, pseudo_len,
-                             NULL, (uint8_t *)quic_v1_retry_nonce, tag_out, &iv_len, 16)) {
+                             NULL, (uint8_t *)vp->retry_nonce, tag_out, &iv_len, 16)) {
                 lws_genaes_destroy(&aead, NULL, 0);
                 return -1;
         }
@@ -1753,8 +1924,8 @@ lws_quic_create_retry_tag(const uint8_t *client_dcid, size_t dcid_len,
  * Initial packets are protected with keys anyone can derive from their DCID
  * (RFC 9001 5.2), so this needs nothing but the datagram.
  *
- * Only the first packet in the datagram is looked at, and only a QUIC v1
- * client Initial.  cb is called with each CRYPTO frame's offset and bytes, in
+ * Only the first packet in the datagram is looked at, and only a client
+ * Initial of a version we know (v1 or v2).  cb is called with each CRYPTO frame's offset and bytes, in
  * the order the frames come in the packet; the walk stops at the first frame
  * that is not PADDING, PING or CRYPTO, since a client's first Initials carry
  * nothing else.
@@ -1766,6 +1937,7 @@ lws_quic_initial_crypto_peek(const uint8_t *dgram, size_t len,
 			     lws_quic_crypto_peek_cb_t cb, void *user)
 {
 	uint8_t initial_secret[32], client_secret[32], *pkt = NULL;
+	const lws_quic_vparams_t *vp;
 	size_t pos, pn_offset, packet_len, c;
 	struct lws_quic_cid dcid;
 	struct lws_quic_keys k;
@@ -1774,10 +1946,11 @@ lws_quic_initial_crypto_peek(const uint8_t *dgram, size_t len,
 
 	memset(&k, 0, sizeof(k));
 
-	/* a long header Initial, v1 */
-	if (len < 7 || (dgram[0] & 0xf0) != 0xc0 ||
-	    (((uint32_t)dgram[1] << 24) | ((uint32_t)dgram[2] << 16) |
-	     ((uint32_t)dgram[3] << 8) | dgram[4]) != LWS_QUIC_VERSION_1)
+	/* a long header Initial, of a version we know */
+	if (len < 7 || (dgram[0] & 0xc0) != 0xc0)
+		return -1;
+	vp = lws_quic_vparams(lws_ser_ru32be(dgram + 1));
+	if (!vp || lws_quic_lh_type(dgram) != LWS_QUIC_PT_INITIAL)
 		return -1;
 
 	pos = 5;
@@ -1807,13 +1980,13 @@ lws_quic_initial_crypto_peek(const uint8_t *dgram, size_t len,
 		return -1;
 	memcpy(pkt, dgram, packet_len);
 
-	if (lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, quic_v1_initial_salt,
-				sizeof(quic_v1_initial_salt), dcid.id, dcid.len,
+	if (lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, vp->initial_salt,
+				sizeof(vp->initial_salt), dcid.id, dcid.len,
 				initial_secret) ||
 	    lws_genhkdf_expand_label(LWS_GENHMAC_TYPE_SHA256, initial_secret,
 				     sizeof(initial_secret), "client in", NULL,
 				     0, client_secret, sizeof(client_secret)) ||
-	    lws_quic_derive_key_iv_hp(client_secret, 32, 0, k.iv_rx,
+	    lws_quic_derive_key_iv_hp(vp->version, client_secret, 32, 0, k.iv_rx,
 				      sizeof(k.iv_rx), &k.el_aead_rx,
 				      k.key_aead_rx, &k.el_hp_rx, k.key_hp_rx))
 		goto bail;
@@ -1885,17 +2058,22 @@ lws_quic_fuzz_set_taps(struct lws_context *cx, const lws_quic_fuzz_taps_t *taps)
 }
 #endif
 
-int
-lws_quic_seal_packet(uint8_t *pkt, size_t len, size_t pn_offset,
-		     uint8_t pn_len, uint64_t pn, enum lws_tls_quic_aead aead,
-		     const uint8_t *secret, size_t secret_len,
-		     unsigned int key_updates)
+static int
+lws_quic_seal_packet_version(uint32_t version, uint8_t *pkt, size_t len,
+			     size_t pn_offset, uint8_t pn_len, uint64_t pn,
+			     enum lws_tls_quic_aead aead,
+			     const uint8_t *secret, size_t secret_len,
+			     unsigned int key_updates)
 {
 	enum lws_genhmac_types ht = secret_len == 48 ? LWS_GENHMAC_TYPE_SHA384 :
 						       LWS_GENHMAC_TYPE_SHA256;
+	const lws_quic_vparams_t *vp = lws_quic_vparams(version);
 	uint8_t s[48], ns[48], ct;
 	struct lws_quic_keys k, uk;
 	int n = -1;
+
+	if (!vp)
+		return -1;
 
 	switch (aead) {
 	case LWS_TLS_QUIC_AEAD_AES_128_GCM:
@@ -1926,7 +2104,7 @@ lws_quic_seal_packet(uint8_t *pkt, size_t len, size_t pn_offset,
 	memcpy(s, secret, secret_len);
 	k.cipher_type = ct;
 
-	if (lws_quic_derive_key_iv_hp(s, secret_len, ct, k.iv_tx,
+	if (lws_quic_derive_key_iv_hp(version, s, secret_len, ct, k.iv_tx,
 				      sizeof(k.iv_tx), &k.el_aead_tx,
 				      k.key_aead_tx, &k.el_hp_tx, k.key_hp_tx))
 		goto bail;
@@ -1935,13 +2113,13 @@ lws_quic_seal_packet(uint8_t *pkt, size_t len, size_t pn_offset,
 		/* only the AEAD's key and iv move on (RFC 9001 6.1) */
 		while (key_updates--) {
 			if (lws_genhkdf_expand_label(ht, s, secret_len,
-						     "quic ku", NULL, 0, ns,
+						     vp->l_ku, NULL, 0, ns,
 						     secret_len))
 				goto bail;
 			memcpy(s, ns, secret_len);
 		}
 		memset(&uk, 0, sizeof(uk));
-		n = lws_quic_derive_key_iv_hp(s, secret_len, ct, uk.iv_tx,
+		n = lws_quic_derive_key_iv_hp(version, s, secret_len, ct, uk.iv_tx,
 					      sizeof(uk.iv_tx), &uk.el_aead_tx,
 					      uk.key_aead_tx, &uk.el_hp_tx,
 					      uk.key_hp_tx);
@@ -1969,19 +2147,34 @@ bail:
 }
 
 int
+lws_quic_seal_packet(uint8_t *pkt, size_t len, size_t pn_offset,
+		     uint8_t pn_len, uint64_t pn, enum lws_tls_quic_aead aead,
+		     const uint8_t *secret, size_t secret_len,
+		     unsigned int key_updates)
+{
+	return lws_quic_seal_packet_version(LWS_QUIC_VERSION_1, pkt, len,
+					    pn_offset, pn_len, pn, aead,
+					    secret, secret_len, key_updates);
+}
+
+int
 lws_quic_seal_client_initial(uint8_t *pkt, size_t len, size_t pn_offset,
 			     uint8_t pn_len, uint64_t pn, const uint8_t *odcid,
 			     size_t odcid_len)
 {
 	uint8_t initial_secret[32], client_secret[32];
+	const lws_quic_vparams_t *vp;
 	struct lws_quic_cid dcid;
 	int n = -1;
 
-	/* an unprotected v1 long header Initial, with its pn length bits 0 */
-	if (len < 7 || (pkt[0] & 0xf3) != 0xc0 ||
-	    (((uint32_t)pkt[1] << 24) | ((uint32_t)pkt[2] << 16) |
-	     ((uint32_t)pkt[3] << 8) | pkt[4]) != LWS_QUIC_VERSION_1 ||
-	    pn_offset < 7)
+	/*
+	 * an unprotected long header Initial of a version we know, with its
+	 * pn length bits 0
+	 */
+	if (len < 7 || pn_offset < 7 || (pkt[0] & 0xc3) != 0xc0)
+		return -1;
+	vp = lws_quic_vparams(lws_ser_ru32be(pkt + 1));
+	if (!vp || lws_quic_lh_type(pkt) != LWS_QUIC_PT_INITIAL)
 		return -1;
 
 	dcid.len = pkt[5];
@@ -1997,13 +2190,14 @@ lws_quic_seal_client_initial(uint8_t *pkt, size_t len, size_t pn_offset,
 		memcpy(dcid.id, odcid, odcid_len);
 	}
 
-	if (!lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, quic_v1_initial_salt,
-				 sizeof(quic_v1_initial_salt), dcid.id, dcid.len,
+	if (!lws_genhkdf_extract(LWS_GENHMAC_TYPE_SHA256, vp->initial_salt,
+				 sizeof(vp->initial_salt), dcid.id, dcid.len,
 				 initial_secret) &&
 	    !lws_genhkdf_expand_label(LWS_GENHMAC_TYPE_SHA256, initial_secret,
 				      sizeof(initial_secret), "client in", NULL,
 				      0, client_secret, sizeof(client_secret)))
-		n = lws_quic_seal_packet(pkt, len, pn_offset, pn_len, pn,
+		n = lws_quic_seal_packet_version(vp->version, pkt, len,
+					 pn_offset, pn_len, pn,
 					 LWS_TLS_QUIC_AEAD_AES_128_GCM,
 					 client_secret, sizeof(client_secret),
 					 0);
@@ -2040,7 +2234,7 @@ lws_quic_dgram_cids(const uint8_t *dgram, size_t len, struct lws_quic_cid *dcid,
 	if (lws_quic_long_hdr_cids(dgram, len, dcid, scid))
 		return -1;
 
-	*initial = (dgram[0] & 0x30) == 0;
+	*initial = lws_quic_lh_type(dgram) == LWS_QUIC_PT_INITIAL;
 
 	return 0;
 }

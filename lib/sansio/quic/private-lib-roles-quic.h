@@ -206,6 +206,12 @@ struct lws_quic_keys {
 	uint64_t	pn_rx_largest;
 	uint64_t	pn_tx;
 
+	/*
+	 * The QUIC version whose labels made these keys from their secrets
+	 * (RFC 9369 3.3.2), and whose long headers their packets go in
+	 */
+	uint32_t	version;
+
 	/* 0 = AES-GCM (HP is AES-ECB), 1 = ChaCha20-Poly1305 (HP is ChaCha20) */
 	uint8_t		cipher_type;
 	uint8_t		valid:1;
@@ -270,6 +276,14 @@ enum lws_quic_frame_type {
 #define LWS_QUIC_ERR_KEY_UPDATE_ERROR         0x0e
 #define LWS_QUIC_ERR_AEAD_LIMIT_REACHED       0x0f
 #define LWS_QUIC_ERR_NO_VIABLE_PATH           0x10
+/* RFC 9368 10.2 */
+#define LWS_QUIC_ERR_VERSION_NEGOTIATION      0x11
+
+/*
+ * lws_quic_parse_transport_parameters() found the peer's version_information
+ * names another version than the one it was in (RFC 9368 4)
+ */
+#define LWS_QUIC_TP_ERR_VERSION			(-2)
 
 /*
  * Packets that fail authentication are not from the peer, and change nothing
@@ -685,6 +699,12 @@ struct lws_quic_netconn {
 
 	/* Array of pointers to lazily allocated key material */
 	struct lws_quic_keys	*keys[LWS_QUIC_LEVEL_COUNT];
+	/*
+	 * Initial keys of the version we are not in, while Initials may still
+	 * come in it after a compatible version negotiation (RFC 9369 4.1),
+	 * see lws_quic_initial_rx_keys()
+	 */
+	struct lws_quic_keys	*keys_initial_other;
 	/* the next 1-RTT key phase's read keys, see lws_quic_rx_next_keys() */
 	struct lws_quic_keys	*rx_next;
 
@@ -1055,6 +1075,11 @@ struct lws_quic_netconn {
 	 */
 	uint8_t			handshake_confirmed:1;
 	uint8_t			tp_parsed:1;
+	/*
+	 * a server sets its transport parameters once the ClientHello came,
+	 * since the version they name may be one it offers (RFC 9368)
+	 */
+	uint8_t			tp_set:1;
 	uint8_t			alpn_migrated:1;
 	uint8_t			pto_probe_needed:2;
 	uint8_t			address_validated:1;
@@ -1114,6 +1139,30 @@ extern const struct lws_cc_ops lws_cc_ops_newreno;
 
 int
 lws_quic_derive_initial_keys(struct lws *wsi, const struct lws_quic_cid *dcid);
+
+struct lws_quic_keys *
+lws_quic_initial_rx_keys(struct lws *nwsi, uint32_t version);
+
+int
+lws_quic_set_version(struct lws *nwsi, uint32_t version);
+
+int
+lws_quic_version_known(uint32_t version);
+
+uint8_t
+lws_quic_lh_type(const uint8_t *pkt);
+
+uint8_t
+lws_quic_lh_type_bits(uint32_t version, uint8_t type);
+
+int
+lws_quic_client_hello_offers(const uint8_t *msg, size_t len,
+			     uint32_t version);
+
+#if defined(LWS_WITH_SERVER)
+int
+lws_quic_server_set_tp(struct lws *nwsi);
+#endif
 
 int
 lws_quic_set_keys(struct lws *wsi, enum lws_tls_quic_secret_type type, const uint8_t *secret, size_t secret_len);
@@ -1431,7 +1480,7 @@ lws_quic_stateless_reset_token(struct lws_vhost *vh, const uint8_t *cid,
 			       size_t cid_len, uint8_t *token);
 
 int
-lws_quic_validate_retry_tag(struct lws_quic_netconn *qn,
+lws_quic_validate_retry_tag(uint32_t version,
 			    const uint8_t *orig_dcid, size_t orig_dcid_len,
 			    const uint8_t *pkt, size_t len, const uint8_t *tag);
 
@@ -1448,7 +1497,8 @@ lws_quic_validate_retry_token(struct lws *wsi, const uint8_t *token, size_t toke
                               struct lws_quic_cid *orig_dcid,
                               struct lws_quic_cid *retry_scid);
 int
-lws_quic_create_retry_tag(const uint8_t *client_dcid, size_t dcid_len,
+lws_quic_create_retry_tag(uint32_t version,
+			  const uint8_t *client_dcid, size_t dcid_len,
                           const uint8_t *pkt, size_t len, uint8_t *tag_out);
 
 #endif

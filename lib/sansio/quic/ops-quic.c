@@ -2029,6 +2029,11 @@ lws_quic_discard_keys(struct lws *nwsi, int level)
 		qn->keys[level] = NULL;
 		discarded = 1;
 	}
+	if (level == LWS_QUIC_LEVEL_INITIAL) {
+		/* the other version's go with them */
+		lws_quic_keys_destroy(qn->keys_initial_other);
+		qn->keys_initial_other = NULL;
+	}
 	if (level == LWS_QUIC_LEVEL_APP)
 		/* derived from them */
 		lws_quic_rx_next_discard(qn);
@@ -2882,6 +2887,230 @@ lws_quic_client_long_hdr_foreign(struct lws *nwsi,
 		memcmp(scid->id, qn->peer_iscid.id, scid->len));
 }
 
+#if defined(LWS_WITH_SERVER)
+/*
+ * A server connection's transport parameters, given to its TLS session for
+ * the EncryptedExtensions.  Its version_information names the version it is
+ * in, which it may have chosen from the ClientHello (RFC 9368 2.3), so this
+ * is called once that came, before TLS sees it.  Returns 0, or -1 if they
+ * could not be made.
+ */
+int
+lws_quic_server_set_tp(struct lws *nwsi)
+{
+	uint8_t *local_tp_buf, *tp, *tp_end;
+	uint64_t win;
+	int n;
+
+	local_tp_buf = lws_malloc(4096, "quic tp scratch");
+	if (!local_tp_buf) {
+		lwsl_wsi_err(nwsi, "OOM allocating tp scratch buffer");
+		return -1;
+	}
+	tp = local_tp_buf;
+	tp_end = tp + 4096;
+
+#define LWS_QUIC_WRITE_TP_VARINT(_id, _val) \
+	do { \
+		int _vlen; \
+		if (lws_ptr_diff_size_t(tp_end, tp) < 2) goto tp_overflow; \
+		*tp++ = (_id); \
+		_vlen = (int)lws_quic_write_varint(tp + 1, lws_ptr_diff_size_t(tp_end, tp + 1), (_val)); \
+		if (!_vlen) goto tp_overflow; \
+		*tp++ = (uint8_t)_vlen; \
+		tp += _vlen; \
+	} while (0)
+
+#define LWS_QUIC_WRITE_TP_BUF(_id, _buf, _len) \
+	do { \
+		if (lws_ptr_diff_size_t(tp_end, tp) < (size_t)(2 + (_len))) goto tp_overflow; \
+		*tp++ = (_id); \
+		*tp++ = (uint8_t)(_len); \
+		memcpy(tp, (_buf), (_len)); \
+		tp += (_len); \
+	} while (0)
+
+	win = lws_quic_fi_window(nwsi, "quic_tp_window",
+			nwsi->quic.qn->rx_window_size);
+	LWS_QUIC_WRITE_TP_VARINT(0x04, win);
+	LWS_QUIC_WRITE_TP_VARINT(0x05, win);
+	LWS_QUIC_WRITE_TP_VARINT(0x06, win);
+	LWS_QUIC_WRITE_TP_VARINT(0x07, win);
+	LWS_QUIC_WRITE_TP_VARINT(0x08, nwsi->quic.qn->max_streams_bidi_local);
+	LWS_QUIC_WRITE_TP_VARINT(0x09, nwsi->quic.qn->max_streams_unidi_local);
+	LWS_QUIC_WRITE_TP_VARINT(0x20, 65535);
+	LWS_QUIC_WRITE_TP_VARINT(0x01, nwsi->a.vhost->quic_max_idle_ms);
+
+	LWS_QUIC_WRITE_TP_BUF(0x0F, nwsi->quic.qn->loc_cid.id, nwsi->quic.qn->loc_cid.len);
+	{
+		/*
+		 * RFC 9000 18.2: the token a Stateless Reset
+		 * for this CID ends with, so the client knows
+		 * one from us once we forgot the connection
+		 */
+		uint8_t srt[LWS_QUIC_SR_TOKEN_LEN];
+
+		/* the listener's, see the function */
+		if (lws_quic_stateless_reset_token(nwsi->a.vhost,
+				nwsi->quic.qn->loc_cid.id,
+				nwsi->quic.qn->loc_cid.len, srt))
+			goto tp_overflow;
+		LWS_QUIC_WRITE_TP_BUF(0x02, srt, sizeof(srt));
+	}
+	LWS_QUIC_WRITE_TP_BUF(0x00, nwsi->quic.qn->orig_dcid.id, nwsi->quic.qn->orig_dcid.len);
+	if (nwsi->quic.qn->retry_scid.len) {
+		LWS_QUIC_WRITE_TP_BUF(0x10, nwsi->quic.qn->retry_scid.id, nwsi->quic.qn->retry_scid.len);
+	}
+	if (nwsi->a.context->options & LWS_SERVER_OPTION_QUIC_LATEST_VERSION) {
+		/*
+		 * version_information (RFC 9368 3): the version we chose,
+		 * then the versions we have
+		 */
+		uint32_t chosen = nwsi->quic.qn->version;
+		uint8_t vi_buf[12];
+
+#if defined(LWS_WITH_SYS_FAULT_INJECTION)
+		/* name the version the client started in, not the chosen one */
+		if (lws_fi(&nwsi->fic, "quic_tp_chosen_original"))
+			chosen = nwsi->quic.qn->original_version;
+#endif
+		lws_ser_wu32be(vi_buf, chosen);
+		lws_ser_wu32be(vi_buf + 4, LWS_QUIC_VERSION_1);
+		lws_ser_wu32be(vi_buf + 8, LWS_QUIC_VERSION_2);
+		LWS_QUIC_WRITE_TP_BUF(0x11, vi_buf, 12);
+	}
+
+	if (nwsi->a.vhost->options & LWS_SERVER_OPTION_QUIC_PAD_CRYPTO) {
+		lwsl_notice("QUIC TX: Padding handshake crypto data to artificially hit anti-amplification limits\n");
+		/* Append a 3000-byte dummy transport parameter with reserved ID 0x31 */
+		if (lws_ptr_diff_size_t(tp_end, tp) < 3003) goto tp_overflow;
+		*tp++ = 0x31;
+		*tp++ = 0x4B; /* 2-byte varint for length 3000 (0x4BB8 = 0x4000 | 3000) */
+		*tp++ = 0xB8;
+		memset(tp, 0, 3000);
+		tp += 3000;
+	}
+
+	if (nwsi->a.vhost->quic_preferred_addresses) {
+		lwsl_notice("QUIC TX: Processing preferred_address config: '%s'\n", nwsi->a.vhost->quic_preferred_addresses);
+		const char *p = nwsi->a.vhost->quic_preferred_addresses;
+		lws_sockaddr46 sa4, sa6;
+		memset(&sa4, 0, sizeof(sa4));
+		memset(&sa6, 0, sizeof(sa6));
+		
+		while (p && *p) {
+			char chunk[128];
+			const char *comma = strchr(p, ',');
+			size_t clen = comma ? (size_t)(comma - p) : strlen(p);
+			if (clen >= sizeof(chunk)) clen = sizeof(chunk) - 1;
+			memcpy(chunk, p, clen);
+			chunk[clen] = '\0';
+			
+			char *colon = strrchr(chunk, ':');
+			const char *rb = strchr(chunk, ']');
+			int port = 443;
+			/*
+			 * "[v6]:port" has its port after the
+			 * bracket.  No brackets: an
+			 * "addr:port" has exactly one colon,
+			 * more than one is a bare IPv6
+			 * literal, which takes the default
+			 * port.
+			 */
+			if (colon && (rb ? colon > rb :
+				      strchr(chunk, ':') == colon)) {
+				port = atoi(colon + 1);
+				*colon = '\0';
+			}
+			
+			char *addr = chunk;
+			if (addr[0] == '[') {
+				addr++;
+				char *rb = strchr(addr, ']');
+				if (rb) *rb = '\0';
+			}
+			
+			lws_sockaddr46 sa;
+			memset(&sa, 0, sizeof(sa));
+			if (lws_sa46_parse_numeric_address(addr, &sa) == 0) {
+				if (sa.sa4.sin_family == AF_INET) {
+					sa4 = sa;
+					sa4.sa4.sin_port = htons((uint16_t)port);
+#if defined(LWS_WITH_IPV6)
+				} else {
+					sa6 = sa;
+					sa6.sa6.sin6_port = htons((uint16_t)port);
+#endif
+				}
+			}
+			p = comma ? comma + 1 : NULL;
+		}
+
+		/* We only send preferred_address if we have a valid address */
+#if defined(LWS_WITH_IPV6)
+		if (sa4.sa4.sin_family == AF_INET || sa6.sa6.sin6_family == AF_INET6) {
+#else
+		if (sa4.sa4.sin_family == AF_INET) {
+#endif
+			uint8_t pref_buf[128];
+			uint8_t *pb = pref_buf;
+			
+			/* IPv4 (4 bytes addr, 2 bytes port) */
+			if (sa4.sa4.sin_family == AF_INET) {
+				memcpy(pb, &sa4.sa4.sin_addr.s_addr, 4); pb += 4;
+				memcpy(pb, &sa4.sa4.sin_port, 2); pb += 2;
+			} else {
+				memset(pb, 0, 6); pb += 6;
+			}
+			
+			/* IPv6 (16 bytes addr, 2 bytes port) */
+#if defined(LWS_WITH_IPV6)
+			if (sa6.sa6.sin6_family == AF_INET6) {
+				memcpy(pb, sa6.sa6.sin6_addr.s6_addr, 16); pb += 16;
+				memcpy(pb, &sa6.sa6.sin6_port, 2); pb += 2;
+			} else {
+				memset(pb, 0, 18); pb += 18;
+			}
+#else
+			memset(pb, 0, 18); pb += 18;
+#endif
+			
+			/* CID Length (1 byte) */
+			*pb++ = 8; /* Generating an 8-byte CID */
+			/* CID Bytes */
+			if (lws_get_random(nwsi->a.context, pb, 8) != 8) goto tp_overflow;
+			/* Store so server can route migrated client packets addressed to it */
+			if (nwsi->quic.qn) {
+				nwsi->quic.qn->prefaddr_rem_cid.len = 8;
+				memcpy(nwsi->quic.qn->prefaddr_rem_cid.id, pb, 8);
+			}
+			/* Stateless Reset Token, for that CID */
+			if (lws_quic_stateless_reset_token(nwsi->a.vhost,
+					pb, 8, pb + 8))
+				goto tp_overflow;
+			pb += 8 + LWS_QUIC_SR_TOKEN_LEN;
+			
+			LWS_QUIC_WRITE_TP_BUF(0x0D, pref_buf, (size_t)(pb - pref_buf));
+			lwsl_notice("QUIC TX: Sent preferred_address TP (0x0D)\n");
+		}
+	}
+
+	n = lws_io_tls_quic_set_tp(nwsi, local_tp_buf,
+				   (size_t)(tp - local_tp_buf));
+	lws_free(local_tp_buf);
+
+	return n;
+
+tp_overflow:
+	lws_free(local_tp_buf);
+	lwsl_wsi_err(nwsi, "QUIC TX: tp buffer overflow");
+
+	return -1;
+#undef LWS_QUIC_WRITE_TP_VARINT
+#undef LWS_QUIC_WRITE_TP_BUF
+}
+#endif
+
 /*
  * sansIO rx for quic: one datagram, from peer, with its ECN bits.  It may
  * carry several coalesced packets; each is decrypted in place and its frames
@@ -3076,10 +3305,9 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 						      (size_t)orig_n, &sa46);
 			return LWS_HPI_RET_HANDLED;
 		}
-		if (((p[0] & 0x30) >> 4) != 0) {
-			// lwsl_wsi_notice(wsi, "QUIC RX: Unknown DCID and not Initial, dropping");
+		/* only an Initial, in its version's numbering, starts one */
+		if (lws_quic_lh_type(p) != LWS_QUIC_PT_INITIAL)
 			return LWS_HPI_RET_HANDLED;
-		}
 
 		uint32_t pkt_version = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 8) | p[4];
 
@@ -3151,7 +3379,9 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 			if (t_len == 0) {
 				uint8_t retry_pkt[1200];
 				uint8_t *rp = retry_pkt;
-				*rp++ = 0xf0; /* Long Header, Retry */
+				/* a Retry is in the version of the Initial it answers */
+				*rp++ = (uint8_t)(0xc0 | lws_quic_lh_type_bits(
+						pkt_version, LWS_QUIC_PT_RETRY));
 				memcpy(rp, &p[1], 4); rp += 4; /* Version */
 				*rp++ = scid.len;
 				if (scid.len) { memcpy(rp, scid.id, scid.len); rp += scid.len; }
@@ -3177,7 +3407,7 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 					}
 #endif
 					uint8_t tag[16];
-					if (!lws_quic_create_retry_tag(dcid.id, dcid.len, retry_pkt, (size_t)(rp - retry_pkt), tag)) {
+					if (!lws_quic_create_retry_tag(pkt_version, dcid.id, dcid.len, retry_pkt, (size_t)(rp - retry_pkt), tag)) {
 						memcpy(rp, tag, 16); rp += 16;
 						lwsl_wsi_notice(wsi, "QUIC RX: Forcing Retry, sending Retry packet!");
 						lws_quic_queue_reply(wsi, retry_pkt, (size_t)(rp - retry_pkt), &sa46);
@@ -3318,222 +3548,11 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 			return LWS_HPI_RET_HANDLED;
 		}
 
-		{
-			uint8_t *local_tp_buf = lws_malloc(4096, "quic tp scratch");
-			if (!local_tp_buf) {
-				/*
-				 * Q-10: nwsi is fully allocated and linked by
-				 * here (qn, loc_cid, etc.).  Match the tp_overflow
-				 * cleanup so OOM doesn't leak the nwsi + qn + its
-				 * fd / TLS session.  local_tp_buf is NULL, so
-				 * there's nothing to free.
-				 */
-				lwsl_wsi_err(wsi, "OOM allocating tp scratch buffer");
-				lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS,
-						   "tp scratch oom");
-				return LWS_HPI_RET_HANDLED;
-			}
-			uint8_t *tp = local_tp_buf;
-			uint8_t *tp_end = tp + 4096;
-			uint64_t win;
-
-#define LWS_QUIC_WRITE_TP_VARINT(_id, _val) \
-	do { \
-		int _vlen; \
-		if (lws_ptr_diff_size_t(tp_end, tp) < 2) goto tp_overflow; \
-		*tp++ = (_id); \
-		_vlen = (int)lws_quic_write_varint(tp + 1, lws_ptr_diff_size_t(tp_end, tp + 1), (_val)); \
-		if (!_vlen) goto tp_overflow; \
-		*tp++ = (uint8_t)_vlen; \
-		tp += _vlen; \
-	} while (0)
-
-#define LWS_QUIC_WRITE_TP_BUF(_id, _buf, _len) \
-	do { \
-		if (lws_ptr_diff_size_t(tp_end, tp) < (size_t)(2 + (_len))) goto tp_overflow; \
-		*tp++ = (_id); \
-		*tp++ = (uint8_t)(_len); \
-		memcpy(tp, (_buf), (_len)); \
-		tp += (_len); \
-	} while (0)
-
-			// lwsl_notice("QUIC CLIENT: Writing TP buffer! buf size %d", (int)(tp - local_tp_buf));
-			win = lws_quic_fi_window(nwsi, "quic_tp_window",
-					nwsi->quic.qn->rx_window_size);
-			LWS_QUIC_WRITE_TP_VARINT(0x04, win);
-			LWS_QUIC_WRITE_TP_VARINT(0x05, win);
-			LWS_QUIC_WRITE_TP_VARINT(0x06, win);
-			LWS_QUIC_WRITE_TP_VARINT(0x07, win);
-			LWS_QUIC_WRITE_TP_VARINT(0x08, nwsi->quic.qn->max_streams_bidi_local);
-			LWS_QUIC_WRITE_TP_VARINT(0x09, nwsi->quic.qn->max_streams_unidi_local);
-			LWS_QUIC_WRITE_TP_VARINT(0x20, 65535);
-			LWS_QUIC_WRITE_TP_VARINT(0x01, nwsi->a.vhost->quic_max_idle_ms);
-
-			LWS_QUIC_WRITE_TP_BUF(0x0F, nwsi->quic.qn->loc_cid.id, nwsi->quic.qn->loc_cid.len);
-			{
-				/*
-				 * RFC 9000 18.2: the token a Stateless Reset
-				 * for this CID ends with, so the client knows
-				 * one from us once we forgot the connection
-				 */
-				uint8_t srt[LWS_QUIC_SR_TOKEN_LEN];
-
-				/* the listener's, see the function */
-				if (lws_quic_stateless_reset_token(wsi->a.vhost,
-						nwsi->quic.qn->loc_cid.id,
-						nwsi->quic.qn->loc_cid.len, srt))
-					goto tp_overflow;
-				LWS_QUIC_WRITE_TP_BUF(0x02, srt, sizeof(srt));
-			}
-			LWS_QUIC_WRITE_TP_BUF(0x00, nwsi->quic.qn->orig_dcid.id, nwsi->quic.qn->orig_dcid.len);
-			if (nwsi->quic.qn->retry_scid.len) {
-				LWS_QUIC_WRITE_TP_BUF(0x10, nwsi->quic.qn->retry_scid.id, nwsi->quic.qn->retry_scid.len);
-			}
-                        if (wsi->a.context->options & LWS_SERVER_OPTION_QUIC_LATEST_VERSION) {
-                                uint8_t vi_buf[12];
-                                vi_buf[0] = (uint8_t)(nwsi->quic.qn->version >> 24);
-                                vi_buf[1] = (uint8_t)(nwsi->quic.qn->version >> 16);
-                                vi_buf[2] = (uint8_t)(nwsi->quic.qn->version >> 8);
-                                vi_buf[3] = (uint8_t)(nwsi->quic.qn->version);
-                                vi_buf[4] = (uint8_t)(LWS_QUIC_VERSION_1 >> 24);
-                                vi_buf[5] = (uint8_t)(LWS_QUIC_VERSION_1 >> 16);
-                                vi_buf[6] = (uint8_t)(LWS_QUIC_VERSION_1 >> 8);
-                                vi_buf[7] = (uint8_t)(LWS_QUIC_VERSION_1);
-                                vi_buf[8] = (uint8_t)(LWS_QUIC_VERSION_2 >> 24);
-                                vi_buf[9] = (uint8_t)(LWS_QUIC_VERSION_2 >> 16);
-                                vi_buf[10] = (uint8_t)(LWS_QUIC_VERSION_2 >> 8);
-                                vi_buf[11] = (uint8_t)(LWS_QUIC_VERSION_2);
-                                LWS_QUIC_WRITE_TP_BUF(0x11, vi_buf, 12);
-                        }
-
-			if (wsi->a.vhost->options & LWS_SERVER_OPTION_QUIC_PAD_CRYPTO) {
-				lwsl_notice("QUIC TX: Padding handshake crypto data to artificially hit anti-amplification limits\n");
-				/* Append a 3000-byte dummy transport parameter with reserved ID 0x31 */
-				if (lws_ptr_diff_size_t(tp_end, tp) < 3003) goto tp_overflow;
-				*tp++ = 0x31;
-				*tp++ = 0x4B; /* 2-byte varint for length 3000 (0x4BB8 = 0x4000 | 3000) */
-				*tp++ = 0xB8;
-				memset(tp, 0, 3000);
-				tp += 3000;
-			}
-
-                        if (wsi->a.vhost->quic_preferred_addresses) {
-                                lwsl_notice("QUIC TX: Processing preferred_address config: '%s'\n", wsi->a.vhost->quic_preferred_addresses);
-                                const char *p = wsi->a.vhost->quic_preferred_addresses;
-                                lws_sockaddr46 sa4, sa6;
-                                memset(&sa4, 0, sizeof(sa4));
-                                memset(&sa6, 0, sizeof(sa6));
-                                
-                                while (p && *p) {
-                                        char chunk[128];
-                                        const char *comma = strchr(p, ',');
-                                        size_t clen = comma ? (size_t)(comma - p) : strlen(p);
-                                        if (clen >= sizeof(chunk)) clen = sizeof(chunk) - 1;
-                                        memcpy(chunk, p, clen);
-                                        chunk[clen] = '\0';
-                                        
-                                        char *colon = strrchr(chunk, ':');
-                                        const char *rb = strchr(chunk, ']');
-                                        int port = 443;
-                                        /*
-                                         * "[v6]:port" has its port after the
-                                         * bracket.  No brackets: an
-                                         * "addr:port" has exactly one colon,
-                                         * more than one is a bare IPv6
-                                         * literal, which takes the default
-                                         * port.
-                                         */
-                                        if (colon && (rb ? colon > rb :
-                                                      strchr(chunk, ':') == colon)) {
-                                                port = atoi(colon + 1);
-                                                *colon = '\0';
-                                        }
-                                        
-                                        char *addr = chunk;
-                                        if (addr[0] == '[') {
-                                                addr++;
-                                                char *rb = strchr(addr, ']');
-                                                if (rb) *rb = '\0';
-                                        }
-                                        
-                                        lws_sockaddr46 sa;
-                                        memset(&sa, 0, sizeof(sa));
-                                        if (lws_sa46_parse_numeric_address(addr, &sa) == 0) {
-                                                if (sa.sa4.sin_family == AF_INET) {
-                                                        sa4 = sa;
-                                                        sa4.sa4.sin_port = htons((uint16_t)port);
-#if defined(LWS_WITH_IPV6)
-                                                } else {
-                                                        sa6 = sa;
-                                                        sa6.sa6.sin6_port = htons((uint16_t)port);
-#endif
-                                                }
-                                        }
-                                        p = comma ? comma + 1 : NULL;
-                                }
-
-                                /* We only send preferred_address if we have a valid address */
-#if defined(LWS_WITH_IPV6)
-                                if (sa4.sa4.sin_family == AF_INET || sa6.sa6.sin6_family == AF_INET6) {
-#else
-                                if (sa4.sa4.sin_family == AF_INET) {
-#endif
-                                        uint8_t pref_buf[128];
-                                        uint8_t *pb = pref_buf;
-                                        
-                                        /* IPv4 (4 bytes addr, 2 bytes port) */
-                                        if (sa4.sa4.sin_family == AF_INET) {
-                                                memcpy(pb, &sa4.sa4.sin_addr.s_addr, 4); pb += 4;
-                                                memcpy(pb, &sa4.sa4.sin_port, 2); pb += 2;
-                                        } else {
-                                                memset(pb, 0, 6); pb += 6;
-                                        }
-                                        
-                                        /* IPv6 (16 bytes addr, 2 bytes port) */
-#if defined(LWS_WITH_IPV6)
-                                        if (sa6.sa6.sin6_family == AF_INET6) {
-                                                memcpy(pb, sa6.sa6.sin6_addr.s6_addr, 16); pb += 16;
-                                                memcpy(pb, &sa6.sa6.sin6_port, 2); pb += 2;
-                                        } else {
-                                                memset(pb, 0, 18); pb += 18;
-                                        }
-#else
-                                        memset(pb, 0, 18); pb += 18;
-#endif
-                                        
-                                        /* CID Length (1 byte) */
-                                        *pb++ = 8; /* Generating an 8-byte CID */
-                                        /* CID Bytes */
-                                        if (lws_get_random(wsi->a.context, pb, 8) != 8) goto tp_overflow;
-                                        /* Store so server can route migrated client packets addressed to it */
-                                        if (nwsi->quic.qn) {
-                                                nwsi->quic.qn->prefaddr_rem_cid.len = 8;
-                                                memcpy(nwsi->quic.qn->prefaddr_rem_cid.id, pb, 8);
-                                        }
-                                        /* Stateless Reset Token, for that CID */
-                                        if (lws_quic_stateless_reset_token(wsi->a.vhost,
-                                                        pb, 8, pb + 8))
-                                                goto tp_overflow;
-                                        pb += 8 + LWS_QUIC_SR_TOKEN_LEN;
-                                        
-                                        LWS_QUIC_WRITE_TP_BUF(0x0D, pref_buf, (size_t)(pb - pref_buf));
-                                        lwsl_notice("QUIC TX: Sent preferred_address TP (0x0D)\n");
-                                }
-                        }
-
-			lws_io_tls_quic_set_tp(nwsi, local_tp_buf, (size_t)(tp - local_tp_buf));
-			lws_free(local_tp_buf);
-			goto tp_ok;
-tp_overflow:
-			lws_free(local_tp_buf);
-			lwsl_wsi_err(wsi, "QUIC TX: tp buffer overflow");
-			lws_close_free_wsi(nwsi, LWS_CLOSE_STATUS_NOSTATUS, "tp overflow");
-			return LWS_HPI_RET_HANDLED;
-tp_ok:
-			;
-#undef LWS_QUIC_WRITE_TP_VARINT
-#undef LWS_QUIC_WRITE_TP_BUF
-		}
+		/*
+		 * Our transport parameters go to TLS once the ClientHello
+		 * came, as the version they name depends on it, see
+		 * lws_tls_quic_rx_crypto()
+		 */
 
 		/* Link it to the UDP listening socket */
 		lws_mux_mark_immortal(nwsi);
@@ -3665,7 +3684,7 @@ tp_ok:
 			break;
 		}
 		if (p[0] & 0x80) {
-			uint8_t type = (uint8_t)((p[0] & 0x30) >> 4);
+			uint8_t v1_type;
 
 			if (lws_quic_long_hdr_cids(p, (size_t)n, &pdcid, &pscid)) {
 				lwsl_wsi_notice(wsi, "QUIC RX: truncated long header");
@@ -3688,17 +3707,7 @@ tp_ok:
 			 * says they mean (RFC 9369 3.2), as when its length
 			 * is parsed (lws_quic_get_pn_offset())
 			 */
-			int is_v2 = pkt_version == LWS_QUIC_VERSION_2;
-
-                        uint8_t v1_type = type;
-                        if (is_v2) {
-                                switch (type) {
-                                case 0: v1_type = LWS_QUIC_PT_RETRY; break;
-                                case 1: v1_type = LWS_QUIC_PT_INITIAL; break;
-                                case 2: v1_type = LWS_QUIC_PT_0RTT; break;
-                                case 3: v1_type = LWS_QUIC_PT_HANDSHAKE; break;
-                                }
-                        }
+			v1_type = lws_quic_lh_type(p);
 
                         if (v1_type == LWS_QUIC_PT_INITIAL) level = LWS_QUIC_LEVEL_INITIAL;
                         else if (v1_type == LWS_QUIC_PT_HANDSHAKE) level = LWS_QUIC_LEVEL_HANDSHAKE;
@@ -3712,11 +3721,13 @@ tp_ok:
 				 */
 				if (nwsi && nwsi->quic.qn && !nwsi->quic.qn->is_server &&
 				    !nwsi->quic.qn->peer_iscid_set &&
-				    !nwsi->quic.qn->retry_scid.len) {
+				    !nwsi->quic.qn->retry_scid.len &&
+				    /* in our Initial's version (RFC 9369 4.1) */
+				    pkt_version == nwsi->quic.qn->version) {
 					size_t tag_pos = (size_t)n - 16;
 					size_t tok_pos = 7u + pdcid.len + pscid.len;
 					if (n >= 16 && tag_pos >= tok_pos) {
-						if (!lws_quic_validate_retry_tag(nwsi->quic.qn, nwsi->quic.qn->rem_cid.id, nwsi->quic.qn->rem_cid.len, p, tag_pos, &p[tag_pos])) {
+						if (!lws_quic_validate_retry_tag(pkt_version, nwsi->quic.qn->rem_cid.id, nwsi->quic.qn->rem_cid.len, p, tag_pos, &p[tag_pos])) {
 							/*
 							 * Check the token fits before
 							 * committing anything: a
@@ -3781,7 +3792,28 @@ tp_ok:
 				break;
 			}
 			else {
-				lwsl_wsi_notice(wsi, "QUIC RX: Unsupported long header type %d", type);
+				lwsl_wsi_notice(wsi, "QUIC RX: Unsupported long header type %d", v1_type);
+				break;
+			}
+
+			/*
+			 * A connection's packets are in the version it is in
+			 * (RFC 9369 4.1), but for Initials, which may also
+			 * come in the version a compatible negotiation moves
+			 * it from (to a server) or to (to a client, vetted by
+			 * lws_quic_client_long_hdr_foreign()), and a client's
+			 * 0-RTT, which is in the version it started in
+			 */
+			if (pkt_version != nwsi->quic.qn->version &&
+			    !(level == LWS_QUIC_LEVEL_INITIAL &&
+			      (!nwsi->quic.qn->is_server ||
+			       pkt_version == nwsi->quic.qn->original_version)) &&
+			    !(level == LWS_QUIC_LEVEL_EARLY &&
+			      nwsi->quic.qn->is_server &&
+			      pkt_version == nwsi->quic.qn->original_version)) {
+				lwsl_wsi_info(wsi, "QUIC RX: level %d packet in "
+					      "version 0x%08x, dropping", level,
+					      (unsigned int)pkt_version);
 				break;
 			}
 		}
@@ -3879,7 +3911,10 @@ tp_ok:
 			continue;
 		}
 
-		struct lws_quic_keys *k = nwsi->quic.qn->keys[level];
+		/* an Initial's are its version's (RFC 9369 3.3) */
+		struct lws_quic_keys *k = level == LWS_QUIC_LEVEL_INITIAL ?
+				lws_quic_initial_rx_keys(nwsi, pkt_version) :
+				nwsi->quic.qn->keys[level];
 
 		if (!k || !k->el_hp_rx.len) {
 			lwsl_wsi_info(wsi, "QUIC RX: No valid keys for this packet level %d, skipping %zu bytes", level, packet_size);
@@ -4087,9 +4122,10 @@ tp_ok:
 				nwsi->quic.qn->rem_cid = pscid;
 			}
 			if (pkt_version != nwsi->quic.qn->version) {
-				nwsi->quic.qn->version = pkt_version;
-				lwsl_wsi_notice(wsi, "QUIC RX: server moved us "
-						     "to QUIC v2 (RFC 9368)");
+				if (lws_quic_set_version(nwsi, pkt_version))
+					break;
+				lwsl_wsi_info(wsi, "QUIC RX: server moved us "
+						   "to QUIC v2 (RFC 9368)");
 			}
 		}
 
@@ -5172,28 +5208,24 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		size_t header_len = 0;
 
 		if (level == LWS_QUIC_LEVEL_INITIAL || level == LWS_QUIC_LEVEL_HANDSHAKE || level == LWS_QUIC_LEVEL_EARLY) {
-			if (level == LWS_QUIC_LEVEL_INITIAL) {
-                                if (qn->version == LWS_QUIC_VERSION_2)
-                                        *p++ = 0xc0 | 0x10 | 0x01; /* v2 Initial */
-                                else
-                                        *p++ = 0xc0 | 0x00 | 0x01; /* v1 Initial */
-                        } else if (level == LWS_QUIC_LEVEL_EARLY) {
-                                if (qn->version == LWS_QUIC_VERSION_2)
-                                        *p++ = 0xc0 | 0x20 | 0x01; /* v2 0-RTT */
-                                else
-                                        *p++ = 0xc0 | 0x10 | 0x01; /* v1 0-RTT */
-                        } else {
-                                if (qn->version == LWS_QUIC_VERSION_2)
-                                        *p++ = 0xc0 | 0x30 | 0x01; /* v2 Handshake */
-                                else
-                                        *p++ = 0xc0 | 0x20 | 0x01; /* v1 Handshake */
-                        }
+			/*
+			 * The packet goes in the version its keys are of: the
+			 * one we are in, but for 0-RTT, which stays in the one
+			 * we started in (RFC 9369 4.1)
+			 */
+			uint32_t pv = qn->keys[level]->version;
+
+			*p++ = (uint8_t)(0xc0 | lws_quic_lh_type_bits(pv,
+				level == LWS_QUIC_LEVEL_INITIAL ? LWS_QUIC_PT_INITIAL :
+				level == LWS_QUIC_LEVEL_EARLY ? LWS_QUIC_PT_0RTT :
+								LWS_QUIC_PT_HANDSHAKE) |
+				0x01);
 
 			/* Version */
-			*p++ = (uint8_t)(qn->version >> 24);
-			*p++ = (uint8_t)(qn->version >> 16);
-			*p++ = (uint8_t)(qn->version >> 8);
-			*p++ = (uint8_t)(qn->version);
+			*p++ = (uint8_t)(pv >> 24);
+			*p++ = (uint8_t)(pv >> 16);
+			*p++ = (uint8_t)(pv >> 8);
+			*p++ = (uint8_t)(pv);
 			/* DCID */
 			*p++ = qn->rem_cid.len;
 			if (qn->rem_cid.len) { memcpy(p, qn->rem_cid.id, qn->rem_cid.len); p += qn->rem_cid.len; }
@@ -7881,6 +7913,8 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 #endif
 
 	lws_quic_rx_next_discard(qn);
+	lws_quic_keys_destroy(qn->keys_initial_other);
+	qn->keys_initial_other = NULL;
 
 	for (i = 0; i < LWS_QUIC_LEVEL_COUNT; i++) {
 		/* Free keys */

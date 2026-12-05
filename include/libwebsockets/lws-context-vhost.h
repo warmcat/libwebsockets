@@ -308,7 +308,9 @@
 	/**< CONTEXT: For testing. Trigger a QUIC early key update */
 
 #define LWS_SERVER_OPTION_QUIC_LATEST_VERSION                   (1ll << 50)
-        /**< (CTX) Force client to initiate QUIC connections using the latest supported version (e.g. v2) */
+        /**< (CTX) Offer QUIC v2 by compatible version negotiation (RFC 9368):
+	 * clients start in v1 and offer v2 in their transport parameters, and
+	 * servers move a connection whose client offers it to v2 (RFC 9369) */
 
 #define LWS_SERVER_OPTION_SNI_FALLBACK                          (1ll << 53)
 	/**< (VH) This vhost is the fallback for TLS connections arriving on

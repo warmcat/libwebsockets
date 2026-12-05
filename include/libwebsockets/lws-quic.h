@@ -214,10 +214,10 @@ lws_quic_initiate_key_update(struct lws *wsi);
  * tests, and fuzzing the server's Initial processing past its AEAD.  A
  * client's Initials after the server answered go to the server's SCID, but
  * are still protected with keys from that DCID: give it as odcid for those.
- * Only QUIC v1.
+ * The keys are those of the packet's version, QUIC v1 or v2 (RFC 9369).
  *
- * pkt must be a long header v1 Initial, the packet number length bits of
- * its first byte 0 (they are set here), and its Length field must already
+ * pkt must be a long header Initial of v1 or v2, the packet number length
+ * bits of its first byte 0 (they are set here), and its Length field must already
  * count the packet number, the payload and the 16-byte AEAD tag.  The
  * payload is encrypted in place, the tag appended, and the header protected.
  *
@@ -250,7 +250,8 @@ lws_quic_seal_client_initial(uint8_t *pkt, size_t len, size_t pn_offset,
  * What lws_quic_seal_client_initial() does to an Initial, for a packet of
  * any kind, long header or short, whose protection is made from a traffic
  * secret the caller has: tests holding the secrets of both ends of a
- * connection, and fuzzing past a handshake.
+ * connection, and fuzzing past a handshake.  The keys are made with QUIC
+ * v1's labels.
  *
  * pkt's first byte must have its fixed bit set and its packet number length
  * bits 0 (they are set here), and for a short header, its key phase bit

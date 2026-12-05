@@ -2104,7 +2104,7 @@ static const struct lws_switches builtins[] = {
 	{ "-6", "Force IPv6-only (disables IPv4)" },
 	{ "--cpd-bypass", "Bypass captive portal detect" },
 	{ "--quic-pad-crypto", "Pad QUIC Handshake Crypto for tests" },
-	{ "--quic-only-latest", "Force QUIC to use the latest supported version (e.g. v2)" },
+	{ "--quic-only-latest", "Offer QUIC v2, and move to it when offered" },
 	{ "--quic-force-retry", "Force QUIC to always send a Retry packet" },
 	{ "--0rtt", "Allow QUIC 0-RTT early data" },
 	{ "--quic-initial-cwnd", "Initial QUIC congestion window (cwnd) in bytes" },

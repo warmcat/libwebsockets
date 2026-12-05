@@ -68,6 +68,118 @@ lws_quic_parse_varint(const uint8_t *buf, size_t len, uint64_t *val)
 }
 
 /*
+ * A long header's packet type, as v1 numbers them (LWS_QUIC_PT_*): v2 numbers
+ * them one on (RFC 9369 3.2).  pkt must have its first 5 bytes.  Versions we
+ * don't know are taken as v1 numbers them.
+ */
+uint8_t
+lws_quic_lh_type(const uint8_t *pkt)
+{
+	uint8_t type = (uint8_t)((pkt[0] >> 4) & 3);
+
+	if (lws_ser_ru32be(pkt + 1) == LWS_QUIC_VERSION_2)
+		type = (uint8_t)((type + 3) & 3);
+
+	return type;
+}
+
+/* the type bits of a long header's first byte, for a packet type in version */
+uint8_t
+lws_quic_lh_type_bits(uint32_t version, uint8_t type)
+{
+	if (version == LWS_QUIC_VERSION_2)
+		type = (uint8_t)((type + 1) & 3);
+
+	return (uint8_t)(type << 4);
+}
+
+/*
+ * Does this ClientHello offer us version in its QUIC transport parameters'
+ * version_information (RFC 9368 3)?  msg is the whole handshake message,
+ * its 4-byte header first.  The ClientHello is the peer's: everything in it
+ * is bounded against what came, and anything that doesn't fit is no offer.
+ */
+int
+lws_quic_client_hello_offers(const uint8_t *msg, size_t len, uint32_t version)
+{
+	size_t pos = 4, end, ext_end, tp_end, c;
+	uint64_t id, vlen;
+	uint16_t et, el;
+
+	if (len < 4 || msg[0] != 1 /* client_hello */)
+		return 0;
+	end = 4 + (((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | msg[3]);
+	if (end > len)
+		return 0;
+
+	/* legacy_version and random */
+	pos += 2 + 32;
+	/* legacy_session_id <0..32> */
+	if (pos + 1 > end)
+		return 0;
+	pos += 1 + (size_t)msg[pos];
+	/* cipher_suites <2..2^16-2> */
+	if (pos + 2 > end)
+		return 0;
+	pos += 2 + (size_t)lws_ser_ru16be(msg + pos);
+	/* legacy_compression_methods <1..2^8-1> */
+	if (pos + 1 > end)
+		return 0;
+	pos += 1 + (size_t)msg[pos];
+	/* extensions <8..2^16-1> */
+	if (pos + 2 > end)
+		return 0;
+	ext_end = pos + 2 + (size_t)lws_ser_ru16be(msg + pos);
+	pos += 2;
+	if (ext_end > end)
+		return 0;
+
+	while (pos + 4 <= ext_end) {
+		et = lws_ser_ru16be(msg + pos);
+		el = lws_ser_ru16be(msg + pos + 2);
+		pos += 4;
+		if (el > ext_end - pos)
+			return 0;
+
+		if (et != 0x39 /* quic_transport_parameters */) {
+			pos += el;
+			continue;
+		}
+
+		tp_end = pos + el;
+		while (pos < tp_end) {
+			c = lws_quic_parse_varint(msg + pos, tp_end - pos, &id);
+			if (!c)
+				return 0;
+			pos += c;
+			c = lws_quic_parse_varint(msg + pos, tp_end - pos,
+						  &vlen);
+			if (!c || vlen > tp_end - pos - c)
+				return 0;
+			pos += c;
+
+			if (id == 0x11 /* version_information */) {
+				size_t o;
+
+				if (vlen < 4 || vlen % 4)
+					return 0;
+				/* past the Chosen Version, what it offers */
+				for (o = 4; o < vlen; o += 4)
+					if (lws_ser_ru32be(msg + pos + o) ==
+								version)
+						return 1;
+				return 0;
+			}
+			pos += (size_t)vlen;
+		}
+
+		return 0;
+	}
+
+	return 0;
+}
+
+/*
  * Calculates the exact offset of the Packet Number field and the payload length.
  * Returns the offset in bytes, or 0 if the packet is malformed/truncated.
  */
@@ -90,15 +202,7 @@ lws_quic_get_pn_offset(const uint8_t *buf, size_t len, size_t *payload_len, size
 	}
 
 	/* Long Header (Form = 1) */
-	type = (buf[0] & 0x30) >> 4;
-
-	uint32_t version = lws_ser_ru32be(buf + 1);
-	if (version == LWS_QUIC_VERSION_2) {
-		if (type == 1) type = 0;
-		else if (type == 0) type = 3;
-		else if (type == 2) type = 1;
-		else if (type == 3) type = 2;
-	}
+	type = lws_quic_lh_type(buf);
 
 	/* Skip Version (4 bytes) */
 	pos += 4;
@@ -114,7 +218,7 @@ lws_quic_get_pn_offset(const uint8_t *buf, size_t len, size_t *payload_len, size
 	if (pos + scid_len > len) return 0;
 	pos += scid_len;
 
-	if (type == 0) { /* Initial Packet */
+	if (type == LWS_QUIC_PT_INITIAL) {
 		consumed = lws_quic_parse_varint(&buf[pos], len - pos, &token_len);
 		if (!consumed) return 0;
 		pos += consumed;
@@ -2423,24 +2527,29 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 
 		switch (param_id) {
 		case 0x11: { /* version_information */
+			uint32_t chosen;
+
 			if (param_len < 4 || (param_len % 4) != 0) {
 				lwsl_wsi_err(wsi, "QUIC TP error: version_information bad length");
 				return -1;
 			}
-			if (qn->is_server && (wsi->a.context->options & LWS_SERVER_OPTION_QUIC_LATEST_VERSION)) {
-				size_t offset = 4;
-				while (offset < param_len) {
-					uint32_t av = ((uint32_t)buf[pos + offset] << 24) |
-						      ((uint32_t)buf[pos + offset + 1] << 16) |
-						      ((uint32_t)buf[pos + offset + 2] << 8) |
-						      ((uint32_t)buf[pos + offset + 3]);
-					if (av == LWS_QUIC_VERSION_2) {
-						qn->version = LWS_QUIC_VERSION_2;
-						lwsl_wsi_notice(wsi, "QUIC: Upgrading to QUIC v2 via Compatible Version Negotiation");
-						break;
-					}
-					offset += 4;
-				}
+			/*
+			 * RFC 9368 4: its Chosen Version is the version the
+			 * peer was in when it sent it: the client's first
+			 * Initial's, or the one the server chose, which we
+			 * moved to on its first Initial.  The handshake
+			 * authenticates it, so a version changed on the path
+			 * shows here.  (A server chose before the ClientHello
+			 * reached TLS, see lws_tls_quic_rx_crypto().)
+			 */
+			chosen = lws_ser_ru32be(&buf[pos]);
+			if (chosen != (qn->is_server ? qn->original_version :
+						       qn->version)) {
+				lwsl_wsi_err(wsi, "QUIC TP error: chosen version "
+					     "0x%08x is not ours, 0x%08x",
+					     (unsigned int)chosen,
+					     (unsigned int)qn->version);
+				return LWS_QUIC_TP_ERR_VERSION;
 			}
 			break;
 		}

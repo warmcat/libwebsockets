@@ -31,8 +31,11 @@
  *     "ku" secret of A.5, and the header with the hp key of the secret
  *     itself, as RFC 9001 6.1 has it
  *
- *  7: what isn't a client v1 Initial it can protect is refused, and what
+ *  7: what isn't a client Initial it can protect is refused, and what
  *     lws_quic_seal_packet() can't protect with the secret it is given
+ *
+ *  8: the same Initial in QUIC v2 is protected with the keys of RFC 9369
+ *     Appendix A.1, made with v2's salt and labels
  */
 
 #include <libwebsockets.h>
@@ -55,6 +58,19 @@ static const uint8_t dcid[] = { 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 }
 	hp[] = {
 		0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10,
 		0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed, 0xd2
+	},
+	/* RFC 9369 A.1: the client's Initial keys in v2, from the same DCID */
+	key_v2[] = {
+		0x8b, 0x1a, 0x0b, 0xc1, 0x21, 0x28, 0x42, 0x90,
+		0xa2, 0x9e, 0x09, 0x71, 0xb5, 0xcd, 0x04, 0x5d
+	},
+	iv_v2[] = {
+		0x91, 0xf7, 0x3e, 0x23, 0x51, 0xd8, 0xfa, 0x91,
+		0x66, 0x0e, 0x90, 0x9f
+	},
+	hp_v2[] = {
+		0x45, 0xb9, 0x5e, 0x15, 0x23, 0x5d, 0x6f, 0x45,
+		0xa6, 0xb1, 0x9c, 0xbc, 0xb0, 0x29, 0x4b, 0xa9
 	};
 
 /*
@@ -143,12 +159,15 @@ check_keys(void)
 	return 0;
 }
 
-/* take the header protection off, and open the payload to plain's */
+/*
+ * take the header protection off with hpk, and open the payload to plain's
+ * with k and i
+ */
 static int
-open_pkt(void)
+open_pkt_with(const uint8_t *k, const uint8_t *i, const uint8_t *hpk)
 {
-	struct lws_gencrypto_keyelem el_hp = { (uint8_t *)hp, sizeof(hp) },
-				     el_key = { (uint8_t *)key, sizeof(key) };
+	struct lws_gencrypto_keyelem el_hp = { (uint8_t *)hpk, 16 },
+				     el_key = { (uint8_t *)k, 16 };
 	uint8_t mask[16], nonce[12], tag[16];
 	struct lws_genaes_ctx ctx;
 	size_t ivl = sizeof(nonce);
@@ -167,13 +186,14 @@ open_pkt(void)
 	for (n = 0; n < PN_LEN; n++)
 		pkt[PN_OFFSET + n] ^= mask[1 + n];
 
-	if (pkt[0] != 0xc3 || memcmp(pkt + 1, plain + 1, sizeof(hdr) - 1)) {
+	if (pkt[0] != (plain[0] | 3) ||
+	    memcmp(pkt + 1, plain + 1, sizeof(hdr) - 1)) {
 		lwsl_err("%s: header did not unprotect\n", __func__);
 		return 1;
 	}
 
 	/* the nonce is the iv xor the packet number, 2 */
-	memcpy(nonce, iv, sizeof(nonce));
+	memcpy(nonce, i, sizeof(nonce));
 	nonce[11] ^= 2;
 	memcpy(tag, &pkt[PKT_LEN], sizeof(tag));
 
@@ -198,6 +218,12 @@ open_pkt(void)
 	}
 
 	return 0;
+}
+
+static int
+open_pkt(void)
+{
+	return open_pkt_with(key, iv, hp);
 }
 
 /*
@@ -353,6 +379,11 @@ main(int argc, const char **argv)
 	e |= lws_quic_seal_client_initial(pkt, PKT_LEN, PN_OFFSET, PN_LEN, 2,
 					  NULL, 0) != -1;
 	make_plain();
+	/* in v2, the v1 Initial's type bits are a Retry's */
+	pkt[1] = 0x6b; pkt[2] = 0x33; pkt[3] = 0x43; pkt[4] = 0xcf;
+	e |= lws_quic_seal_client_initial(pkt, PKT_LEN, PN_OFFSET, PN_LEN, 2,
+					  NULL, 0) != -1;
+	make_plain();
 	pkt[0] = 0xe0; /* a Handshake packet */
 	e |= lws_quic_seal_client_initial(pkt, PKT_LEN, PN_OFFSET, PN_LEN, 2,
 					  NULL, 0) != -1;
@@ -413,6 +444,19 @@ main(int argc, const char **argv)
 		return 1;
 	}
 	lwsl_user("case 7: refusals: PASS\n");
+
+	/* 8: the RFC's Initial, in v2, whose Initial type bits are 01 */
+	make_plain();
+	plain[0] = 0xd0;
+	plain[1] = 0x6b; plain[2] = 0x33; plain[3] = 0x43; plain[4] = 0xcf;
+	memcpy(pkt, plain, sizeof(plain));
+	n = lws_quic_seal_client_initial(pkt, PKT_LEN, PN_OFFSET, PN_LEN, 2,
+					 NULL, 0);
+	if (n != (int)PKT_LEN + 16 || open_pkt_with(key_v2, iv_v2, hp_v2)) {
+		lwsl_err("case 8: FAIL\n");
+		return 1;
+	}
+	lwsl_user("case 8: a v2 Initial, under RFC 9369 A.1's keys: PASS\n");
 
 	lwsl_user("Completed: PASS\n");
 
