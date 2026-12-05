@@ -1251,6 +1251,7 @@ lws_genaes_run_gcm_hex_case(const struct lws_genaes_gcm_hex_case *tc)
 	uint8_t key[64], iv[2048], aad[2048], pt[2048], ct[2048], tag[64],
 		res[2048], out_tag[64];
 	size_t key_len, iv_len, aad_len, pt_len, ct_len, tag_len, iv_off;
+	int n;
 
 	key_len = lws_genaes_hex_to_buf(tc->key_hex, key, sizeof(key));
 	iv_len = lws_genaes_hex_to_buf(tc->iv_hex, iv, sizeof(iv));
@@ -1315,6 +1316,40 @@ lws_genaes_run_gcm_hex_case(const struct lws_genaes_gcm_hex_case *tc)
 	if (pt_len && lws_timingsafe_bcmp(pt, res, (unsigned int)pt_len)) {
 		lwsl_err("%s: %s dec mismatch\n", __func__, tc->name);
 		return -1;
+	}
+
+	/*
+	 * The same, with the tag the peer sent forged: it must be refused,
+	 * by the data call or by destroy, whether there is data or only the
+	 * aad (GMAC), and whether destroy is given somewhere for a tag or not.
+	 */
+
+	tag[0] ^= 1;
+	for (n = 0; n < 2; n++) {
+		int r;
+
+		if (lws_genaes_create(&ctx, LWS_GAESO_DEC, LWS_GAESM_GCM, &e,
+				      0, NULL)) {
+			lwsl_err("%s: %s forged create failed\n", __func__,
+				 tc->name);
+			return -1;
+		}
+
+		iv_off = iv_len;
+		r = lws_genaes_crypt(&ctx, aad, aad_len, NULL, iv, tag, &iv_off,
+				     (int)tag_len);
+		if (!r && ct_len)
+			r = lws_genaes_crypt(&ctx, ct, ct_len, res, NULL, NULL,
+					     NULL, 0);
+		if (lws_genaes_destroy(&ctx, n ? NULL : out_tag,
+				       n ? 0 : tag_len))
+			r = 1;
+		if (!r) {
+			lwsl_err("%s: %s forged tag accepted (destroy given "
+				 "%s)\n", __func__, tc->name,
+				 n ? "no tag buffer" : "a tag buffer");
+			return -1;
+		}
 	}
 
 	return 0;

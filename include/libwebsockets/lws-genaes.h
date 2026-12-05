@@ -173,6 +173,12 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
  *
  * For GCM only, up to tlen bytes of tag buffer will be set on exit.
  *
+ * For a GCM decrypt, this is where it is authenticated: it returns nonzero
+ * unless the tag the peer sent, given to the first lws_genaes_crypt(), is the
+ * one for the aad and ciphertext.  That is so whether \p tag is given or NULL,
+ * and \p tag is never taken as the tag to check.  Until this returned 0, the
+ * plaintext must not be used.
+ *
  * For compatibility, a CBC encrypt with LWS_GAESP_WITH_PADDING that was not
  * finished with lws_genaes_final() has its final 16-byte block written to
  * \p tag here, if \p tlen is at least 16.  New code should use

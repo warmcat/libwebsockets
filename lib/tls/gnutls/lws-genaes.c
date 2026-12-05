@@ -360,27 +360,41 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen)
 {
 	int ret = 0;
 	if (ctx->ctx) {
-		if (tag && tlen && ctx->mode == LWS_GAESM_GCM) {
-			/*
-			 * tag is an out buffer in both directions: it receives
-			 * the tag we computed.  On decrypt we then compare it
-			 * with the expected tag lws_genaes_crypt() was handed
-			 */
-
+		if (ctx->mode == LWS_GAESM_GCM && ctx->op == LWS_GAESO_ENC &&
+		    tag && tlen) {
+			/* the tag we made, for the caller to send */
 			if (gnutls_cipher_tag(ctx->ctx, tag, tlen))
 				ret = -1;
-			else if (ctx->op != LWS_GAESO_ENC) {
-				if ((size_t)ctx->taglen != tlen) {
-					lwsl_err("%s: no expected GCM tag\n",
-						 __func__);
-					ret = -1;
-				} else if (lws_timingsafe_bcmp(ctx->tag, tag,
-							(uint32_t)tlen)) {
-					lwsl_err("%s: GCM tag mismatch\n",
-						 __func__);
-					ret = -1;
-				}
-			}
+		} else if (ctx->mode == LWS_GAESM_GCM &&
+			   ctx->op != LWS_GAESO_ENC) {
+			uint8_t calc[sizeof(ctx->tag)];
+
+			/*
+			 * The decrypt is only authenticated here, by comparing
+			 * the tag we compute with the one the peer sent, that
+			 * lws_genaes_crypt() was handed: whether or not the
+			 * caller gave somewhere for a tag.  If it did, and the
+			 * tag is the same length, it gets ours, only if the
+			 * peer's matched.
+			 */
+
+			if (ctx->taglen < 4 ||
+			    (size_t)ctx->taglen > sizeof(calc) ||
+			    (tag && tlen && tlen != (size_t)ctx->taglen)) {
+				lwsl_err("%s: no expected GCM tag\n",
+					 __func__);
+				ret = -1;
+			} else if (gnutls_cipher_tag(ctx->ctx, calc,
+						     (size_t)ctx->taglen))
+				ret = -1;
+			else if (lws_timingsafe_bcmp(ctx->tag, calc,
+						     (uint32_t)ctx->taglen)) {
+				lwsl_info("%s: GCM tag mismatch\n", __func__);
+				ret = -1;
+			} else if (tag && tlen)
+				memcpy(tag, calc, tlen);
+
+			lws_explicit_bzero(calc, sizeof(calc));
 		}
 
 		/* this may still need the cipher, for a padded encrypt */
