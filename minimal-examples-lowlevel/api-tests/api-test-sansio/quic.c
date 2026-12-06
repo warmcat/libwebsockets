@@ -1871,11 +1871,16 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 	info.port	= CONTEXT_PORT_NO_LISTEN;
 	/*
 	 * The vhosts offer no content codings, so a build with stream
-	 * compression answers the same bytes as one without
+	 * compression answers the same bytes as one without.
+	 *
+	 * The client takes the server's self-signed cert, so nothing needs the
+	 * OS CAs: a context is made for every case, and on some systems
+	 * loading their trust store takes seconds each time
 	 */
 	info.options	= LWS_SERVER_OPTION_EXPLICIT_VHOSTS |
 			  LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
 			  LWS_SERVER_OPTION_NO_HTTP_STREAM_COMPRESSION |
+			  LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS |
 			  spec->cx_options;
 	info.io_ops	= &qt_io_ops;
 	info.timeout_secs = spec->timeout_secs;
