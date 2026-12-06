@@ -433,8 +433,13 @@ lws_service_adjust_timeout(struct lws_context *context, int timeout_ms, int tsi)
 #if defined(LWS_WITH_SYS_SMD)
 	if (!tsi && lws_smd_message_pending(context)) {
 		lws_smd_msg_distribute(context);
-		if (lws_smd_message_pending(context))
-			return 0;
+		/*
+		 * The participants' callbacks may have scheduled something,
+		 * eg, a sul due before the wait the caller worked out without
+		 * it, and the poll loops worked theirs out before calling us.
+		 * Go round once more without waiting, so they see it.
+		 */
+		return 0;
 	}
 #endif
 
