@@ -1849,7 +1849,7 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 	struct lws_context_creation_info info;
 	struct lws_client_connect_info ci;
 	const char *cs = spec->name;
-	int e = 1, cfd = -1;
+	int e = 1, cfd;
 	lws_fi_t fi;
 
 	qt_reset();
@@ -1971,9 +1971,8 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 	ci.disable_h3_fallback	= 1;
 	ci.transport		= &qt_tops;
 	ci.transport_opaque	= &q.cli;
-	ci.transport_fd		= cfd;
 	/* the fd is the connection's from here, and closed with it */
-	cfd = -1;
+	ci.transport_fd		= cfd;
 	/*
 	 * Its connection is on the wsi it starts on, until quic moves it: we
 	 * know it from here, since the taps tell nothing of a client never
@@ -2028,8 +2027,6 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 	    qtr_end(&q.cli, cs, record_dir, check_dir);
 
 bail:
-	if (cfd >= 0)
-		close(cfd);
 	lws_context_destroy(q.cx);
 	q.cx = NULL;
 	qt_reset();
