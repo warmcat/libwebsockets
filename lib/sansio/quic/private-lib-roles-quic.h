@@ -564,6 +564,16 @@ struct lws_quic_tx_pkt {
 	uint8_t		to_probe_path;
 	uint8_t		has_ack;	/* it carries an ACK for level's space */
 	uint8_t		has_close;	/* our CONNECTION_CLOSE */
+	uint8_t		eliciting;	/* it has an ack-eliciting frame */
+	/*
+	 * Asked of lws_quic_packet_tx(): the bytes of the datagram before this
+	 * packet, the size it pads the packet out to, if it is short of it,
+	 * to build it only at tp->level, and to build one of only padding
+	 */
+	size_t		dgram_used;
+	size_t		pad_to;
+	uint8_t		one_level;
+	uint8_t		pad_only;
 	uint8_t		ack_skipped;	/* an ACK we owe waits for the next */
 };
 
@@ -728,6 +738,9 @@ struct lws_quic_netconn {
 
 	/* this tx pass (IO's, README.sans-io-split.md "Sending is a pull") */
 	struct lws_quic_tx_pkt	tx_pkt;	/* the one IO is sending */
+	/* the packet coalesced after it in the datagram, if tx_co */
+	struct lws_quic_tx_pkt	tx_pkt_co;
+	uint8_t			tx_co:1;
 	int			tx_level; /* the level we got to this pass */
 	uint8_t			tx_in_pass:1; /* a listener's pass reached us */
 	uint8_t			tx_held:1; /* our limits held what we have */

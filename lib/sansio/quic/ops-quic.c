@@ -5321,7 +5321,8 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		max = LWS_QUIC_MAX_DGRAM;
 	memset(buf, 0, max);
 
-	for (level = tp->level; level < LWS_QUIC_LEVEL_COUNT; level++) {
+	for (level = tp->level; level < (tp->one_level ? tp->level + 1 :
+						 LWS_QUIC_LEVEL_COUNT); level++) {
 		if (!qn->keys[level]) {
 			continue;
 		}
@@ -5363,7 +5364,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			ack_due = 0;
 #endif
 
-		if (!qn->pending_tx[level].count && !ack_due) {
+		if (!qn->pending_tx[level].count && !ack_due && !tp->pad_only) {
 			continue;
 		}
 
@@ -5392,12 +5393,15 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		/* Enforce RFC 9000 Anti-Amplification Limit (Section 8.1) for servers */
 		if (qn->is_server && !qn->address_validated) {
 			uint64_t allowance = 3 * qn->bytes_received;
-			if (qn->bytes_sent >= allowance) {
+			/* the packets before it in the datagram count */
+			uint64_t sent = qn->bytes_sent + tp->dgram_used;
+
+			if (sent >= allowance) {
 				lwsl_notice("QUIC TX: Anti-Amplification limit reached! Sent: %llu, Recv: %llu. Blocking send.\n",
-					    (unsigned long long)qn->bytes_sent, (unsigned long long)qn->bytes_received);
+					    (unsigned long long)sent, (unsigned long long)qn->bytes_received);
 				return LWS_TX_WAIT;
 			}
-			uint64_t remaining = allowance - qn->bytes_sent;
+			uint64_t remaining = allowance - sent;
 			if (dgram_cap > remaining)
 				dgram_cap = (size_t)remaining;
 
@@ -5430,10 +5434,11 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			}
 		}
 
-		if (cc_held && !ack_due)
+		/* padding is not ack-eliciting: no window holds it */
+		if (cc_held && !ack_due && !tp->pad_only)
 			return LWS_TX_WAIT;
 
-		int ack_only = cc_held;
+		int ack_only = cc_held || tp->pad_only;
 
 		/* AEAD Confidentiality Limits Check (RFC 9001 Section 6.6) */
 		uint64_t update_limit = (1ULL << 20);
@@ -5592,7 +5597,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		 */
 		uint64_t probe_budget = 0;
 		int to_probe_path = 0, has_path_challenge = 0, has_crypto = 0;
-		int has_close = 0;
+		int has_close = 0, eliciting = 0;
 
 		if (level == LWS_QUIC_LEVEL_APP && qn->is_server) {
 			if (!ack_only && qn->probing_sa46_valid &&
@@ -5896,6 +5901,9 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			size_t frame_header_max_len = LWS_QUIC_FRAME_HDR_MAX;
 			size_t max_udp_payload = mtu > 48 ? mtu - 48 : 1200;
 			if (max_udp_payload > 1200 && !qn->handshake_done) max_udp_payload = 1200; /* RFC 9000 Section 14.1 */
+			/* the packets before it in the datagram take their part */
+			max_udp_payload = max_udp_payload > tp->dgram_used ?
+					max_udp_payload - tp->dgram_used : 0;
 			if (max_udp_payload > dgram_cap) max_udp_payload = dgram_cap;
 
 			if ((size_t)(p - buf) + frame_header_max_len + LWS_QUIC_FIT_SLACK >= max_udp_payload)
@@ -5936,6 +5944,8 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			if (type == LWS_QUIC_FT_CONNECTION_CLOSE ||
 			    type == LWS_QUIC_FT_CONNECTION_CLOSE_APP)
 				has_close = 1;
+			else if (type != LWS_QUIC_FT_PADDING)
+				eliciting = 1; /* RFC 9002 2 */
 			*p++ = type;
 
 			/* Serialize frame-specific headers */
@@ -6108,7 +6118,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 #endif
 
 		size_t payload_len = (size_t)(p - (buf + header_len));
-		if (payload_len == 0 && !has_ack)
+		if (payload_len == 0 && !has_ack && !tp->pad_only)
 			continue;
 
 		/* Ensure payload is at least 4 bytes for header protection sampling (RFC 9000 Section 5.4.2) */
@@ -6118,13 +6128,26 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			payload_len = 4;
 		}
 
-		/* pad out to 1200 minimum total tx length for client initial */
-		if (level == LWS_QUIC_LEVEL_INITIAL && !qn->is_server) {
-			size_t target_payload_len = 1200 - header_len - 16;
+		/*
+		 * Pad it out: a client's Initial to 1200 minimum total tx
+		 * length, and what the caller asks, eg, for the datagram a
+		 * server's ack-eliciting Initial is in (RFC 9000 14.1)
+		 */
+		size_t pad_to = level == LWS_QUIC_LEVEL_INITIAL &&
+				!qn->is_server ? 1200 : tp->pad_to;
 
-			/* never past the buffer IO handed us (small serv_buf) */
+		if (pad_to > header_len + 16 + payload_len) {
+			size_t target_payload_len = pad_to - header_len - 16;
+
+			/*
+			 * never past the buffer IO handed us (small serv_buf),
+			 * nor what the server may send an unvalidated address
+			 */
 			if (target_payload_len > max - header_len - 16)
 				target_payload_len = max - header_len - 16;
+			if (dgram_cap > header_len + 16 &&
+			    target_payload_len > dgram_cap - header_len - 16)
+				target_payload_len = dgram_cap - header_len - 16;
 			if (payload_len < target_payload_len) {
 				memset(p, LWS_QUIC_FT_PADDING, target_payload_len - payload_len);
 				p += (target_payload_len - payload_len);
@@ -6324,6 +6347,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		tp->to_probe_path = (uint8_t)to_probe_path;
 		tp->has_ack = (uint8_t)has_ack;
 		tp->has_close = (uint8_t)has_close;
+		tp->eliciting = (uint8_t)eliciting;
 
 		return (int)send_len;
 	}
@@ -6515,11 +6539,78 @@ lws_quic_packet_sent(struct lws *wsi, const struct lws_quic_tx_pkt *tp, int n)
 	return 0;
 }
 
+/* what we must do with a packet we put in the datagram */
+static void
+lws_quic_conn_tx_took(struct lws_quic_netconn *qn,
+		      const struct lws_quic_tx_pkt *tp, const uint8_t *pkt)
+{
+	if (!tp->has_close)
+		return;
+
+	qn->close_sent = 1;
+#if defined(LWS_WITH_SERVER)
+	if (qn->is_server)
+		lws_quic_close_pkts_keep(qn, pkt, tp->len);
+#else
+	(void)pkt;
+#endif
+}
+
 /*
- * One connection's next packet this tx pass (README.sans-io-split.md, "A
- * content source's tx"): one per encryption level per pass, Initial >
- * Handshake > Application, into IO's buffer sized to the path MTU.  first
- * starts the connection's pass.
+ * A server's datagram with an ack-eliciting Initial in it must be 1200 bytes
+ * at least (RFC 9000 14.1).  The Handshake packet that comes next goes in it
+ * too (12.2), padded to make it up, or if there is none to go, an Initial of
+ * padding.  Either way the Initial counts against what we may send the
+ * client's address before it is validated (8.1) by no more than it must.
+ * Returns the datagram's length.
+ */
+static int
+lws_quic_conn_tx_coalesce(struct lws *nwsi, uint8_t *buf, size_t max, int n)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	static const int levels[] = { LWS_QUIC_LEVEL_HANDSHAKE,
+				      LWS_QUIC_LEVEL_INITIAL };
+	struct lws_quic_tx_pkt *co = &qn->tx_pkt_co;
+	size_t i;
+	int m;
+
+	if (!qn->is_server || qn->tx_pkt.level != LWS_QUIC_LEVEL_INITIAL ||
+	    !qn->tx_pkt.eliciting || n >= 1200 || (size_t)n >= max)
+		return n;
+
+	for (i = 0; i < LWS_ARRAY_SIZE(levels); i++) {
+		memset(co, 0, sizeof(*co));
+		co->level	= levels[i];
+		co->one_level	= 1;
+		/* with no Handshake packet to go, an Initial of padding */
+		co->pad_only	= levels[i] == LWS_QUIC_LEVEL_INITIAL;
+		co->dgram_used	= (size_t)n;
+		co->pad_to	= 1200 - (size_t)n;
+
+		m = lws_quic_packet_tx(nwsi, buf + n, max - (size_t)n, co);
+		if (m > 0) {
+			/* both go to the same place, the connection's path */
+			lws_quic_conn_tx_took(qn, co, buf + n);
+			qn->tx_co = 1;
+
+			return n + m;
+		}
+		if (m == LWS_TX_FAIL)
+			break;
+	}
+
+	lwsl_wsi_notice(nwsi, "QUIC TX: Initial could not be padded");
+
+	return n;
+}
+
+/*
+ * One connection's next datagram this tx pass (README.sans-io-split.md, "A
+ * content source's tx"): one packet per encryption level per pass, Initial >
+ * Handshake > Application, into IO's buffer sized to the path MTU, but for
+ * a server's Initial, which takes the Handshake packet after it into its
+ * datagram (lws_quic_conn_tx_coalesce()).  first starts the connection's
+ * pass.
  */
 static int
 lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
@@ -6546,7 +6637,9 @@ lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
 	    qn->tx_level >= LWS_QUIC_LEVEL_COUNT)
 		return 0;
 
+	memset(&qn->tx_pkt, 0, sizeof(qn->tx_pkt));
 	qn->tx_pkt.level = qn->tx_level;
+	qn->tx_co = 0;
 	n = lws_quic_packet_tx(nwsi, buf, max, &qn->tx_pkt);
 	switch (n) {
 	case 0:
@@ -6562,43 +6655,53 @@ lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
 	default:
 		if (qn->tx_pkt.has_dest)
 			*dest = qn->tx_pkt.dest;
-		if (qn->tx_pkt.has_close) {
-			qn->close_sent = 1;
-#if defined(LWS_WITH_SERVER)
-			if (qn->is_server)
-				lws_quic_close_pkts_keep(qn, buf, (size_t)n);
-#endif
-		}
+		lws_quic_conn_tx_took(qn, &qn->tx_pkt, buf);
+		n = lws_quic_conn_tx_coalesce(nwsi, buf, max, n);
 		break;
 	}
 
 	return n;
 }
 
-/* how IO's send of the connection's packet went: 1 = the transport is full */
+/*
+ * How IO's send of the connection's datagram went: 1 = the transport is full.
+ * Each packet in it is accounted for, or put back if it did not go, the last
+ * first.
+ */
 static int
 lws_quic_conn_tx_sent(struct lws *nwsi, int n)
 {
 	struct lws_quic_netconn *qn = nwsi->quic.qn;
-	int m = lws_quic_packet_sent(nwsi, &qn->tx_pkt, n);
+	const struct lws_quic_tx_pkt *last = &qn->tx_pkt;
+	int m, m1 = 0;
 
-	if (m < 0) {
+	if (qn->tx_co) {
+		qn->tx_co = 0;
+		last = &qn->tx_pkt_co;
+		m1 = lws_quic_packet_sent(nwsi, &qn->tx_pkt_co,
+					  n < 0 ? n : (int)qn->tx_pkt_co.len);
+		if (n >= 0)
+			n = (int)qn->tx_pkt.len;
+	}
+	m = lws_quic_packet_sent(nwsi, &qn->tx_pkt, n);
+
+	if (m < 0 || m1 < 0) {
 		qn->tx_failed = 1;
 		return 0;
 	}
-	if (m > 0) {
+	if (m > 0 || m1 > 0) {
 		qn->tx_full = 1;
 		return 1;
 	}
 
-	if (qn->tx_pkt.has_close && qn->close_when_sent) {
+	if ((qn->tx_pkt.has_close || last->has_close) && qn->close_when_sent) {
 		/* closing after an error: our CONNECTION_CLOSE went */
 		qn->close_when_sent = 0;
 		lws_set_timeout(nwsi, PENDING_TIMEOUT_KILLED_BY_SSL_INFO,
 				LWS_TO_KILL_ASYNC);
 	}
 
-	qn->tx_level = qn->tx_pkt.level + 1;
+	qn->tx_level = last->level + 1;
 
 	return 0;
 }
