@@ -226,7 +226,9 @@ lws_fi_deserialize(lws_fi_ctx_t *fic, const char *sers);
  * The bytes are predictable, and are handed to everything that draws random
  * from lws, including key generation: never use it outside a test.  A
  * warning is logged when it is set.  The tls library's own random source,
- * used inside its handshakes, is not affected.
+ * used inside its handshakes, is not affected, nor is the peer limits hash
+ * key, which nothing outside sees: what is drawn after it is the same whether
+ * peer limits is built or not.
  *
  * Set it before any other thread services the context.  To have it from
  * the start of context creation, add the fault "random_prng" to the

@@ -149,7 +149,10 @@ The stream is separate from the one the fault decisions use, so turning
 other faults on or off does not change the random bytes.  The bytes are
 predictable, and key generation draws from `lws_get_random()` too, so a
 warning is logged when it is set and it must never be used outside a test.
-The tls library's own random, used inside its handshakes, is unaffected.
+The tls library's own random, used inside its handshakes, is unaffected,
+and so is the key of the peer limits hash, which nothing outside sees: it
+stays out of the stream so that what is drawn after it is the same whether
+peer limits is built or not.
 
 ## Addings Fault Injection Rules to `lws_fi_ctx_t`
 
