@@ -120,33 +120,39 @@ static int
 lws_gnutls_priority_init(gnutls_priority_t *pr, const char *cipher_list,
 			 long options_clear, const char *who)
 {
+	static const char floor[] = ":-VERS-SSL3.0:-VERS-TLS1.0:-VERS-TLS1.1";
 	unsigned long long oc = (unsigned long long)options_clear;
 	const char *err = NULL;
-	char prio[512];
+	size_t len;
+	char *prio;
 	int n;
 
-	n = lws_snprintf(prio, sizeof(prio), "%s:-VERS-SSL3.0%s%s",
-			 cipher_list ? cipher_list : "NORMAL",
-			 (oc & (unsigned long long)SSL_OP_NO_TLSv1) ? "" :
-							":-VERS-TLS1.0",
-			 (oc & (unsigned long long)(SSL_OP_NO_TLSv1 |
-						    SSL_OP_NO_TLSv1_1)) ? "" :
-							":-VERS-TLS1.1");
-
-	if (n >= (int)sizeof(prio) - 1) {
-		lwsl_err("%s: priority string too long\n", who);
-
+	/*
+	 * A priority string that pins groups and signature algorithms one by
+	 * one is easily hundreds of bytes, so size it to what we were given
+	 */
+	if (!cipher_list)
+		cipher_list = "NORMAL";
+	len = strlen(cipher_list) + sizeof(floor);
+	prio = lws_malloc(len, __func__);
+	if (!prio)
 		return 1;
-	}
 
-	if (gnutls_priority_init(pr, prio, &err) < 0) {
+	lws_snprintf(prio, len, "%s:-VERS-SSL3.0%s%s", cipher_list,
+		     (oc & (unsigned long long)SSL_OP_NO_TLSv1) ? "" :
+						":-VERS-TLS1.0",
+		     (oc & (unsigned long long)(SSL_OP_NO_TLSv1 |
+						SSL_OP_NO_TLSv1_1)) ? "" :
+						":-VERS-TLS1.1");
+
+	n = gnutls_priority_init(pr, prio, &err);
+	if (n < 0)
 		lwsl_err("%s: gnutls_priority_init '%s' failed at '%s'\n", who,
 			 prio, err ? err : "(start)");
 
-		return 1;
-	}
+	lws_free(prio);
 
-	return 0;
+	return n < 0;
 }
 
 #if defined(LWS_WITH_CLIENT) || defined(LWS_WITH_SERVER)

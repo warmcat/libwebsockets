@@ -313,8 +313,11 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 		return -1;
 	}
 
+	static const char quic_vers[] = ":-VERS-ALL:+VERS-TLS1.3"
+					":%DISABLE_TLS13_COMPAT_MODE";
 	const char *user_ciphers = NULL;
-	char priority[256];
+	char *priority;
+	size_t len;
 
 #if defined(LWS_WITH_CLIENT)
         if (wsi->quic.qn && !wsi->quic.qn->is_server) {
@@ -328,29 +331,26 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 	/*
 	 * Enforce QUIC requirements: TLS 1.3 only, NO compatibility mode
 	 * (empty legacy_session_id).  RFC9001 3 requires TLS 1.3, so the
-	 * version selection is appended to a configured cipher list too, and
-	 * a list too long to hold it is a config error rather than something
-	 * to silently truncate
+	 * version selection is appended to a configured cipher list too.  A
+	 * list pinning groups and signature algorithms one by one is easily
+	 * hundreds of bytes, so the priority is sized to what we were given
 	 */
 
-	if ((size_t)lws_snprintf(priority, sizeof(priority),
-				 "%s:-VERS-ALL:+VERS-TLS1.3"
-				 ":%%DISABLE_TLS13_COMPAT_MODE",
-				 user_ciphers ? user_ciphers : "NORMAL") >=
-							sizeof(priority)) {
-		lwsl_err("%s: cipher list too long for QUIC priority\n",
-			 __func__);
-
+	if (!user_ciphers)
+		user_ciphers = "NORMAL";
+	len = strlen(user_ciphers) + sizeof(quic_vers);
+	priority = lws_malloc(len, __func__);
+	if (!priority)
 		return -1;
-	}
+	lws_snprintf(priority, len, "%s%s", user_ciphers, quic_vers);
 
 	ret = gnutls_priority_set_direct(session, priority, NULL);
-	if (ret < 0) {
+	if (ret < 0)
 		lwsl_err("%s: gnutls_priority_set_direct '%s' failed: %s\n",
 			 __func__, priority, gnutls_strerror(ret));
-
+	lws_free(priority);
+	if (ret < 0)
 		return -1;
-	}
 
 	if (!wsi->io->tls.quic_tp_send) {
 		/* Construct dynamically to include loc_cid */
