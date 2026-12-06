@@ -115,14 +115,17 @@ lws_accept_handoff_drop(struct lws_context_per_thread *pt, struct lws *wsi,
 	compatible_close(ah->fd);
 }
 
-/* 1 if another pt's thread is going to adopt it, else 0 to adopt it here */
+/*
+ * 1 if another pt's thread is going to adopt it, or it was closed since the
+ * vhost is going, else 0 to adopt it here
+ */
 
 static int
 lws_accept_handoff(struct lws *wsi, lws_sockfd_type accept_fd, int opts)
 {
 	struct lws_context *cx = wsi->a.context;
 	struct lws_accept_handoff ah;
-	int tsi;
+	int tsi, r = 1;
 
 	/* on a tie, ours: then each pt's listener keeps what it accepts */
 	tsi = lws_get_idlest_tsi(cx, wsi->tsi);
@@ -133,8 +136,22 @@ lws_accept_handoff(struct lws *wsi, lws_sockfd_type accept_fd, int opts)
 	ah.fd	= accept_fd;
 	ah.opts	= opts;
 
-	return !lws_pt_handoff(&cx->pt[tsi], NULL, ah.vh, lws_accept_handoff_cb,
-			       lws_accept_handoff_drop, &ah, sizeof(ah));
+	/*
+	 * Another thread destroying the vhost marks it, then purges its
+	 * handoffs, under the context lock.  Unless we look and queue under it
+	 * too, we can queue after the purge, and the adoption is done on the
+	 * vhost after it is freed.  Our listener keeps it until then.
+	 */
+	lws_context_lock(cx, __func__); /* ----------------------- context { */
+	if (ah.vh->being_destroyed)
+		compatible_close(accept_fd);
+	else
+		r = !lws_pt_handoff(&cx->pt[tsi], NULL, ah.vh,
+				    lws_accept_handoff_cb,
+				    lws_accept_handoff_drop, &ah, sizeof(ah));
+	lws_context_unlock(cx); /* ------------------------------- } context */
+
+	return r;
 }
 #endif
 
