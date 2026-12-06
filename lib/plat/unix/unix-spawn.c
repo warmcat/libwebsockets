@@ -976,10 +976,13 @@ lws_spawn_piped(const struct lws_spawn_piped_info *i)
 		/*
 		 * Spawns that bring their own role ops (eg, CGI) service
 		 * POLLIN themselves and never dispatch through
-		 * wsi->a.protocol->callback, so the first protocol on the
-		 * first vhost is usable for those
+		 * wsi->a.protocol->callback, so any protocol will do for
+		 * those, as long as it is one of their own vhost's.  The
+		 * vhost's first protocol is told of the pipes' poll changes
+		 * and their end, and like any protocol callback it may look
+		 * up its per-vhost data by the wsi's protocol.
 		 */
-		pcol = lws_vhost_first(i->vh->context)->protocols;
+		pcol = i->vh->protocols;
 
 	if (!pcol) {
 		/*
