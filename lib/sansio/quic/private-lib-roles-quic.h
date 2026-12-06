@@ -563,6 +563,7 @@ struct lws_quic_tx_pkt {
 	uint8_t		has_dest;
 	uint8_t		to_probe_path;
 	uint8_t		has_ack;	/* it carries an ACK for level's space */
+	uint8_t		has_close;	/* our CONNECTION_CLOSE */
 	uint8_t		ack_skipped;	/* an ACK we owe waits for the next */
 };
 
@@ -578,6 +579,35 @@ struct lws_quic_reply {
 };
 
 #define LWS_QUIC_MAX_QUEUED_REPLIES 16
+
+/*
+ * A server connection that ends closing or draining (RFC 9000 10.2) leaves
+ * this on its listener for three PTOs, its own state freed: a packet to one
+ * of its CIDs in that time is answered with the packets that carried our
+ * CONNECTION_CLOSE (closing, 10.2.1) or with nothing (draining, 10.2.2),
+ * instead of being taken for a new connection or answered with a Stateless
+ * Reset.  A listener keeps at most LWS_QUIC_CLOSING_MAX of them, the oldest
+ * going first.  A client's connection closes its socket with it: there is
+ * nothing left to send a late packet to.
+ */
+#if defined(LWS_WITH_FREERTOS)
+#define LWS_QUIC_CLOSING_MAX		4
+#else
+#define LWS_QUIC_CLOSING_MAX		256
+#endif
+/* its CIDs, and the client's first Initial's DCID and our Initial keys' */
+#define LWS_QUIC_CLOSING_CIDS		(LWS_QUIC_LOC_CIDS + 2)
+/* the packets that carried our CONNECTION_CLOSE, coalesced */
+#define LWS_QUIC_CLOSING_PKTS_MAX	1500
+
+struct lws_quic_closing {
+	lws_dll2_t		list;	/* on its listener's quic.closing */
+	lws_sorted_usec_list_t	sul;	/* its end */
+	struct lws_quic_cid	cids[LWS_QUIC_CLOSING_CIDS];
+	uint32_t		rx;	/* packets that came to it */
+	size_t			len;	/* of the packets, 0 if draining */
+	/* the packets follow */
+};
 
 /*
  * RFC 9000 10.3: a Stateless Reset is no shorter than 21 bytes, 5 that look
@@ -1136,6 +1166,13 @@ struct lws_quic_netconn {
 	uint8_t			pto_probe_needed:2;
 	uint8_t			address_validated:1;
 	uint8_t			is_closing:1;
+	/* our CONNECTION_CLOSE is queued, and went */
+	uint8_t			close_queued:1;
+	uint8_t			close_sent:1;
+	/* closing after an error: the connection goes once it has gone */
+	uint8_t			close_when_sent:1;
+	/* close_pkts ends with a 1-RTT packet, which nothing may follow */
+	uint8_t			close_pkts_short:1;
 	/*
 	 * the packet being parsed had stream data we had no heap to hold: it
 	 * is taken out of what we acknowledge, so the peer sends it again
@@ -1161,6 +1198,13 @@ struct lws_quic_netconn {
 	uint8_t			retry_token[LWS_QUIC_RETRY_TOKEN_MAX];
 	size_t			retry_token_len;
 	struct lws_quic_cid	retry_scid;
+
+	/*
+	 * A server's packets that carried our CONNECTION_CLOSE, as they went,
+	 * coalesced, for its closing record (struct lws_quic_closing)
+	 */
+	uint8_t			*close_pkts;
+	size_t			close_pkts_len;
 
 	/*
 	 * 0-RTT accounting (debug-only): on a client that attempted 0-RTT,
@@ -1537,6 +1581,8 @@ struct _lws_quic_related {
 	/* a listener's Stateless Resets in this second, from sr_window_us */
 	lws_usec_t sr_window_us;
 	uint16_t sr_sent;
+	/* a listener's connections that ended closing or draining */
+	lws_dll2_owner_t closing;
 
         uint8_t initialized:1;
         uint8_t tx_blocked_sent:1;

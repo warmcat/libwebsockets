@@ -2560,7 +2560,7 @@ lws_quic_queue_reply(struct lws *lwsi, const uint8_t *buf, size_t len,
 
 /*
  * RFC 9000 10.3: a short header packet for none of our connections, eg, for
- * one we closed and forgot whose peer never heard our CONNECTION_CLOSE, is
+ * one whose closing ended before its peer heard our CONNECTION_CLOSE, is
  * answered with a Stateless Reset, so the peer need not wait out its idle
  * timeout to learn the connection is gone.  It looks like a short header
  * packet, random but for the fixed bit, ending with the token for the CID
@@ -2600,6 +2600,174 @@ lws_quic_send_stateless_reset(struct lws *lwsi, const struct lws_quic_cid *dcid,
 	lwsi->quic.sr_sent++;
 	lwsl_wsi_info(lwsi, "QUIC TX: Stateless Reset, %d bytes", (int)len);
 	lws_quic_queue_reply(lwsi, sr, len, dest);
+}
+
+/*
+ * A packet that carried our CONNECTION_CLOSE, as it went: a server keeps
+ * them for its closing record, coalesced in the order they went, Initial
+ * before Handshake before 1-RTT (RFC 9000 12.2).  A 1-RTT packet runs to the
+ * end of its datagram, so nothing goes after one: one that does not fit, or
+ * that would follow one, starts them again.
+ */
+static void
+lws_quic_close_pkts_keep(struct lws_quic_netconn *qn, const uint8_t *pkt,
+			 size_t len)
+{
+	if (!len || len > LWS_QUIC_CLOSING_PKTS_MAX)
+		return;
+
+	if (!qn->close_pkts) {
+		qn->close_pkts = lws_malloc(LWS_QUIC_CLOSING_PKTS_MAX,
+					    "quic close pkts");
+		if (!qn->close_pkts)
+			return;
+		qn->close_pkts_len = 0;
+	}
+
+	if (qn->close_pkts_short ||
+	    qn->close_pkts_len + len > LWS_QUIC_CLOSING_PKTS_MAX)
+		qn->close_pkts_len = 0;
+
+	memcpy(qn->close_pkts + qn->close_pkts_len, pkt, len);
+	qn->close_pkts_len += len;
+	qn->close_pkts_short = !(pkt[0] & 0x80);
+}
+
+static void
+lws_quic_closing_free(struct lws_quic_closing *r)
+{
+	lws_sul_cancel(&r->sul);
+	lws_dll2_remove(&r->list);
+	lws_free(r);
+}
+
+/* its three PTOs are up: what comes to its CIDs now is for nobody */
+static void
+lws_quic_closing_end_cb(lws_sorted_usec_list_t *sul)
+{
+	lws_quic_closing_free(lws_container_of(sul, struct lws_quic_closing,
+					       sul));
+}
+
+/*
+ * A server connection ending closing or draining leaves its record on its
+ * listener for three PTOs (RFC 9000 10.2), see struct lws_quic_closing
+ */
+static void
+lws_quic_closing_leave(struct lws *lwsi, struct lws *nwsi)
+{
+	struct lws_quic_netconn *qn = nwsi->quic.qn;
+	size_t len = qn->close_pkts ? qn->close_pkts_len : 0;
+	lws_usec_t us = 3 * lws_quic_pto_base_us(qn);
+	struct lws_quic_closing *r;
+	int n, c = 0;
+
+	if (lwsi->quic.closing.count >= LWS_QUIC_CLOSING_MAX)
+		lws_quic_closing_free(lws_container_of(
+				lws_dll2_get_head(&lwsi->quic.closing),
+				struct lws_quic_closing, list));
+
+	r = lws_zalloc(sizeof(*r) + len, "quic closing");
+	if (!r)
+		return;
+
+	for (n = 0; n < LWS_QUIC_LOC_CIDS; n++)
+		if (qn->loc_cids[n].cid.len)
+			r->cids[c++] = qn->loc_cids[n].cid;
+	/* an Initial the client sends again comes to one of these */
+	r->cids[c++] = qn->orig_dcid;
+	r->cids[c] = qn->initial_dcid;
+
+	r->len = len;
+	if (len)
+		memcpy(&r[1], qn->close_pkts, len);
+
+	lws_dll2_add_tail(&r->list, &lwsi->quic.closing);
+	lws_sul_schedule(lwsi->a.context, lwsi->tsi, &r->sul,
+			 lws_quic_closing_end_cb, us);
+
+	lwsl_wsi_info(nwsi, "%s for %dms", len ? "closing" : "draining",
+		      (int)(us / LWS_US_PER_MS));
+}
+
+static struct lws_quic_closing *
+lws_quic_closing_find(struct lws *lwsi, const struct lws_quic_cid *dcid)
+{
+	int n;
+
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&lwsi->quic.closing)) {
+		struct lws_quic_closing *r = lws_container_of(d,
+					struct lws_quic_closing, list);
+
+		for (n = 0; n < LWS_QUIC_CLOSING_CIDS; n++)
+			if (r->cids[n].len && r->cids[n].len == dcid->len &&
+			    !memcmp(r->cids[n].id, dcid->id, dcid->len))
+				return r;
+	} lws_end_foreach_dll(d);
+
+	return NULL;
+}
+
+/*
+ * A datagram that came to none of the listener's connections, but to a CID
+ * of one that ended closing or draining: 1 if it did, and it is taken.  A
+ * closing one answers with the packets that carried its CONNECTION_CLOSE
+ * (RFC 9000 10.2.1), to the first that came, the second, the fourth and so
+ * on, and never with more than three times what came (8.1), since where it
+ * came from may not be an address we validated.  A draining one sends
+ * nothing (10.2.2).  It may have been one of the vhost's other quic
+ * listeners' connection, as for lws_quic_find_child_by_dcid().
+ */
+static int
+lws_quic_closing_rx(struct lws *lwsi, const struct lws_quic_cid *dcid,
+		    size_t trigger_len, const lws_sockaddr46 *from)
+{
+	struct lws_quic_closing *r;
+
+	if (!dcid->len)
+		return 0;
+
+	r = lws_quic_closing_find(lwsi, dcid);
+	if (!r && lwsi->a.vhost) {
+		/* other threads change the list, under the lock */
+		lws_context_lock(lwsi->a.context, __func__); /* cx { */
+		lws_start_foreach_dll(struct lws_dll2 *, d,
+				lws_dll2_get_head(&lwsi->a.vhost->listen_wsi)) {
+			struct lws *lw = lws_container_of(d, struct lws,
+							  listen_list);
+			if (lw != lwsi && lw->role_ops == &role_ops_quic &&
+			    lw->tsi == lwsi->tsi) {
+				r = lws_quic_closing_find(lw, dcid);
+				if (r)
+					break;
+			}
+		} lws_end_foreach_dll(d);
+		lws_context_unlock(lwsi->a.context); /* } cx */
+	}
+	if (!r)
+		return 0;
+
+	if (r->rx != UINT32_MAX)
+		r->rx++;
+
+	if (r->len && !(r->rx & (r->rx - 1)) && r->len <= 3 * trigger_len) {
+		lwsl_wsi_info(lwsi, "QUIC TX: closing, CONNECTION_CLOSE again");
+		lws_quic_queue_reply(lwsi, (const uint8_t *)&r[1], r->len,
+				     from);
+	}
+
+	return 1;
+}
+
+static void
+lws_quic_closing_destroy(struct lws *lwsi)
+{
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+			lws_dll2_get_head(&lwsi->quic.closing)) {
+		lws_quic_closing_free(lws_container_of(d,
+					struct lws_quic_closing, list));
+	} lws_end_foreach_dll_safe(d, d1);
 }
 
 /*
@@ -3315,6 +3483,9 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 
 #if defined(LWS_WITH_SERVER)
 	if (!nwsi) {
+		/* one that ended closing or draining is not over yet */
+		if (lws_quic_closing_rx(wsi, &dcid, (size_t)orig_n, &sa46))
+			return LWS_HPI_RET_HANDLED;
 		if (!(p[0] & 0x80)) {
 			lws_quic_send_stateless_reset(wsi, &dcid,
 						      (size_t)orig_n, &sa46);
@@ -5007,6 +5178,7 @@ lws_quic_queue_connection_close(struct lws *nwsi, uint64_t err_code,
 		if (target_level == LWS_QUIC_LEVEL_APP)
 			lws_quic_dbg_1rtt_account(qn, f, "connection-close");
 		lws_dll2_add_tail(&f->list, &qn->pending_tx[target_level]);
+		qn->close_queued = 1;
 	}
 
 }
@@ -5049,7 +5221,13 @@ lws_quic_enter_closing_state(struct lws *wsi, uint64_t err_code, uint64_t frame_
 	lws_quic_queue_connection_close(nwsi, err_code, frame_type,
 					is_app_error);
 
-	/* Wait 3 seconds, then drop the socket */
+	/*
+	 * It goes on the next tx, and the connection closes once it has gone
+	 * (lws_quic_conn_tx_sent()): a server's leaves its closing record for
+	 * three PTOs (struct lws_quic_closing).  If it cannot go, the
+	 * connection is dropped after 3s.
+	 */
+	qn->close_when_sent = 1;
 	lws_set_timeout(nwsi, PENDING_TIMEOUT_KILLED_BY_SSL_INFO, 3);
 	lws_callback_on_writable(nwsi);
 }
@@ -5414,6 +5592,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		 */
 		uint64_t probe_budget = 0;
 		int to_probe_path = 0, has_path_challenge = 0, has_crypto = 0;
+		int has_close = 0;
 
 		if (level == LWS_QUIC_LEVEL_APP && qn->is_server) {
 			if (!ack_only && qn->probing_sa46_valid &&
@@ -5754,6 +5933,9 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			}
 			if (type == LWS_QUIC_FT_PATH_CHALLENGE)
 				has_path_challenge = 1;
+			if (type == LWS_QUIC_FT_CONNECTION_CLOSE ||
+			    type == LWS_QUIC_FT_CONNECTION_CLOSE_APP)
+				has_close = 1;
 			*p++ = type;
 
 			/* Serialize frame-specific headers */
@@ -6141,6 +6323,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 		tp->len = send_len;
 		tp->to_probe_path = (uint8_t)to_probe_path;
 		tp->has_ack = (uint8_t)has_ack;
+		tp->has_close = (uint8_t)has_close;
 
 		return (int)send_len;
 	}
@@ -6379,6 +6562,13 @@ lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
 	default:
 		if (qn->tx_pkt.has_dest)
 			*dest = qn->tx_pkt.dest;
+		if (qn->tx_pkt.has_close) {
+			qn->close_sent = 1;
+#if defined(LWS_WITH_SERVER)
+			if (qn->is_server)
+				lws_quic_close_pkts_keep(qn, buf, (size_t)n);
+#endif
+		}
 		break;
 	}
 
@@ -6399,6 +6589,13 @@ lws_quic_conn_tx_sent(struct lws *nwsi, int n)
 	if (m > 0) {
 		qn->tx_full = 1;
 		return 1;
+	}
+
+	if (qn->tx_pkt.has_close && qn->close_when_sent) {
+		/* closing after an error: our CONNECTION_CLOSE went */
+		qn->close_when_sent = 0;
+		lws_set_timeout(nwsi, PENDING_TIMEOUT_KILLED_BY_SSL_INFO,
+				LWS_TO_KILL_ASYNC);
 	}
 
 	qn->tx_level = qn->tx_pkt.level + 1;
@@ -8006,6 +8203,7 @@ lws_quic_netconn_destroy(struct lws_quic_netconn **pqn)
 
 	lws_dll2_remove(&qn->pt_list);
 	lws_sul_cancel(&qn->idle_sul);
+	lws_free_set_NULL(qn->close_pkts);
 #if defined(LWS_WITH_PEER_LIMITS)
 	if (qn->peer && qn->nwsi)
 		lws_peer_track_wsi_close(qn->nwsi->a.context, qn->peer);
@@ -8078,7 +8276,7 @@ static int
 rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 {
 	struct lws_quic_netconn *qn = wsi->quic.qn;
-	struct lws *sow;
+	struct lws *sow, *lwsi = NULL;
 
 	/*
 	 * The close flow skips telling the peer at context destroy.  A tcp
@@ -8116,6 +8314,19 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 	if(!lws_dll2_is_empty(&wsi->mux.child_list_owner))
 		lws_wsi_mux_close_children(wsi, (int)reason);
 
+#if defined(LWS_WITH_SERVER)
+	/*
+	 * A listener's connections are closed now, and none is left to leave
+	 * a record on it: its records go with it
+	 */
+	lws_quic_closing_destroy(wsi);
+
+	/* a server connection's listener, which it is leaving */
+	if (qn && qn->nwsi == wsi && qn->is_server && wsi->mux.parent_wsi &&
+	    !wsi->mux.parent_wsi->quic.qn)
+		lwsi = wsi->mux.parent_wsi;
+#endif
+
 	if (wsi->mux.parent_wsi) {
 		struct lws *nwsi = wsi->mux.parent_wsi;
 
@@ -8135,6 +8346,17 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
 
 	/* If we are the network wsi, free the qn and all resources */
 	if (qn->nwsi == wsi) {
+#if defined(LWS_WITH_SERVER)
+		/*
+		 * Closing or draining goes on for three PTOs after the
+		 * connection's state is freed, but for a record of it on its
+		 * listener (RFC 9000 10.2)
+		 */
+		if (lwsi && qn->is_closing && !wsi->a.context->being_destroyed)
+			lws_quic_closing_leave(lwsi, wsi);
+#else
+		(void)lwsi;
+#endif
 		lws_sul_cancel(&qn->prefaddr_sul);
 		lws_sul_cancel(&qn->path_probe_sul);
 		lws_sul_cancel(&qn->pto_sul);
@@ -8187,14 +8409,19 @@ rops_close_kill_connection_quic(struct lws *wsi, enum lws_close_status reason)
  * A live quic connection we are closing of our own accord (the keep-warm or
  * idle timeout, the user, a redirect) tells the peer with CONNECTION_CLOSE,
  * RFC 9000 10.2, the way a tls close sends close_notify: one packet, sent
- * now, then the close carries on to free the connection.  We do not linger
- * in the closing state to repeat it: if it is lost the peer idles the
- * connection out, as it did before when it was never sent.
+ * now, then the close carries on to free the connection.  One closing after
+ * an error has its CONNECTION_CLOSE queued already (lws_quic_enter_closing_
+ * state()): it goes now, if it has not.
  *
- * A connection the peer closed (draining, RFC 9000 10.2.2: nothing may be
- * sent) or one already closing after an error has nothing to add.  The
- * close flow does not come here for a socket already unusable, nor at
- * context destroy: rops_close_kill_connection_quic() calls it then.
+ * A server's connection is closing from here for three PTOs, though its
+ * state is freed: what comes to it then is answered with the same packets
+ * again, from the record it leaves on its listener (struct
+ * lws_quic_closing).  A client's goes with its socket.
+ *
+ * A connection the peer closed is draining (RFC 9000 10.2.2), and nothing
+ * may be sent.  The close flow does not come here for a socket already
+ * unusable, nor at context destroy: rops_close_kill_connection_quic() calls
+ * it then.
  */
 static int
 rops_close_via_role_protocol_quic(struct lws *wsi, enum lws_close_status reason)
@@ -8202,7 +8429,17 @@ rops_close_via_role_protocol_quic(struct lws *wsi, enum lws_close_status reason)
 	struct lws_quic_netconn *qn = wsi->quic.qn;
 	uint64_t err = 0;
 
-	if (!qn || qn->nwsi != wsi || qn->is_closing || !qn->handshake_done)
+	if (!qn || qn->nwsi != wsi)
+		return 0;
+
+	if (qn->is_closing) {
+		if (qn->close_queued && !qn->close_sent)
+			/* after an error, queued and not gone yet */
+			lws_io_tx_now(wsi);
+		return 0;
+	}
+
+	if (!qn->handshake_done)
 		return 0;
 
 #if defined(LWS_ROLE_H3)

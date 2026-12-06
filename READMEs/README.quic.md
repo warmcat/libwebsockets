@@ -275,6 +275,24 @@ from the handshake on, but it does not count until the peer sends on it.
 Before its handshake completes, a server connection has the context's
 `timeout_secs` to complete it, including when it accepted 0-RTT.
 
+## After a connection closes
+
+When lws closes a connection, it sends CONNECTION_CLOSE.  When the peer
+closes one, lws sends nothing more on it.  On a server, the closed
+connection's state is freed at once.  Its listener keeps a small record of it
+for three PTOs (RFC 9000 10.2).  During that time, a packet that comes to one
+of the connection's IDs is handled like this:
+
+ - If lws closed the connection, the packet is answered with the same
+   CONNECTION_CLOSE packets again.  The answer goes to the 1st, 2nd, 4th,
+   8th... packet that comes, and is never more than three times its size.
+ - If the peer closed the connection, the packet is answered with nothing.
+
+After the three PTOs, a packet for the connection gets a stateless reset
+(10.3).  A listener keeps at most 256 records; when it is full, the oldest
+goes.  A client's connection closes its socket with it, so a late packet
+reaches nothing.
+
 ---
 
 ## Connection IDs
