@@ -90,6 +90,7 @@ static void
 cb_b(void *closure, int event, const lws_dht_hash_t *ih, const void *data,
      size_t len, const struct sockaddr *from, size_t fromlen)
 {
+	/* B only speaks to A: nothing it hears matters to the test */
 }
 
 static int
