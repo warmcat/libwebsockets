@@ -17,10 +17,15 @@
  * text.  It checks every RR went to the right RRset, and the RRsets are in
  * the order they first appeared.
  *
- * It also loads the same zone for a quarter of the owners first: four times
- * the text must take about four times as long, not sixteen.  More than
- * ZL_MAX_GROWTH times as long fails.  Each size is timed as the best of
- * ZL_TRIES loads, so a stall on a busy host isn't taken for growth.
+ * It also loads the same zone for a quarter of the owners: four times the
+ * text must take about four times as long, not sixteen.  More than
+ * ZL_MAX_GROWTH times as long fails.
+ *
+ * Wall time on a busy host, or one with fast and slow cores like the M1, can
+ * differ by several times from one moment to the next.  So the quarter and
+ * the whole zone are loaded back to back, as a pair, ZL_TRIES times, and the
+ * pair that grew least is taken: a stall or a move to a slower core spoils
+ * only the pair it lands in.
  */
 
 #include <libwebsockets.h>
@@ -92,51 +97,44 @@ zl_load(struct auth_dns_zone *z, int owners)
 	return t ? t : 1;
 }
 
-/* the quickest of ZL_TRIES loads, z keeps the last */
-
-static lws_usec_t
-zl_best(struct auth_dns_zone *z, int owners)
-{
-	lws_usec_t best = -1, t;
-	int n;
-
-	for (n = 0; n < ZL_TRIES; n++) {
-		if (n)
-			lws_auth_dns_free_zone(z);
-		t = zl_load(z, owners);
-		if (t < 0)
-			return -1;
-		if (best < 0 || t < best)
-			best = t;
-	}
-
-	return best;
-}
-
 int
 main(int argc, const char **argv)
 {
+	lws_usec_t tq, t, best_q = 0, best_t = 0;
 	struct auth_dns_rrset *rs;
+	int fails = 0, idx = 0, n;
 	struct auth_dns_zone z;
-	lws_usec_t t_quarter, t;
-	int fails = 0, idx = 0;
 	struct lws_dll2 *d;
 	char name[64];
 
 	lws_set_log_level(LLL_USER | LLL_ERR | LLL_WARN, NULL);
 	lwsl_user("LWS API Test - auth dns zone load\n");
 
-	t_quarter = zl_best(&z, ZL_OWNERS / 4);
-	lws_auth_dns_free_zone(&z);
-	t = zl_best(&z, ZL_OWNERS);
-	if (t_quarter < 0 || t < 0) {
+	/* z keeps the last whole zone, for the checks after */
+
+	for (n = 0; n < ZL_TRIES; n++) {
+		if (n)
+			lws_auth_dns_free_zone(&z);
+		tq = zl_load(&z, ZL_OWNERS / 4);
 		lws_auth_dns_free_zone(&z);
-		return 1;
+		if (tq < 0)
+			return 1;
+		t = zl_load(&z, ZL_OWNERS);
+		if (t < 0) {
+			lws_auth_dns_free_zone(&z);
+			return 1;
+		}
+
+		/* t / tq < best_t / best_q, without dividing */
+		if (!n || t * best_q < best_t * tq) {
+			best_q = tq;
+			best_t = t;
+		}
 	}
 
-	if (t > t_quarter * ZL_MAX_GROWTH) {
+	if (best_t > best_q * ZL_MAX_GROWTH) {
 		lwsl_err("FAILED: four times the zone took %lld times as "
-			 "long\n", (long long)(t / t_quarter));
+			 "long\n", (long long)(best_t / best_q));
 		fails++;
 	}
 
