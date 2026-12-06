@@ -74,7 +74,8 @@
  *		   second comes, and answers nothing (10.2.2)
  *
  * An end that had its peer's CONNECTION_CLOSE, or a stateless reset, must
- * send nothing more.  A datagram coming to a client that has closed goes
+ * send nothing more.  A datagram with an Initial in it, from the server one
+ * with an ack-eliciting Initial, must be 1200 bytes at least (RFC 9000 14.1).  A datagram coming to a client that has closed goes
  * nowhere, as it would to its closed socket.
  */
 
@@ -218,6 +219,9 @@ struct qtr {
 	int		fails;
 	int		has_close;	/* a CONNECTION_CLOSE was rendered */
 	int		has_reset;	/* a stateless reset was */
+	int		eliciting;	/* the last packet was ack-eliciting */
+	int		initial;	/* an Initial packet was rendered */
+	int		initial_ae;	/* an ack-eliciting one was */
 };
 
 /*
@@ -750,6 +754,10 @@ qt_frames(int dir, struct qtr *t, const uint8_t *pl, size_t len)
 			return -1;
 		}
 
+		/* all but PADDING, ACK and CONNECTION_CLOSE (RFC 9002 2) */
+		if (type == 0x01 || (type > 0x03 && type != 0x1c && type != 0x1d))
+			t->eliciting = 1;
+
 		qtr_append(t, "%s\"", f == pl ? "" : ", ");
 		qtr_hex(t, f, (size_t)(p - f));
 		qtr_append(t, "\"");
@@ -999,9 +1007,15 @@ qt_dgram_render(int dir, const uint8_t *dgram, size_t dlen, struct qtr *t)
 		qtr_hex(t, pkt, hdr_len);
 		qtr_append(t, "\", \"pn\": %llu,\n     \"frames\": ",
 			   (unsigned long long)pn);
+		t->eliciting = 0;
 		if (qt_frames(dir, t, pl, plen - hdr_len - 16))
 			goto bail;
 		qtr_append(t, "}");
+		if (space == QT_SP_INITIAL) {
+			t->initial = 1;
+			if (t->eliciting)
+				t->initial_ae = 1;
+		}
 
 		pos += plen;
 	}
@@ -1118,6 +1132,16 @@ qt_send_dgram(struct lws *wsi, void *opaque, const uint8_t *buf, size_t len,
 		q.errors++;
 		free(pk.js);
 		return (int)len;
+	}
+
+	/*
+	 * RFC 9000 14.1: a client's datagram with an Initial in it, and a
+	 * server's with an ack-eliciting one, is 1200 bytes at least
+	 */
+	if (len < 1200 && (e == &q.cli ? pk.initial : pk.initial_ae)) {
+		lwsl_err("quic: the %s sent an Initial in a datagram of only "
+			 "%d bytes\n", e->name, (int)len);
+		q.errors++;
 	}
 
 	if (e == &q.srv && (q.spec->lose_srv ||

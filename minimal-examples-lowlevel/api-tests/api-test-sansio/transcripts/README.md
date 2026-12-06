@@ -198,6 +198,11 @@ no `keys` step: a 1-RTT `hdr`'s Key Phase bit (0x04 of its first byte) going
 the other way says the packet is in the next generation's keys, made from
 the last with "quic ku" (or "quicv2 ku").
 
+A client's datagram with an Initial in it is 1200 bytes at least, and so is
+a server's with an ack-eliciting Initial (RFC 9000 14.1): the server's
+Handshake packet that comes next goes in the same datagram, padded to make it
+up, or if there is none, an Initial of only PADDING.
+
 A server closing a connection (RFC 9000 10.2.1) answers what comes to it for
 three PTOs after with the packets that carried its CONNECTION_CLOSE, the same
 bytes again: a `tx` whose packet numbers were in an earlier one.
