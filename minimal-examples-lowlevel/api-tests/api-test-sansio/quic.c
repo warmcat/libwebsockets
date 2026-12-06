@@ -56,12 +56,26 @@
  *		   connect times out, and the server's handshakes meet their
  *		   deadline, each 5s here
  *
- *  quic-h3-reset: as quic-h3-get, the server reaping the connection 2s after
- *		   its request, and the network losing its CONNECTION_CLOSE:
- *		   the client acks the GOAWAY that went before it, and the
- *		   server, which has forgotten the connection, answers with
- *		   a stateless reset (RFC 9000 10.3), which ends it on the
- *		   client too, without another word from it
+ *  quic-h3-close-lost: as quic-h3-get, the server reaping the connection 2s
+ *		   after its request, and the network losing its
+ *		   CONNECTION_CLOSE: the client acks the GOAWAY that went
+ *		   before it, and the server, closing for three PTOs after
+ *		   (RFC 9000 10.2.1), answers with its CONNECTION_CLOSE again,
+ *		   which ends the connection on the client without another
+ *		   word from it (10.2.2)
+ *
+ *  quic-h3-reset: as quic-h3-close-lost, but the client's ack is held up a
+ *		   second, past the server's closing: the server, which has
+ *		   forgotten the connection by then, answers with a stateless
+ *		   reset (10.3), which ends it on the client too
+ *
+ *  quic-h3-drain: as quic-h3-get, the network bringing the client's
+ *		   CONNECTION_CLOSE twice: the server is draining when the
+ *		   second comes, and answers nothing (10.2.2)
+ *
+ * An end that had its peer's CONNECTION_CLOSE, or a stateless reset, must
+ * send nothing more.  A datagram coming to a client that has closed goes
+ * nowhere, as it would to its closed socket.
  */
 
 #include <libwebsockets.h>
@@ -178,9 +192,13 @@ struct qt_spec {
 	uint8_t		key_update;	/* the server starts one as it answers */
 	uint8_t		lose_srv;	/* the network loses all it sends, and
 					 * the client never gets an answer */
-	uint8_t		lose_srv_close;	/* the network loses its
+	uint8_t		lose_srv_close;	/* the network loses its first
 					 * CONNECTION_CLOSE, and the client
-					 * must be reset */
+					 * must have it again, or be reset */
+	uint8_t		dup_cli_close;	/* the network brings the client's
+					 * CONNECTION_CLOSE twice */
+	unsigned int	late_cli_ms;	/* what the client sends after the
+					 * loss comes this much later */
 	unsigned int	keepalive_secs;	/* the server vhost's, 0 for the
 					 * default */
 };
@@ -213,6 +231,7 @@ struct qt_end {
 	int		fd;		/* its place in the poll set */
 	struct lws	*conn;		/* the wsi its connection is on now */
 	int		live;		/* its connection is still there */
+	int		got_close;	/* it had its peer's CONNECTION_CLOSE */
 	struct qtr	tr;
 };
 
@@ -224,6 +243,7 @@ struct qt_dgram {
 	char		*packets;	/* its packets, as the transcript has
 					 * them, for the end it arrives at */
 	int		reset;		/* it is a stateless reset */
+	int		has_close;	/* it has a CONNECTION_CLOSE */
 };
 
 static struct {
@@ -263,6 +283,8 @@ static struct {
 	int			ntokens;
 
 	int			cli_reset;	/* one reached the client */
+	int			close_lost;	/* the server's first
+						 * CONNECTION_CLOSE was */
 	int			completed;
 	int			conn_error;	/* the client's connect failed */
 	int			errors;
@@ -1042,6 +1064,8 @@ qt_recv_dgram(struct lws *wsi, void *opaque, uint8_t *buf, size_t len,
 
 	if (d->reset && e == &q.cli)
 		q.cli_reset = 1;
+	if (d->has_close)
+		e->got_close = 1;
 
 	free(d->packets);
 	free(d);
@@ -1063,6 +1087,12 @@ qt_send_dgram(struct lws *wsi, void *opaque, const uint8_t *buf, size_t len,
 	if (e == &q.cli && q.cli_reset) {
 		/* RFC 9000 10.3.1: nothing more may be sent on it */
 		lwsl_err("quic: the client sent after a stateless reset\n");
+		q.errors++;
+	}
+	if (e->got_close) {
+		/* RFC 9000 10.2.2: draining, nothing more may be sent */
+		lwsl_err("quic: the %s sent after its peer's "
+			 "CONNECTION_CLOSE\n", e->name);
 		q.errors++;
 	}
 
@@ -1091,8 +1121,11 @@ qt_send_dgram(struct lws *wsi, void *opaque, const uint8_t *buf, size_t len,
 	}
 
 	if (e == &q.srv && (q.spec->lose_srv ||
-			    (q.spec->lose_srv_close && pk.has_close))) {
+			    (q.spec->lose_srv_close && pk.has_close &&
+			     !q.close_lost))) {
 		/* the network loses it: it goes nowhere */
+		if (pk.has_close)
+			q.close_lost = 1;
 		qt_ads(&o->self, ads, sizeof(ads));
 		qtr_step(e, "tx");
 		qtr_append(&e->tr, "{\"peer\": \"%s\", \"lost\": true,\n"
@@ -1111,12 +1144,31 @@ qt_send_dgram(struct lws *wsi, void *opaque, const uint8_t *buf, size_t len,
 		return (int)len;
 	}
 	d->at = q.now + QT_LATENCY_US;
+	if (e == &q.cli && q.close_lost)
+		d->at += (lws_usec_t)q.spec->late_cli_ms * LWS_US_PER_MS;
 	d->to = o;
 	memcpy(d->buf, buf, len);
 	d->len = len;
 	d->packets = pk.js;
 	d->reset = pk.has_reset;
+	d->has_close = pk.has_close;
 	q.inflight[q.ninflight++] = d;
+
+	if (e == &q.cli && q.spec->dup_cli_close && pk.has_close &&
+	    q.ninflight < QT_INFLIGHT) {
+		/* the network brings it again, a little later */
+		struct qt_dgram *d2 = malloc(sizeof(*d2));
+
+		if (d2) {
+			*d2 = *d;
+			d2->at += QT_LATENCY_US;
+			d2->packets = strdup(d->packets);
+			if (d2->packets)
+				q.inflight[q.ninflight++] = d2;
+			else
+				free(d2);
+		}
+	}
 
 	qt_ads(&o->self, ads, sizeof(ads));
 	qtr_step(e, "tx");
@@ -1436,6 +1488,28 @@ qt_set_now(lws_usec_t now, lws_usec_t *next_timer)
 		*next_timer = d;
 }
 
+/* what comes to the client after it closed goes nowhere */
+static void
+qt_drop_to_closed(void)
+{
+	int n = 0;
+
+	while (n < q.ninflight) {
+		struct qt_dgram *d = q.inflight[n];
+
+		if (d->to != &q.cli || q.cli.live || d->at > q.now) {
+			n++;
+			continue;
+		}
+
+		memmove(&q.inflight[n], &q.inflight[n + 1],
+			(size_t)(q.ninflight - n - 1) * sizeof(q.inflight[0]));
+		q.ninflight--;
+		free(d->packets);
+		free(d);
+	}
+}
+
 /* until both ends' connections are gone and nothing is in flight */
 static void
 qt_run(void)
@@ -1446,6 +1520,7 @@ qt_run(void)
 	while (q.now - QT_T0_US < QT_LIMIT_US && !q.errors) {
 		qt_set_now(q.now, &d);
 		qt_pump();
+		qt_drop_to_closed();
 		if (!q.cli.live && !q.srv.live && !q.ninflight)
 			return;
 
@@ -1893,8 +1968,14 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 		lwsl_err("quic %s: %d errors\n", cs, q.errors);
 		goto bail;
 	}
-	if (spec->lose_srv_close && !q.cli_reset) {
+	if (spec->lose_srv_close && spec->late_cli_ms && !q.cli_reset) {
 		lwsl_err("quic %s: the client was not reset\n", cs);
+		goto bail;
+	}
+	if (spec->lose_srv_close && !spec->late_cli_ms &&
+	    (!q.cli.got_close || q.cli_reset)) {
+		lwsl_err("quic %s: the client did not have the server's "
+			 "CONNECTION_CLOSE again\n", cs);
 		goto bail;
 	}
 	if (spec->lose_srv) {
@@ -1941,7 +2022,11 @@ static const struct qt_spec qt_specs[] = {
 	{ .name = "quic-h3-key-update",	.key_update = 1 },
 	{ .name = "quic-h3-idle",	.idle_ms = 2000 },
 	{ .name = "quic-handshake-lost", .lose_srv = 1, .timeout_secs = 5 },
-	{ .name = "quic-h3-reset", .keepalive_secs = 2, .lose_srv_close = 1 },
+	{ .name = "quic-h3-close-lost", .keepalive_secs = 2,
+	  .lose_srv_close = 1 },
+	{ .name = "quic-h3-reset", .keepalive_secs = 2, .lose_srv_close = 1,
+	  .late_cli_ms = 1000 },
+	{ .name = "quic-h3-drain", .dup_cli_close = 1 },
 };
 
 int

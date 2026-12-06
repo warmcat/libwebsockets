@@ -177,7 +177,7 @@ Each step has `t`, as above, and one of:
 
 |kind|meaning|
 |---|---|
-|`rx`, `tx`|a datagram arrived at this end, or it sent one.  `peer` is where it came from or went; `dgram` is its bytes as they went, protected; `packets` is each packet in it, opened.  A `tx` with `"lost": true` never arrived: the network lost it|
+|`rx`, `tx`|a datagram arrived at this end, or it sent one.  `peer` is where it came from or went; `dgram` is its bytes as they went, protected; `packets` is each packet in it, opened.  A `tx` with `"lost": true` never arrived: the network lost it.  The network may bring a datagram twice: two `rx` of the same `dgram`.  One coming to a client that has closed goes nowhere, and is in neither transcript|
 |`keys`|this end's tls gave it a traffic secret: `type` is `client_handshake`, `server_handshake`, `client_1rtt` or `server_1rtt` (or `client_early`), `aead` the suite's AEAD, `secret` the secret.  Both ends get each one, when their tls makes it|
 |`app_rx`|lws gave the application this payload, as above|
 |`close`|this end's connection is gone|
@@ -198,6 +198,10 @@ no `keys` step: a 1-RTT `hdr`'s Key Phase bit (0x04 of its first byte) going
 the other way says the packet is in the next generation's keys, made from
 the last with "quic ku" (or "quicv2 ku").
 
+A server closing a connection (RFC 9000 10.2.1) answers what comes to it for
+three PTOs after with the packets that carried its CONNECTION_CLOSE, the same
+bytes again: a `tx` whose packet numbers were in an earlier one.
+
 Only the AES-GCM suites are recorded.  The secrets come from the quic taps
 (`lws_quic_set_taps()`), so the quic transcripts are made only in a build
 with fault injection.  What is checked against them is everything but what
@@ -217,7 +221,9 @@ with post-quantum support or a system crypto policy extends.
 |`quic-h3-key-update`|as `quic-h3-get`, the server calling `lws_quic_initiate_key_update()` as it is asked for `/x`: what it sends from its answer on is in key phase 1, and the client follows|
 |`quic-h3-idle`|as `quic-h3-get`, both vhosts' `quic_max_idle_timeout_ms` 2000: the connection is idle once the answer is acked, and each end closes it silently (RFC 9000 10.1) 2s after it last heard from the other, before the client's 5s of keeping it warm are up|
 |`quic-handshake-lost`|as `quic-h3-get`, but the network loses all the server sends.  The client probes with its Initial, the probe interval capped while the handshake is under way, until its connect times out (`connect_timeout_secs` 5), and tells the application "Timed out waiting SSL"; the server's connection repeats its flight until its handshake deadline (the context's `timeout_secs`, 5) closes it.  Neither sends CONNECTION_CLOSE|
-|`quic-h3-reset`|as `quic-h3-get`, the server vhost's `keepalive_timeout` 2: 2s after the request it reaps the connection, sending GOAWAY and, in a datagram of its own that the network loses, CONNECTION_CLOSE.  The client acks the GOAWAY, to a connection the server no longer has, and the server's listener answers with a stateless reset; the client ends the connection silently, sending nothing more (RFC 9000 10.3.1)|
+|`quic-h3-close-lost`|as `quic-h3-get`, the server vhost's `keepalive_timeout` 2: 2s after the request it reaps the connection, sending GOAWAY and, in a datagram of its own that the network loses, CONNECTION_CLOSE.  Its connection is closing for three PTOs (RFC 9000 10.2.1): the client acks the GOAWAY, and the server answers with its CONNECTION_CLOSE again; the client ends the connection, draining, sending nothing more (10.2.2)|
+|`quic-h3-reset`|as `quic-h3-close-lost`, but the network holds what the client sends after the loss for 1s, past the server's three PTOs.  The ack comes to a connection the server no longer has, and its listener answers with a stateless reset; the client ends the connection silently, sending nothing more (10.3.1)|
+|`quic-h3-drain`|as `quic-h3-get`, but the network brings the client's CONNECTION_CLOSE twice, the second 10ms after the first.  The server is draining when it comes, and sends nothing (10.2.2): no stateless reset|
 
 ## Recording
 
