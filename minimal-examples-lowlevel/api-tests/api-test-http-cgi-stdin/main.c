@@ -124,7 +124,9 @@
  *  - (--abandon) children are left running or uncollected afterwards,
  *  - (JOSE) the CGI did not see the interceptor's stamped header value,
  *  - no completion is seen inside the watchdog period,
- *  - the service loop went around more than MAX_PASSES times, ie, it spun.
+ *  - the service loop went around more than MAX_PASSES times, ie, it spun,
+ *  - any of the server vhost's wsi, the cgi's stdio pipes included, was
+ *    bound to a protocol the server vhost does not have.
  */
 
 #include <libwebsockets.h>
@@ -289,6 +291,8 @@ struct run {
 	int		responses;	/* ... and the whole answers in it */
 	int		cgi_overlap;	/* cgis spawned on a connection whose
 					 * earlier cgi was still running */
+	int		foreign_pcol;	/* srv wsi bound to a protocol that
+					 * srv does not have */
 	lws_usec_t	us_start;
 	lws_usec_t	us_end;
 	struct lws	*cli;
@@ -945,15 +949,31 @@ callback_raw(struct lws *wsi, enum lws_callback_reasons reason,
 /*
  * The cgi mount's protocol: lws_callback_http_dummy() does the work, we only
  * watch the cgis come and go on each connection, since a cgi spawned while
- * the connection's earlier one still runs is what --pipelined must not see
+ * the connection's earlier one still runs is what --pipelined must not see.
+ *
+ * Being srv's first protocol, we are also told of every srv wsi's end,
+ * the cgi's stdio pipes included: each must be bound to one of srv's own
+ * protocols, or a callback looking up its per-vhost data by the wsi's
+ * protocol, the usual way, finds none.
  */
 static int
 callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 	     void *user, void *in, size_t len)
 {
 	struct pss_srv *pss = (struct pss_srv *)user;
+	const struct lws_protocols *p;
 
 	switch (reason) {
+	case LWS_CALLBACK_WSI_DESTROY:
+		p = lws_get_protocol(wsi);
+		if (p && lws_vhost_name_to_protocol(lws_get_vhost(wsi),
+						    p->name) != p) {
+			lwsl_wsi_err(wsi, "bound to protocol %s, not srv's",
+				     p->name);
+			run.foreign_pcol++;
+		}
+		break;
+
 	case LWS_CALLBACK_CGI_PROCESS_ATTACH:
 		if (pss) {
 			if (pss->cgi_live) {
@@ -1233,6 +1253,12 @@ bail:
 	lws_sul_cancel(&sul_wait);
 	lws_context_destroy(context);
 	context = NULL;
+
+	if (run.foreign_pcol) {
+		lwsl_err("--- %d srv wsi bound to another vhost's protocol ---\n",
+			 run.foreign_pcol);
+		ret = 1;
+	}
 
 	return ret;
 }
