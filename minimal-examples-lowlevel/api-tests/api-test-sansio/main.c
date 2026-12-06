@@ -458,7 +458,12 @@ bail:
  * every poll, whatever was asked for, with POLLIN and POLLOUT if they were.
  */
 struct transport {
-	const uint8_t	*rx;
+	/*
+	 * What the peer sent, copied: the transport outlives the case that
+	 * fed it, and lws may read what is left of it after that case's
+	 * buffers are gone
+	 */
+	uint8_t		rx[8192];
 	size_t		rx_len, rx_pos;
 	uint8_t		tx[65536];
 	size_t		tx_len;
@@ -748,10 +753,17 @@ pump(struct lws_context *cx, struct transport *t)
 static int
 feed(struct lws_context *cx, struct transport *t, const void *s, size_t len)
 {
+	if (len > sizeof(t->rx)) {
+		lwsl_err("%s: %u bytes is more than rx[] holds\n", __func__,
+			 (unsigned int)len);
+		return 1;
+	}
+
 	tick(cx);
 	tr_step("rx", (const uint8_t *)s, len);
 
-	t->rx = (const uint8_t *)s;
+	if (len)
+		memcpy(t->rx, s, len);
 	t->rx_len = len;
 	t->rx_pos = 0;
 	t->tx_len = 0;
