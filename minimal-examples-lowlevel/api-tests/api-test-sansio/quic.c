@@ -136,15 +136,24 @@
 
 #if defined(LWS_WITH_GNUTLS)
 /*
- * The groups both ends offer, as the transcripts were recorded with them.
- * Left to NORMAL, a gnutls built with post-quantum support, or a system
- * crypto policy, adds the hybrid ML-KEM groups, which grows the ClientHello
- * and so its CRYPTO frame's length
+ * The groups and signature algorithms both ends offer, in the order the
+ * transcripts were recorded with them.  Left to NORMAL, a gnutls built with
+ * post-quantum support, or a system crypto policy, adds the hybrid ML-KEM
+ * groups, and gnutls 3.8.10 on adds the ML-DSA signatures, either of which
+ * grows the ClientHello and so its CRYPTO frame's length
  */
 #define QT_PRIORITY	"NORMAL:-GROUP-ALL:+GROUP-SECP256R1:+GROUP-SECP384R1:" \
 			"+GROUP-SECP521R1:+GROUP-X25519:+GROUP-X448:" \
 			"+GROUP-FFDHE2048:+GROUP-FFDHE3072:+GROUP-FFDHE4096:" \
-			"+GROUP-FFDHE6144:+GROUP-FFDHE8192"
+			"+GROUP-FFDHE6144:+GROUP-FFDHE8192:" \
+			"-SIGN-ALL:+SIGN-RSA-SHA256:+SIGN-RSA-PSS-SHA256:" \
+			"+SIGN-RSA-PSS-RSAE-SHA256:+SIGN-ECDSA-SECP256R1-SHA256:" \
+			"+SIGN-EDDSA-ED25519:+SIGN-RSA-SHA384:" \
+			"+SIGN-RSA-PSS-SHA384:+SIGN-RSA-PSS-RSAE-SHA384:" \
+			"+SIGN-ECDSA-SECP384R1-SHA384:+SIGN-EDDSA-ED448:" \
+			"+SIGN-RSA-SHA512:+SIGN-RSA-PSS-SHA512:" \
+			"+SIGN-RSA-PSS-RSAE-SHA512:+SIGN-ECDSA-SECP521R1-SHA512:" \
+			"+SIGN-RSA-SHA1:+SIGN-ECDSA-SHA1"
 #endif
 
 /* a long header's type, as v1 numbers them */
