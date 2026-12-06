@@ -2009,10 +2009,15 @@ lws_create_context(const struct lws_context_creation_info *info)
 	 * which addresses share a bucket (see lws_pl_hash()).  It needs the
 	 * platform's random source, and must be set before any listener can
 	 * accept a connection to hash.
+	 *
+	 * It is the platform's even when lws_get_random() is a seeded PRNG
+	 * (lws_fi_random_seed()): nothing outside sees the key, and drawing it
+	 * from the stream would move all that is drawn after it, the CIDs
+	 * and tokens a test reproduces, by whether peer limits are built.
 	 */
 
-	if (lws_get_random(context, context->pl_hash_key,
-			   sizeof(context->pl_hash_key)) !=
+	if (lws_plat_get_random(context, context->pl_hash_key,
+				sizeof(context->pl_hash_key)) !=
 					sizeof(context->pl_hash_key)) {
 		lwsl_cx_err(context, "unable to get random for peer hash");
 		goto bail_libuv_aware;
