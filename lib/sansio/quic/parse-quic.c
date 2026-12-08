@@ -1460,13 +1460,17 @@ lws_quic_frame_permitted(uint64_t type, int level)
 	return 1;
 }
 
+/*
+ * Returns < 0 for an error, 0 for a packet with nothing ack-eliciting, 1 for
+ * one whose ack-eliciting frames are all PING, and 2 for one carrying more
+ */
 int
 lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payload_len, const lws_sockaddr46 *sa46)
 {
 	size_t pos = 0;
 	uint64_t type, offset, len;
 	size_t consumed;
-	int ack_eliciting = 0, acks = 0, pc_seen = 0;
+	int ack_eliciting = 0, carries = 0, acks = 0, pc_seen = 0;
 	uint8_t pc_data[8] = { 0 }; /* only read if pc_seen */
 
 	while (pos < payload_len) {
@@ -2165,7 +2169,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					if (!wsi_child) {
 						/* Skip payload */
 						pos += len;
-						ack_eliciting = 1;
+						ack_eliciting = carries = 1;
 						continue;
 					}
 				}
@@ -2217,7 +2221,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 							      "closed stream %llu",
 							      (unsigned long long)stream_id);
 						pos += len;
-						ack_eliciting = 1;
+						ack_eliciting = carries = 1;
 						continue;
 					}
 
@@ -2461,6 +2465,8 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 		}
 		if (type != LWS_QUIC_FT_PADDING && type != LWS_QUIC_FT_ACK && type != LWS_QUIC_FT_ACK_ECN && type != 0x1c && type != 0x1d) {
 			ack_eliciting = 1;
+			if (type != LWS_QUIC_FT_PING)
+				carries = 1;
 		}
 	}
 
@@ -2478,7 +2484,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 			lws_quic_queue_path_response(nwsi, pc_data, sa46);
 	}
 
-	return ack_eliciting;
+	return ack_eliciting ? 1 + carries : 0;
 }
 
 int
