@@ -782,7 +782,14 @@ lws_tls_server_new_nonblocking(struct lws *wsi, lws_sockfd_type accept_fd)
 
 	gnutls_handshake_set_post_client_hello_function(session, lws_gnutls_server_name_cb);
 
-	lws_gnutls_server_alpn(session, wsi->a.vhost, 0);
+	/*
+	 * A quic session's list is set once, by lws_tls_quic_init(): gnutls
+	 * appends to a session's list rather than replacing it
+	 */
+#if defined(LWS_ROLE_QUIC)
+	if (wsi->role_ops != &role_ops_quic)
+#endif
+		lws_gnutls_server_alpn(session, wsi->a.vhost, 0);
 
 	return 0;
 }
@@ -965,16 +972,29 @@ lws_ssl_client_bio_create(struct lws *wsi)
 			i++;
 		}
 		gnutls_alpn_set_protocols(session, alpn, i, 0);
-	} else if (wsi->a.vhost->tls.alpn_ctx.len) {
+	} else {
+		/* the vhost's list, the part of it this transport carries */
+#if defined(LWS_ROLE_QUIC)
+		int quic = wsi->role_ops == &role_ops_quic;
+		const uint8_t *d = quic ? wsi->a.vhost->tls.alpn_ctx.data_quic :
+					  wsi->a.vhost->tls.alpn_ctx.data;
+		unsigned int len = quic ? wsi->a.vhost->tls.alpn_ctx.len_quic :
+					  wsi->a.vhost->tls.alpn_ctx.len;
+#else
+		const uint8_t *d = wsi->a.vhost->tls.alpn_ctx.data;
+		unsigned int len = wsi->a.vhost->tls.alpn_ctx.len;
+#endif
 		gnutls_datum_t alpn[4];
 		unsigned int i = 0, p = 0;
-		while (p < wsi->a.vhost->tls.alpn_ctx.len && i < 4) {
-			alpn[i].data = &wsi->a.vhost->tls.alpn_ctx.data[p + 1];
-			alpn[i].size = wsi->a.vhost->tls.alpn_ctx.data[p];
+
+		while (p < len && i < 4) {
+			alpn[i].data = (uint8_t *)&d[p + 1];
+			alpn[i].size = d[p];
 			p += alpn[i].size + 1;
 			i++;
 		}
-		gnutls_alpn_set_protocols(session, alpn, i, 0);
+		if (i)
+			gnutls_alpn_set_protocols(session, alpn, i, 0);
 	}
 
 	return 0;

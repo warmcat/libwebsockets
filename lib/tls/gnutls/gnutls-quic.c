@@ -393,36 +393,19 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 		}
 	}
 
-	if (wsi->alpn[0]) {
-		gnutls_datum_t alpn[4];
-		unsigned int i = 0;
-		char *p = wsi->alpn;
-		char *end = p + strlen(p);
-		
-		while (p < end && i < 4) {
-			char *comma = strchr(p, ',');
-			alpn[i].data = (uint8_t *)p;
-			if (comma) {
-				alpn[i].size = (unsigned int)lws_ptr_diff_size_t(comma, p);
-				p = comma + 1;
-			} else {
-				alpn[i].size = (unsigned int)lws_ptr_diff_size_t(end, p);
-				p = end;
-			}
-			/*
-			 * gnutls only uses the sizes... wsi->alpn is the wsi's
-			 * own storage and writing NULs into it would leave any
-			 * later reader (a retry, or the TCP-TLS copy of this
-			 * loop) seeing only the first protocol
-			 */
-			i++;
-		}
-		gnutls_alpn_set_protocols(session, alpn, i, GNUTLS_ALPN_MANDATORY);
-	} else if (wsi->a.vhost && wsi->a.vhost->tls.alpn_ctx.len_quic) {
+	/*
+	 * A client's session has its list already, from lws_client_create_tls()
+	 * filtered to what quic carries: gnutls_alpn_set_protocols() appends to
+	 * a session's list rather than replacing it, so setting it again here
+	 * offered "h3" and an empty name, which RFC7301 3.1 forbids and peers
+	 * reject as a decode_error.  A server's session gets the part of its
+	 * vhost's list quic carries, here only.
+	 */
+	if (!lwsi_role_client(wsi) && wsi->a.vhost &&
+	    wsi->a.vhost->tls.alpn_ctx.len_quic) {
 		gnutls_datum_t alpn[4];
 		unsigned int i = 0, p = 0;
 
-		/* the part of the vhost's list quic carries */
 		while (p < wsi->a.vhost->tls.alpn_ctx.len_quic && i < 4) {
 			alpn[i].data = &wsi->a.vhost->tls.alpn_ctx.data_quic[p + 1];
 			alpn[i].size = wsi->a.vhost->tls.alpn_ctx.data_quic[p];
