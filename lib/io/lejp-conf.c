@@ -1345,11 +1345,22 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 		struct lws_protocol_vhost_options *pvo_cur;
 		int wild1 = ctx->wild[1];
 		int lvl_start = 1;
-		int lvl, start, len, next_p;
+		int lvl, start, len, next_p, pl, arr;
 		char key_buf[128];
 
 		if (a->chunk)
 			goto dostring;
+
+		/*
+		 * A value that is itself an array element, eg, one of
+		 * "paths": ["a", "b"], gets its own pvo each time, named
+		 * without the "[]", so the user can walk them with
+		 * lws_pvo_search().  Finding the pvo by name, as below, left
+		 * only the last element, under "paths[]".
+		 */
+		pl = (int)strlen(ctx->path);
+		arr = pl > 2 && ctx->path[pl - 2] == '[' &&
+				ctx->path[pl - 1] == ']';
 
 		/* Find the largest stack level that is <= wild1 */
 		for (lvl = 1; lvl < ctx->sp; lvl++) {
@@ -1364,7 +1375,7 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 		/* Iterate through the stack to build the PVO tree */
 		for (lvl = lvl_start; lvl < ctx->sp; lvl++) {
 			start = (unsigned char)ctx->st[lvl].p;
-			next_p = (lvl + 1 < ctx->sp) ? (unsigned char)ctx->st[lvl+1].p : (int)strlen(ctx->path);
+			next_p = (lvl + 1 < ctx->sp) ? (unsigned char)ctx->st[lvl+1].p : pl;
 
 			if (next_p <= start)
 				continue; /* Skip empty or invalid levels (e.g. string value level) */
@@ -1379,6 +1390,10 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 			if (ctx->path[next_p - 1] == '.')
 				len--; /* Exclude the trailing dot */
 
+			/* the array element's own level: drop its "[]" */
+			if (arr && next_p == pl)
+				len -= 2;
+
 			if (len <= 0)
 				continue;
 
@@ -1388,9 +1403,13 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 			memcpy(key_buf, &ctx->path[start], (size_t)len);
 			key_buf[len] = '\0';
 
-			/* Find or create the PVO at this level */
+			/*
+			 * Find or create the PVO at this level: an array
+			 * element is always a new one
+			 */
 			pvo_cur = (struct lws_protocol_vhost_options *)pvo_parent->options;
-			while (pvo_cur && strcmp(pvo_cur->name, key_buf)) {
+			while (pvo_cur && ((arr && next_p == pl) ||
+					   strcmp(pvo_cur->name, key_buf))) {
 				pvo_cur = (struct lws_protocol_vhost_options *)pvo_cur->next;
 			}
 

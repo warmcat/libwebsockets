@@ -6,8 +6,9 @@
  * This file is made available under the Creative Commons CC0 1.0
  * Universal Public Domain Dedication.
  *
- * tests for lejp-conf scoped ${define} substitution preprocessing, and the
- * global tls policy keys, using the public lwsws config apis
+ * tests for lejp-conf scoped ${define} substitution preprocessing, the
+ * global tls policy keys, and protocol options given as arrays, using the
+ * public lwsws config apis
  */
 
 #include <libwebsockets.h>
@@ -165,6 +166,53 @@ rej_check(const struct lws_context_creation_info *info, int expect_count,
 
 	return 0;
 }
+
+/*
+ * A protocol that notes the pvos the vhost config gave it: "paths" is a JSON
+ * array of strings there, which must arrive as one "paths" pvo for each
+ * element
+ */
+static const char * const arr_expected[] = { "a/", "b/", "c/" };
+static int arr_seen[LWS_ARRAY_SIZE(arr_expected)], arr_unexpected, arr_after;
+
+static int
+callback_arr(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+	     void *in, size_t len)
+{
+	const struct lws_protocol_vhost_options *pvo =
+				(const struct lws_protocol_vhost_options *)in;
+	const char *cp;
+	size_t n;
+
+	(void)wsi;
+	(void)user;
+	(void)len;
+
+	if (reason != LWS_CALLBACK_PROTOCOL_INIT || !in)
+		return 0;
+
+	/* a plain string after the array is still itself */
+	if (!lws_pvo_get_str(in, "after", &cp) && !strcmp(cp, "z"))
+		arr_after = 1;
+
+	while ((pvo = lws_pvo_search(pvo, "paths"))) {
+		for (n = 0; n < LWS_ARRAY_SIZE(arr_expected); n++)
+			if (pvo->value && !strcmp(pvo->value, arr_expected[n]))
+				break;
+		if (n == LWS_ARRAY_SIZE(arr_expected))
+			arr_unexpected++;
+		else
+			arr_seen[n]++;
+		pvo = pvo->next;
+	}
+
+	return 0;
+}
+
+static const struct lws_protocols protocols_arr[] = {
+	{ "arr", callback_arr, 0, 0, 0, NULL, 0 },
+	LWS_PROTOCOL_LIST_TERM
+};
 
 static int
 fail(const char *name, const char *why)
@@ -452,6 +500,67 @@ int main(int argc, const char **argv)
 		lwsac_free(&defs.ac);
 		lws_context_destroy(cx);
 done_vh:
+		;
+	}
+
+	/*
+	 * 8a: a protocol's option that is a JSON array of strings reaches it
+	 * as one pvo of that name for each element
+	 */
+
+	{
+		static char arena[8192];
+		struct lws_context_creation_info i;
+		struct lws_context *cx;
+		char conf[384], *cs = arena;
+		int len = (int)sizeof(arena);
+		size_t n;
+
+		lws_snprintf(conf, sizeof(conf),
+			"{\n\"vhosts\": [{\n"
+			  "\"name\": \"arr-vh\",\n"
+			  "\"port\": \"%u\",\n"
+			  "\"interface\": \"127.0.0.1\",\n"
+			  "\"ws-protocols\": [{\n"
+			    "\"arr\": {\n"
+			      "\"paths\": [\"a/\", \"b/\", \"c/\"],\n"
+			      "\"after\": \"z\"\n"
+			    "}\n"
+			  "}]\n"
+			"}]}\n", LEJP_CONF_VH_PORT);
+
+		if (setup_case("pvo-array", "{}\n", "vh", conf))
+			return fail("pvo-array", "setup");
+
+		memset(&i, 0, sizeof(i));
+		i.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+		i.port = CONTEXT_PORT_NO_LISTEN;
+		i.protocols = protocols_arr;
+
+		cx = lws_create_context(&i);
+		if (!cx) {
+			e += fail("pvo-array", "no context");
+			goto done_arr;
+		}
+
+		if (lwsws_get_config_vhosts(cx, &i, "test-lejp-conf/pvo-array",
+					    &cs, &len))
+			e += fail("pvo-array", "vhosts parse failed");
+		else if (lws_protocol_init(cx))
+			e += fail("pvo-array", "protocol init failed");
+		else {
+			for (n = 0; n < LWS_ARRAY_SIZE(arr_seen); n++)
+				if (arr_seen[n] != 1)
+					e += fail("pvo-array",
+						  "array element not one pvo");
+			if (arr_unexpected)
+				e += fail("pvo-array", "unexpected pvo value");
+			if (!arr_after)
+				e += fail("pvo-array", "pvo after the array");
+		}
+
+		lws_context_destroy(cx);
+done_arr:
 		;
 	}
 

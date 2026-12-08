@@ -331,6 +331,11 @@ The "x":"y" parameters like "status":"ok" are made available to the protocol dur
 LWS_CALLBACK_PROTOCOL_INIT (in is a pointer to a linked list of struct lws_protocol_vhost_options
 containing the name and value pointers).
 
+A parameter may also be an array of strings, like "paths": ["a/", "b/"].  The
+protocol then gets one entry named "paths" for each element, in no particular
+order, which it can walk with `lws_pvo_search()`, continuing from each hit's
+`next`.
+
 To indicate that a protocol should be used when no Protocol: header is sent
 by the client, you can use "default": "1"
 ```
