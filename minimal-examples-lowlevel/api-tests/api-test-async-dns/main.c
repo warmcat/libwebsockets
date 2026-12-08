@@ -642,7 +642,7 @@ bail:
 #define SC_FOREIGN_TICKS	10	/* > the 300ms first async-dns retry */
 #define SC_DEADLINE_TICKS	120	/* ~6s */
 #define SC_TTL0_TICKS		4	/* < the 300ms first async-dns retry */
-#define SC_TID_NAMES		16	/* address lookups in the tid leg */
+#define SC_TID_NAMES		32	/* address lookups in the tid leg */
 #define SC_PORT_NAMES		8	/* address lookups in the port leg */
 #define SC_BURST_NAMES		64	/* address lookups in the burst leg */
 #define SC_MAX_QUERIES		(SC_BURST_NAMES * 4)
@@ -905,7 +905,11 @@ sc_check_tids(void)
 		return 1;
 	}
 
-	/* 2^-16 chance this fails when the tid is random */
+	/*
+	 * A random tid has b0 clear half the time, so this fails 1 run in
+	 * 2^SC_TID_NAMES.  At 16 that was often enough to be seen across the
+	 * Sai builds; at 32 it isn't.  The old scheme always cleared it.
+	 */
 	if (!a_odd) {
 		lwsl_err("%s: no A question's tid has b0 set\n", __func__);
 		return 1;
