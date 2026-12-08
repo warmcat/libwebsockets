@@ -932,6 +932,7 @@ struct lws_quic_netconn {
 	lws_usec_t		rx_app_largest_us;	/* when the largest App PN came */
 	uint8_t			rx_ack_eliciting_count;    /* eliciting pkts since last App ACK sent */
 	uint8_t			ack_delay_armed;	    /* ack_delay_sul is currently scheduled */
+	uint8_t			rx_app_carried;	    /* an App pkt we owe an ACK held more than PING */
 
 	/* RTT Tracking */
 	lws_usec_t		smoothed_rtt;

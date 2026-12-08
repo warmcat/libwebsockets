@@ -4848,6 +4848,8 @@ lws_quic_rx_dgram(struct lws *wsi, uint8_t *buf, size_t len,
 						goto next_packet;
 #endif
 					qn->needs_ack[pn_space] = 1;
+					if (pn_space == LWS_QUIC_LEVEL_APP && parse_res > 1)
+						qn->rx_app_carried = 1;
 
 					if (pn_space != LWS_QUIC_LEVEL_APP ||
 					    !qn->handshake_done) {
@@ -5652,6 +5654,33 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			} lws_end_foreach_dll_safe(d, d1);
 		}
 
+		/*
+		 * An end only acking, with nothing of its own in flight, has no
+		 * timer of its own running: if the peer's packets stop coming,
+		 * eg, they went to our old address after a NAT rebinding and
+		 * were dropped, it never sends again and the peer never learns
+		 * where it went.  So, RFC 9000 13.2.1, a packet of only ACKs
+		 * then carries a PING too.  That keeps one in flight, about one
+		 * an RTT, and its PTO sends again from wherever we are now.
+		 * Only while what we ack carried more than PINGs: two ends both
+		 * answering a PING with one would keep a quiet connection up.
+		 */
+		if (level == LWS_QUIC_LEVEL_APP && ack_due && !ack_only &&
+		    qn->rx_app_carried &&
+		    qn->handshake_confirmed && !qn->pending_tx[level].count &&
+		    !qn->in_flight[level].count) {
+			struct lws_quic_tx_frame *ping = lws_zalloc(sizeof(*ping),
+								  "ack ping");
+
+			/* without it, this packet is the ACK alone, as before */
+			if (ping) {
+				ping->type = LWS_QUIC_FT_PING;
+				lws_quic_dbg_1rtt_account(qn, ping, "ack-ping");
+				lws_dll2_add_tail(&ping->list,
+						  &qn->pending_tx[level]);
+			}
+		}
+
 		/* 1.5 Generate ACK frame if needed */
 		int has_ack = 0;
 		int skip_ack_for_dest = 0;
@@ -5816,6 +5845,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				qn->ack_delay_armed = 0;
 				qn->rx_ack_eliciting_count = 0;
 				qn->rx_ack_eliciting_since_us = 0;
+				qn->rx_app_carried = 0;
 			}
                         has_ack = 1;
 			if (pn_space == LWS_QUIC_LEVEL_APP) {
