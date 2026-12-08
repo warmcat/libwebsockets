@@ -93,6 +93,9 @@ struct vhd_login {
 							 * csrf cookie must outlive the
 							 * short JWT to guard renewal. */
 
+	/* our pvos, for the "bypass-paths" among them */
+	const struct lws_protocol_vhost_options *pvo;
+
 	int                     unauth_allow;
 	int                     trust_forwarded_proto;	/* honour a proxy's
 							 * X-Forwarded-Proto at
@@ -2557,6 +2560,7 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 
 		vhd->context = lws_get_context(wsi);
 		vhd->vhost = lws_get_vhost(wsi);
+		vhd->pvo = (const struct lws_protocol_vhost_options *)in;
 		lws_pthread_mutex_init(&vhd->lock);
 
 		vhd->cookie_name = "auth_session";
@@ -2904,6 +2908,23 @@ callback_lws_login(struct lws *wsi, enum lws_callback_reasons reason,
 #endif
 				return 1; /* Request intercept to serve 403 */
 			}
+		}
+
+		/*
+		 * Paths the config excuses are let through for anybody,
+		 * without looking for a session: whoever it is goes on as
+		 * anonymous, as on an unauth-allow mount.  The whitelist
+		 * above still applies to them.
+		 */
+		if (lws_http_interceptor_bypass(wsi, vhd->pvo,
+						"bypass-paths")) {
+			lws_login_inject_state(wsi, NULL, -1,
+					       LWS_LOGIN_STATE_ANON,
+					       service_name);
+			lwsl_info("%s: ALLOWING UNASKED (bypass-paths)\n",
+				  __func__);
+
+			return 0;
 		}
 
 		/*

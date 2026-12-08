@@ -2552,9 +2552,17 @@ lws_http_evaluate_interceptors(struct lws *wsi,
 		goto done;
 	}
 
+	/* what lws_http_interceptor_bypass() matches, while they are asked */
+	wsi->http.interceptor_uri = *uri_ptr;
+	wsi->http.interceptor_uri_len = *uri_len;
+
 	r = lws_http_interceptor_chain(wsi, gate, &im);
 	if (!r && route != gate)
 		r = lws_http_interceptor_chain(wsi, route, &im);
+
+	wsi->http.interceptor_uri = NULL;
+	wsi->http.interceptor_uri_len = 0;
+
 	if (r < 0)
 		return -1;
 
@@ -2587,12 +2595,62 @@ lws_http_interceptors_reset(struct lws *wsi)
 	wsi->http.interceptor_route = NULL;
 	wsi->http.interceptor_result = NULL;
 	wsi->http.interceptor_gated = NULL;
+	wsi->http.interceptor_uri = NULL;
+	wsi->http.interceptor_uri_len = 0;
 }
 
 const struct lws_http_mount *
 lws_http_interceptor_gated_mount(struct lws *wsi)
 {
 	return wsi->http.interceptor_gated;
+}
+
+/*
+ * The paths are matched against the part of the request path after the gated
+ * mount's mountpoint, which lws has already url-decoded and cleaned of "//",
+ * "/./" and "/../".  A path matches where it starts a path element, so
+ * "snapshot/" excuses /git/myrepo/snapshot/x.tar.gz behind a mount at /git,
+ * and not /git/myrepo/mysnapshot/x.
+ */
+
+int
+lws_http_interceptor_bypass(struct lws *wsi,
+			    const struct lws_protocol_vhost_options *pvo,
+			    const char *name)
+{
+	const struct lws_http_mount *m = wsi->http.interceptor_gated;
+	const char *u = wsi->http.interceptor_uri, *e, *p, *b;
+	size_t bl;
+
+	/* only inside LWS_CALLBACK_HTTP_INTERCEPTOR_CHECK, for its mount */
+	if (!m || !u || wsi->http.interceptor_uri_len < (int)m->mountpoint_len ||
+	    strncmp(u, m->mountpoint, m->mountpoint_len))
+		return 0;
+
+	e = u + wsi->http.interceptor_uri_len;
+	u += m->mountpoint_len;
+	if (u < e && *u == '/')
+		u++;
+
+	while ((pvo = lws_pvo_search(pvo, name))) {
+		b = pvo->value;
+		pvo = pvo->next;
+
+		if (!b)
+			continue;
+		if (*b == '/')
+			b++;
+		/* an empty path would excuse everything: it excuses nothing */
+		bl = strlen(b);
+		if (!bl)
+			continue;
+
+		for (p = u; lws_ptr_diff_size_t(e, p) >= bl; p++)
+			if ((p == u || p[-1] == '/') && !strncmp(p, b, bl))
+				return 1;
+	}
+
+	return 0;
 }
 
 /*

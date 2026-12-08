@@ -593,6 +593,13 @@ struct _lws_http_mode_related {
 	 * lws_http_interceptor_gated_mount())
 	 */
 	const struct lws_http_mount *interceptor_gated;
+	/*
+	 * The request's path, only while its interceptor chains are being
+	 * asked: afterwards it may have been repointed at the interceptor
+	 * (see lws_http_interceptor_bypass())
+	 */
+	const char *interceptor_uri;
+	int interceptor_uri_len;
 };
 
 

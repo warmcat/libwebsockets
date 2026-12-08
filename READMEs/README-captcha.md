@@ -40,6 +40,34 @@ The plugin is configured via per-vhost options (PVOs) under the protocol name `l
 | `post-delay-ms` | Delay after "Continue" button is pressed. | 3000 |
 | `status` | Status message to display. | "ok" |
 | `stats-logging` | Whether to emit once-a-minute status logging | 0 |
+| `bypass-paths` | Array of paths that are let through without any challenge, see below. | - |
+
+### Letting some paths through unchallenged
+
+Some of what a gated mount serves may not be worth a challenge, and may be
+fetched by scripts that cannot answer one: eg, release tarballs that are
+served from a cache.  `bypass-paths` lists paths the captcha lets through for
+anybody, without looking at their cookies:
+
+```json
+            "lws_captcha_ratelimit": {
+                ...
+                "bypass-paths": [ "snapshot/" ]
+            }
+```
+
+Each is compared to the request path after the mountpoint of the gated mount
+(the one with the `interceptor-path`), and matches where it starts any path
+element.  With the gated mount at `/git`, `snapshot/` lets through
+`/git/myrepo/snapshot/myrepo-main.tar.gz`, but not `/git/myrepo/mysnapshot/x`
+nor `/git/myrepo/log?h=snapshot/x`.  A leading `/` is ignored.  The list
+applies to every mount on the vhost this captcha gates.
+
+Give as much of the path as identifies what you mean: `snapshot/` also
+matches a directory of that name anywhere else under the mount.
+
+Each interceptor has its own list.  If the mount's chain goes on to another
+interceptor, eg, `lws-login`, the request still has to pass that one.
 
 ## Stacking with `lws-login`
 

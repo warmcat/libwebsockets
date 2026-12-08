@@ -69,6 +69,8 @@ struct vhd_interceptor {
 	lws_sorted_usec_list_t		sul_stats;
 	struct lws_interceptor_cidr	*cidr_head;
 	int				stats_logging;
+	/* our pvos, for the "bypass-paths" among them */
+	const struct lws_protocol_vhost_options *pvo;
 };
 
 struct pss_interceptor {
@@ -454,6 +456,16 @@ lws_interceptor_check(struct lws *wsi, const struct lws_protocols *prot)
 	 */
 	if (vhd->auth_header_name)
 		lws_http_zap_header(wsi, vhd->auth_header_name);
+
+	/*
+	 * Paths the config excuses are let through for anybody, unasked: the
+	 * onward header says nobody was identified.
+	 */
+	if (lws_http_interceptor_bypass(wsi, vhd->pvo, "bypass-paths")) {
+		lws_interceptor_inject_header(wsi, vhd, NULL);
+
+		return 0;
+	}
 
 	lws_interceptor_init_jwt_cookie(&ck, vhd, NULL, vhd->cookie_name,
 					LWS_INTERCEPTOR_PUR_PASS);
@@ -865,6 +877,7 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 		vhd->jwt_audience	= "lws";
 		lws_strncpy(vhd->jwt_alg, "HS256", sizeof(vhd->jwt_alg));
 		vhd->ops		= ops;
+		vhd->pvo		= (const struct lws_protocol_vhost_options *)in;
 
 		if (!lws_pvo_get_str(in, "jwt-issuer", &vhd->jwt_issuer))
 			lwsl_vhost_info(vhd->vhost, "Using default jwt-issuer");

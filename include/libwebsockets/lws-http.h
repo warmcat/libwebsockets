@@ -120,6 +120,33 @@ lws_find_mount_by_mountpoint(struct lws_vhost *vh, const char *mountpoint);
  */
 LWS_VISIBLE LWS_EXTERN const struct lws_http_mount *
 lws_http_interceptor_gated_mount(struct lws *wsi);
+
+/**
+ * lws_http_interceptor_bypass() - Is the request's path one the interceptor
+ *					is told to let through unasked
+ *
+ * \param wsi:		the request's wsi
+ * \param pvo:		the interceptor protocol's pvos
+ * \param name:		the name of the pvos holding the paths, eg,
+ *			"bypass-paths"
+ *
+ * For use in LWS_CALLBACK_HTTP_INTERCEPTOR_CHECK.  Each pvo in the list
+ * called \p name holds one path, as an lwsws JSON array of strings produces.
+ * Returns nonzero if one of them matches the request's path after the
+ * mountpoint of the mount the interceptor is being asked about
+ * (lws_http_interceptor_gated_mount()), at the start of any of its path
+ * elements: with the mount at "/git", "snapshot/" matches
+ * "/git/myrepo/snapshot/x.tar.gz".  A leading '/' on either is ignored, and
+ * an empty path matches nothing.  Returns 0 outside of that callback.
+ *
+ * An interceptor that lets such a request through does it for anybody: use
+ * it only for paths whose content needs no protection from that
+ * interceptor, and give as much of the path as identifies them.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_http_interceptor_bypass(struct lws *wsi,
+			    const struct lws_protocol_vhost_options *pvo,
+			    const char *name);
 #endif
 
 /**
