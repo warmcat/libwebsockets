@@ -110,9 +110,11 @@ lws_interceptor_cidrs_parse(struct vhd_interceptor *vhd,
 
 		if (!pvo->value || lws_parse_cidr(pvo->value, &cidr->sa46,
 						  &cidr->len)) {
-			lwsl_vhost_err(vhd->vhost, "%s: Bad %s CIDR %s",
-				       __func__, name,
-				       pvo->value ? pvo->value : "(null)");
+			lwsl_vhost_err(vhd->vhost, "Bad %s CIDR %s%s", name,
+				       pvo->value ? pvo->value : "(null)",
+				       pvo->value && strchr(pvo->value, ':') ?
+				       " (an IPv6 net needs its \"::\", eg, "
+				       "2001:db8:1:2::/62)" : "");
 			free(cidr);
 			return 1;
 		}
@@ -990,9 +992,6 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!lws_pvo_get_str(in, "stats-logging", &cp))
 			vhd->stats_logging = !!atoi(cp);
 
-		lws_sul_schedule(vhd->context, 0, &vhd->sul_stats,
-				 stats_cb, 60LL * LWS_USEC_PER_SEC);
-
 		if (!lws_pvo_get_str(in, "auth-header-name", &vhd->auth_header_name))
 			lwsl_vhost_info(vhd->vhost, "Auth header injection enabled: %s",
 				  vhd->auth_header_name);
@@ -1004,8 +1003,13 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 						&vhd->cidr_head) ||
 		    lws_interceptor_cidrs_parse(vhd, in, "bypass-cidrs",
 						&vhd->bypass_cidr_head)) {
+			/*
+			 * Failing, lws frees vhd and sends us no
+			 * PROTOCOL_DESTROY: nothing of ours may outlive it
+			 */
 			lws_interceptor_cidrs_destroy(&vhd->cidr_head);
 			lws_interceptor_cidrs_destroy(&vhd->bypass_cidr_head);
+			lws_jwk_destroy(&vhd->jwk);
 			return -1;
 		}
 
@@ -1019,6 +1023,10 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 					"use \"bypass-cidrs\" to let nets "
 					"through unasked",
 					ops ? ops->name : "?");
+
+		/* only once nothing can fail: the sul is in vhd */
+		lws_sul_schedule(vhd->context, 0, &vhd->sul_stats,
+				 stats_cb, 60LL * LWS_USEC_PER_SEC);
 		break;
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:

@@ -25,6 +25,11 @@ nets:
 | `-p` | `10.199.0.0/16`, not us | `127.0.0.0/8`, which is lws-login's option, not the captcha's |
 | `--port-lan` | `127.0.0.0/8`, `::1/128`, where we connect from | - |
 
+A third vhost, not listening, gives its captcha `2001:db8:1:2/62`, an IPv6
+net without its `::`.  The captcha must refuse to start, and leave nothing of
+its own behind for the steps' timers to walk into: an ASan or valgrind run
+catches one that does.
+
 Every step is one anonymous GET that also sends `x-lws-login-*` headers of
 its own, claiming to be an admin.
 

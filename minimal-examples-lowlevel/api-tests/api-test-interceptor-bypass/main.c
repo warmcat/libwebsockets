@@ -28,6 +28,11 @@
  * connect from; the first's holds a net we are not on, and a "whitelist",
  * which is lws-login's option, not the captcha's, holding loopback.
  *
+ * A third vhost, not listening, gives its captcha an IPv6 net written
+ * without its "::".  That captcha must refuse to start, leaving nothing of
+ * its own behind, eg, a scheduled timer in the vhost data lws then frees:
+ * the steps' own timers would walk into it.
+ *
  * Each step is one GET from a fresh, anonymous client connection that also
  * claims to be somebody with x-lws-login-* headers of its own.  It either
  * reaches the app, or is taken by the interceptor the step names.  What
@@ -112,7 +117,7 @@ static const char jwk_captcha[] =
 	"{\"kty\":\"oct\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}";
 
 static struct lws_context *cx;
-static struct lws_vhost *vh_cli;
+static struct lws_vhost *vh_cli, *vh_bad;
 static struct lws *current_wsi;
 static lws_sorted_usec_list_t sul_next, sul_watchdog;
 static int port = 7681, port_lan = 7682, step = -1, fails, done;
@@ -422,6 +427,10 @@ static struct lws_protocol_vhost_options
 	pvo_cl_cidr4	= { &pvo_cl_cidr6, NULL, "bypass-cidrs", "127.0.0.0/8" },
 	pvo_captcha_lan	= { NULL, &pvo_cl_cidr4, "lws_captcha_ratelimit", "" },
 
+	/* the same captcha, given a net it must refuse to start with */
+	pvo_cb_cidr	= { &pvo_c_jwk, NULL, "bypass-cidrs", "2001:db8:1:2/62" },
+	pvo_captcha_bad	= { NULL, &pvo_cb_cidr, "lws_captcha_ratelimit", "" },
+
 	pvo_l_bypass	= { NULL, NULL, "bypass-paths", "open/" },
 	pvo_l_asu	= { &pvo_l_bypass, NULL, "auth-server-url",
 			    "https://auth.invalid/login" },
@@ -491,6 +500,16 @@ int main(int argc, const char **argv)
 		goto bail;
 	}
 
+	info.vhost_name		= "app-bad";
+	info.port		= CONTEXT_PORT_NO_LISTEN;
+	info.mounts		= NULL;
+	info.pvo		= &pvo_captcha_bad;
+	vh_bad = lws_create_vhost(cx, &info);
+	if (!vh_bad) {
+		lwsl_err("app-bad vhost creation failed\n");
+		goto bail;
+	}
+
 	info.vhost_name		= "cli";
 	info.port		= CONTEXT_PORT_NO_LISTEN;
 	info.pprotocols		= pprotocols_cli;
@@ -508,6 +527,14 @@ int main(int argc, const char **argv)
 
 	while (n >= 0 && !done)
 		n = lws_service(cx, 0);
+
+	/* the captcha with the bad net was refused, and kept nothing */
+	if (lws_protocol_vh_priv_get(vh_bad,
+			lws_vhost_name_to_protocol(vh_bad,
+						   "lws_captcha_ratelimit"))) {
+		lwsl_err("captcha started with a bad bypass-cidrs net\n");
+		fails++;
+	}
 
 bail:
 	lws_sul_cancel(&sul_next);
