@@ -19,6 +19,8 @@ This plugin is configured entirely by Per-Vhost Options (PVOs):
 | `asset-dir` | Path to the directory where static web assets shown for captcha portals (HTML/CSS) live. |
 | `pre-delay-ms` | Time in milliseconds to delay before the captcha interaction button appears to the user. |
 | `post-delay-ms` | Time in milliseconds to delay processing after the user has submitted the captcha. |
+| `bypass-paths` | Array of paths under the gated mount that are let through without a challenge, see [README-captcha.md](../../READMEs/README-captcha.md). |
+| `bypass-cidrs` | Array of nets, eg, `[ "10.199.0.0/16" ]`, whose peers are let through without a challenge.  Unlike `lws-login`'s `whitelist`, it refuses nobody.  See [README-captcha.md](../../READMEs/README-captcha.md). |
 ## Stacking with `lws-login`
 
 When `captcha_ratelimit` works in sequence with authentication interceptors like `lws-login`, unauthenticated public guests must endure the captcha delays prior to attempting log-in operations or browsing unauthenticated domains. If a user is already fundamentally logged into your application ecosystem, repeatedly forcing a captcha check hinders experience.

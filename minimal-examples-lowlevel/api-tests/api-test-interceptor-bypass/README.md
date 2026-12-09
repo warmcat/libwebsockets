@@ -4,6 +4,9 @@ The `bypass-paths` option of the `lws_captcha_ratelimit` and `lws-login`
 interceptors: paths the interceptor lets through for anybody, without asking
 them anything.  Both plugins are built into the test.
 
+And the captcha's `bypass-cidrs` option: nets whose peers it lets through
+unasked, whatever the path.
+
 A path is matched against the request path after the gated mount's
 mountpoint, where a path element starts.  Each interceptor has its own list,
 so a path one excuses still meets the next interceptor in the mount's chain.
@@ -13,6 +16,14 @@ so a path one excuses still meets the next interceptor in the mount's chain.
 | `/cap` | the captcha | `snapshot/`, `/pub/` |
 | `/login` | lws-login | `open/` |
 | `/both` | the captcha, then lws-login | as above |
+
+All three are served on two listeners, whose captchas differ only in their
+nets:
+
+| Listener | Captcha `bypass-cidrs` | Captcha `whitelist` |
+|---|---|---|
+| `-p` | `10.199.0.0/16`, not us | `127.0.0.0/8`, which is lws-login's option, not the captcha's |
+| `--port-lan` | `127.0.0.0/8`, `::1/128`, where we connect from | - |
 
 Every step is one anonymous GET that also sends `x-lws-login-*` headers of
 its own, claiming to be an admin.
@@ -32,6 +43,10 @@ its own, claiming to be an admin.
 | login-unlisted | `/login/repo/tree/x` | lws-login's redirect to log in |
 | both-snapshot | `/both/repo/snapshot/x` | lws-login's redirect: the captcha excused it, lws-login did not |
 | both-open | `/both/repo/open/x` | the challenge page |
+| lan-cap | `/cap/repo/tree/x`, to `--port-lan` | the app |
+| lan-login | `/login/repo/tree/x`, to `--port-lan` | lws-login's redirect: its nets are its own |
+| lan-both | `/both/repo/tree/x`, to `--port-lan` | lws-login's redirect: the captcha excused it, lws-login did not |
+| lan-both-open | `/both/repo/open/x`, to `--port-lan` | the app, told the visitor is anonymous: both excused it |
 
 ## build
 
@@ -42,7 +57,7 @@ its own, claiming to be an admin.
 ## usage
 
 ```
-$ ./lws-api-test-interceptor-bypass -p 7681 --assets ../plugins/protocol_lws_captcha_ratelimit/captcha-assets
+$ ./lws-api-test-interceptor-bypass -p 7681 --port-lan 7682 --assets ../plugins/protocol_lws_captcha_ratelimit/captcha-assets
 ...
 [2026/12/08 09:16:08:5857] U: Completed: OK
 ```

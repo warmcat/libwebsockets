@@ -31,9 +31,11 @@ if (requirements)
 	endif()
 
 	lws_get_free_port(PORT_INTERCEPTOR_BYPASS)
+	lws_get_free_port(PORT_INTERCEPTOR_BYPASS_LAN)
 
 	add_test(NAME api-test-interceptor-bypass
 		 COMMAND ${SAMP} -p ${PORT_INTERCEPTOR_BYPASS}
+			 --port-lan ${PORT_INTERCEPTOR_BYPASS_LAN}
 			 --assets ${CMAKE_SOURCE_DIR}/plugins/protocol_lws_captcha_ratelimit/captcha-assets)
 	set_tests_properties(api-test-interceptor-bypass PROPERTIES
 			     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}

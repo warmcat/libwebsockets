@@ -67,7 +67,10 @@ struct vhd_interceptor {
 	int				always_pass;
 
 	lws_sorted_usec_list_t		sul_stats;
+	/* a pass cookie from another address on these nets is still good */
 	struct lws_interceptor_cidr	*cidr_head;
+	/* peers on these nets are let through unasked */
+	struct lws_interceptor_cidr	*bypass_cidr_head;
 	int				stats_logging;
 	/* our pvos, for the "bypass-paths" among them */
 	const struct lws_protocol_vhost_options *pvo;
@@ -86,6 +89,81 @@ struct pss_interceptor {
 	 */
 	char				redirect_uri[512];
 };
+
+/*
+ * Every pvo called name holds one CIDR, as an lwsws JSON array of strings
+ * gives them, prepended to *head.  A bad one fails the whole config.
+ */
+static int
+lws_interceptor_cidrs_parse(struct vhd_interceptor *vhd,
+			    const struct lws_protocol_vhost_options *pvo,
+			    const char *name, struct lws_interceptor_cidr **head)
+{
+	struct lws_interceptor_cidr *cidr;
+
+	while ((pvo = lws_pvo_search(pvo, name))) {
+		cidr = malloc(sizeof(*cidr));
+		if (!cidr) {
+			lwsl_vhost_err(vhd->vhost, "%s: OOM", __func__);
+			return 1;
+		}
+
+		if (!pvo->value || lws_parse_cidr(pvo->value, &cidr->sa46,
+						  &cidr->len)) {
+			lwsl_vhost_err(vhd->vhost, "%s: Bad %s CIDR %s",
+				       __func__, name,
+				       pvo->value ? pvo->value : "(null)");
+			free(cidr);
+			return 1;
+		}
+
+		cidr->next = *head;
+		*head = cidr;
+		pvo = pvo->next;
+	}
+
+	return 0;
+}
+
+static void
+lws_interceptor_cidrs_destroy(struct lws_interceptor_cidr **head)
+{
+	struct lws_interceptor_cidr *cidr;
+
+	while (*head) {
+		cidr = *head;
+		*head = cidr->next;
+		free(cidr);
+	}
+}
+
+static int
+lws_interceptor_cidrs_match(const struct lws_interceptor_cidr *cidr,
+			    const lws_sockaddr46 *sa46)
+{
+	for (; cidr; cidr = cidr->next)
+		if (!lws_sa46_on_net(sa46, &cidr->sa46, cidr->len))
+			return 1;
+
+	return 0;
+}
+
+/*
+ * Is the peer, as the transport itself sees it, on one of the "bypass-cidrs"
+ * nets?  Nothing the client sends, eg, X-Forwarded-For, is consulted.  A peer
+ * not yet known, eg, sending QUIC 0-RTT, is not.
+ */
+static int
+lws_interceptor_bypass_peer(struct lws *wsi, struct vhd_interceptor *vhd)
+{
+	lws_sockaddr46 sa46;
+	char ip[64];
+
+	return vhd->bypass_cidr_head &&
+	       lws_io_peer_address(wsi, ip, sizeof(ip)) &&
+	       !lws_sa46_parse_numeric_address(ip, &sa46) &&
+	       lws_interceptor_cidrs_match(vhd->bypass_cidr_head, &sa46);
+}
 
 static void
 lws_interceptor_init_jwt_cookie(struct lws_jwt_sign_set_cookie *ck,
@@ -461,7 +539,8 @@ lws_interceptor_check(struct lws *wsi, const struct lws_protocols *prot)
 	 * Paths the config excuses are let through for anybody, unasked: the
 	 * onward header says nobody was identified.
 	 */
-	if (lws_http_interceptor_bypass(wsi, vhd->pvo, "bypass-paths")) {
+	if (lws_http_interceptor_bypass(wsi, vhd->pvo, "bypass-paths") ||
+	    lws_interceptor_bypass_peer(wsi, vhd)) {
 		lws_interceptor_inject_header(wsi, vhd, NULL);
 
 		return 0;
@@ -502,7 +581,6 @@ lws_interceptor_check(struct lws *wsi, const struct lws_protocols *prot)
 		return vhd->always_pass ? 0 : 1;
 	}
 	if (strcmp(sub_claim, ip)) {
-		struct lws_interceptor_cidr *cidr = vhd->cidr_head;
 		lws_sockaddr46 sa46, sa46_sub;
 		int allow = 0;
 
@@ -510,15 +588,9 @@ lws_interceptor_check(struct lws *wsi, const struct lws_protocols *prot)
 			if (!lws_sa46_parse_numeric_address(sub_claim, &sa46_sub) &&
 			    !lws_sa46_compare_ads(&sa46, &sa46_sub))
 				allow = 1;
-			else {
-				while (cidr) {
-					if (!lws_sa46_on_net(&sa46, &cidr->sa46, cidr->len)) {
-						allow = 1;
-						break;
-					}
-					cidr = cidr->next;
-				}
-			}
+			else
+				allow = lws_interceptor_cidrs_match(
+							vhd->cidr_head, &sa46);
 		}
 
 		if (!allow) {
@@ -853,7 +925,6 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 	struct vhd_interceptor *vhd = (struct vhd_interceptor *)lws_protocol_vh_priv_get(
 			lws_get_vhost(wsi), lws_get_protocol(wsi));
 	struct pss_interceptor *pss = (struct pss_interceptor *)user;
-	const struct lws_protocol_vhost_options *pvo;
 	const char *cp;
 
 	switch (reason) {
@@ -929,40 +1000,33 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!lws_pvo_get_str(in, "always-pass", &cp))
 			vhd->always_pass = !!atoi(cp);
 
-		pvo = lws_pvo_search(in, "cidr-allow");
-		while (pvo) {
-			struct lws_interceptor_cidr *cidr =
-				malloc(sizeof(*cidr));
-
-			if (!cidr) {
-				lwsl_vhost_err(vhd->vhost, "%s: OOM", __func__);
-				return -1;
-			}
-
-			if (lws_parse_cidr(pvo->value, &cidr->sa46, &cidr->len)) {
-				lwsl_vhost_err(vhd->vhost, "%s: Bad CIDR %s", __func__,
-						pvo->value);
-				free(cidr);
-				return -1;
-			}
-
-			cidr->next = vhd->cidr_head;
-			vhd->cidr_head = cidr;
-
-			pvo = lws_pvo_search(pvo->next, "cidr-allow");
+		if (lws_interceptor_cidrs_parse(vhd, in, "cidr-allow",
+						&vhd->cidr_head) ||
+		    lws_interceptor_cidrs_parse(vhd, in, "bypass-cidrs",
+						&vhd->bypass_cidr_head)) {
+			lws_interceptor_cidrs_destroy(&vhd->cidr_head);
+			lws_interceptor_cidrs_destroy(&vhd->bypass_cidr_head);
+			return -1;
 		}
+
+		/*
+		 * lws-login's "whitelist" refuses everybody else: it is not
+		 * ours, and taking it to mean "let these through" would be
+		 * the opposite of what it says there
+		 */
+		if (lws_pvo_search(in, "whitelist"))
+			lwsl_vhost_warn(vhd->vhost, "%s: ignoring \"whitelist\", "
+					"use \"bypass-cidrs\" to let nets "
+					"through unasked",
+					ops ? ops->name : "?");
 		break;
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:
 		if (vhd) {
 			lws_sul_cancel(&vhd->sul_stats);
 			lws_jwk_destroy(&vhd->jwk);
-			while (vhd->cidr_head) {
-				struct lws_interceptor_cidr *cidr = vhd->cidr_head;
-
-				vhd->cidr_head = cidr->next;
-				free(cidr);
-			}
+			lws_interceptor_cidrs_destroy(&vhd->cidr_head);
+			lws_interceptor_cidrs_destroy(&vhd->bypass_cidr_head);
 		}
 		break;
 

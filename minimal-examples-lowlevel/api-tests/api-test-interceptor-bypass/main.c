@@ -9,7 +9,8 @@
  * The "bypass-paths" pvo of the lws_captcha_ratelimit and lws-login
  * interceptors: request paths that the interceptor lets through for anybody,
  * without asking them anything, eg, downloads that scripts fetch and cost
- * nothing to serve.
+ * nothing to serve.  And the captcha's "bypass-cidrs": nets whose peers it
+ * lets through unasked, eg, the site's own LAN.
  *
  * The paths are matched against the request path after the mountpoint of
  * the mount the interceptor is gating, where a path element starts.  Each
@@ -21,6 +22,11 @@
  *  - /cap, gated by the captcha, which excuses "snapshot/" and "/pub/"
  *  - /login, gated by lws-login, which excuses "open/"
  *  - /both, gated by the captcha and then lws-login
+ *
+ * They are served twice, on two listeners whose captchas differ only in
+ * their nets.  The second's "bypass-cidrs" holds the loopback nets we
+ * connect from; the first's holds a net we are not on, and a "whitelist",
+ * which is lws-login's option, not the captcha's, holding loopback.
  *
  * Each step is one GET from a fresh, anonymous client connection that also
  * claims to be somebody with x-lws-login-* headers of its own.  It either
@@ -56,34 +62,44 @@ static const struct step {
 	char		anon;	/* the app must be told by lws-login that the
 				 * visitor is anonymous, and not see the
 				 * client's own claims */
+	char		lan;	/* to the listener whose captcha lets
+				 * loopback through unasked */
 } steps[] = {
 	/* the captcha's list */
 	{ "cap-snapshot",	"/cap/repo/snapshot/repo-main.tar.gz",
-							TAKEN_BY_NOBODY,  0 },
-	{ "cap-first-element",	"/cap/snapshot/x",	TAKEN_BY_NOBODY,  0 },
-	{ "cap-leading-slash",	"/cap/pub/x",		TAKEN_BY_NOBODY,  0 },
-	{ "cap-unlisted",	"/cap/repo/tree/x",	TAKEN_BY_CAPTCHA, 0 },
+							TAKEN_BY_NOBODY,  0, 0 },
+	{ "cap-first-element",	"/cap/snapshot/x",	TAKEN_BY_NOBODY,  0, 0 },
+	{ "cap-leading-slash",	"/cap/pub/x",		TAKEN_BY_NOBODY,  0, 0 },
+	/* unlisted; and its "whitelist" holding our net is nothing to it */
+	{ "cap-unlisted",	"/cap/repo/tree/x",	TAKEN_BY_CAPTCHA, 0, 0 },
 	/* only where a path element starts */
 	{ "cap-mid-element",	"/cap/repo/mysnapshot/x",
-							TAKEN_BY_CAPTCHA, 0 },
+							TAKEN_BY_CAPTCHA, 0, 0 },
 	/* "snapshot/" is not "snapshot" */
-	{ "cap-no-slash",	"/cap/repo/snapshot",	TAKEN_BY_CAPTCHA, 0 },
+	{ "cap-no-slash",	"/cap/repo/snapshot",	TAKEN_BY_CAPTCHA, 0, 0 },
 	/* the path, not the url args */
 	{ "cap-urlarg",		"/cap/repo/log?h=snapshot/x",
-							TAKEN_BY_CAPTCHA, 0 },
+							TAKEN_BY_CAPTCHA, 0, 0 },
 	/* after the mountpoint, not the mountpoint itself */
-	{ "cap-mountpoint",	"/cap/x",		TAKEN_BY_CAPTCHA, 0 },
+	{ "cap-mountpoint",	"/cap/x",		TAKEN_BY_CAPTCHA, 0, 0 },
 
 	/* lws-login's list is its own */
-	{ "login-open",		"/login/repo/open/x",	TAKEN_BY_NOBODY,  1 },
+	{ "login-open",		"/login/repo/open/x",	TAKEN_BY_NOBODY,  1, 0 },
 	{ "login-snapshot",	"/login/repo/snapshot/x",
-							TAKEN_BY_LOGIN,   0 },
-	{ "login-unlisted",	"/login/repo/tree/x",	TAKEN_BY_LOGIN,   0 },
+							TAKEN_BY_LOGIN,   0, 0 },
+	{ "login-unlisted",	"/login/repo/tree/x",	TAKEN_BY_LOGIN,   0, 0 },
 
 	/* excused by one interceptor of a chain, it still meets the other */
 	{ "both-snapshot",	"/both/repo/snapshot/x",
-							TAKEN_BY_LOGIN,   0 },
-	{ "both-open",		"/both/repo/open/x",	TAKEN_BY_CAPTCHA, 0 },
+							TAKEN_BY_LOGIN,   0, 0 },
+	{ "both-open",		"/both/repo/open/x",	TAKEN_BY_CAPTCHA, 0, 0 },
+
+	/* the captcha lets our net through, whatever the path */
+	{ "lan-cap",		"/cap/repo/tree/x",	TAKEN_BY_NOBODY,  0, 1 },
+	/* lws-login's paths and nets are its own */
+	{ "lan-login",		"/login/repo/tree/x",	TAKEN_BY_LOGIN,   0, 1 },
+	{ "lan-both",		"/both/repo/tree/x",	TAKEN_BY_LOGIN,   0, 1 },
+	{ "lan-both-open",	"/both/repo/open/x",	TAKEN_BY_NOBODY,  1, 1 },
 };
 
 static const char jwk_pub[] =
@@ -99,7 +115,7 @@ static struct lws_context *cx;
 static struct lws_vhost *vh_cli;
 static struct lws *current_wsi;
 static lws_sorted_usec_list_t sul_next, sul_watchdog;
-static int port = 7681, step = -1, fails, done;
+static int port = 7681, port_lan = 7682, step = -1, fails, done;
 
 /* what the app saw of the step's request, if it reached it */
 static int app_hits, app_spoofed;
@@ -121,6 +137,7 @@ next_step(lws_sorted_usec_list_t *sul)
 {
 	struct lws_client_connect_info i;
 	static char host[32];
+	int p;
 
 	if (++step == (int)LWS_ARRAY_SIZE(steps)) {
 		finish();
@@ -133,13 +150,14 @@ next_step(lws_sorted_usec_list_t *sul)
 	app_spoofed = 0;
 	app_state[0] = '\0';
 
-	lws_snprintf(host, sizeof(host), "127.0.0.1:%d", port);
+	p = steps[step].lan ? port_lan : port;
+	lws_snprintf(host, sizeof(host), "127.0.0.1:%d", p);
 
 	memset(&i, 0, sizeof(i));
 	i.context		= cx;
 	i.vhost			= vh_cli;
 	i.address		= "127.0.0.1";
-	i.port			= port;
+	i.port			= p;
 	i.path			= steps[step].path;
 	i.host			= host;
 	i.origin		= host;
@@ -394,13 +412,22 @@ static struct lws_protocol_vhost_options
 	pvo_c_bypass2	= { &pvo_c_bypass3, NULL, "bypass-paths", "/pub/" },
 	pvo_c_bypass1	= { &pvo_c_bypass2, NULL, "bypass-paths", "snapshot/" },
 	pvo_c_jwk	= { &pvo_c_bypass1, NULL, "jwt-jwk", jwk_captcha },
-	pvo_captcha	= { NULL, &pvo_c_jwk, "lws_captcha_ratelimit", "" },
+	/* not us; and lws-login's "whitelist" is nothing to the captcha */
+	pvo_c_cidr	= { &pvo_c_jwk, NULL, "bypass-cidrs", "10.199.0.0/16" },
+	pvo_c_wl	= { &pvo_c_cidr, NULL, "whitelist", "127.0.0.0/8" },
+	pvo_captcha	= { NULL, &pvo_c_wl, "lws_captcha_ratelimit", "" },
+
+	/* the same captcha, letting the loopback nets through */
+	pvo_cl_cidr6	= { &pvo_c_jwk, NULL, "bypass-cidrs", "::1/128" },
+	pvo_cl_cidr4	= { &pvo_cl_cidr6, NULL, "bypass-cidrs", "127.0.0.0/8" },
+	pvo_captcha_lan	= { NULL, &pvo_cl_cidr4, "lws_captcha_ratelimit", "" },
 
 	pvo_l_bypass	= { NULL, NULL, "bypass-paths", "open/" },
 	pvo_l_asu	= { &pvo_l_bypass, NULL, "auth-server-url",
 			    "https://auth.invalid/login" },
 	pvo_l_jwk	= { &pvo_l_asu, NULL, "jwt-jwk", jwk_pub },
-	pvo_login	= { &pvo_captcha, &pvo_l_jwk, "lws-login", "" };
+	pvo_login	= { &pvo_captcha, &pvo_l_jwk, "lws-login", "" },
+	pvo_login_lan	= { &pvo_captcha_lan, &pvo_l_jwk, "lws-login", "" };
 
 static void
 watchdog_cb(lws_sorted_usec_list_t *sul)
@@ -429,13 +456,15 @@ int main(int argc, const char **argv)
 
 	if ((p = lws_cmdline_option(argc, argv, "-p")))
 		port = atoi(p);
+	if ((p = lws_cmdline_option(argc, argv, "--port-lan")))
+		port_lan = atoi(p);
 	pvo_c_assets.value = lws_cmdline_option(argc, argv, "--assets");
 	if (!pvo_c_assets.value) {
 		lwsl_err("--assets <captcha-assets dir> is required\n");
 		return 1;
 	}
 
-	lwsl_user("LWS API selftest: interceptor bypass-paths\n");
+	lwsl_user("LWS API selftest: interceptor bypass-paths, bypass-cidrs\n");
 
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
 	cx = lws_create_context(&info);
@@ -451,6 +480,14 @@ int main(int argc, const char **argv)
 	info.pvo		= &pvo_login;
 	if (!lws_create_vhost(cx, &info)) {
 		lwsl_err("app vhost creation failed\n");
+		goto bail;
+	}
+
+	info.vhost_name		= "app-lan";
+	info.port		= port_lan;
+	info.pvo		= &pvo_login_lan;
+	if (!lws_create_vhost(cx, &info)) {
+		lwsl_err("app-lan vhost creation failed\n");
 		goto bail;
 	}
 

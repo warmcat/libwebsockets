@@ -41,6 +41,8 @@ The plugin is configured via per-vhost options (PVOs) under the protocol name `l
 | `status` | Status message to display. | "ok" |
 | `stats-logging` | Whether to emit once-a-minute status logging | 0 |
 | `bypass-paths` | Array of paths that are let through without any challenge, see below. | - |
+| `bypass-cidrs` | Array of nets whose peers are let through without any challenge, see below. | - |
+| `cidr-allow` | Array of nets a pass cookie stays good across, eg, a client whose address changes within its ISP's pool. | - |
 
 ### Letting some paths through unchallenged
 
@@ -68,6 +70,34 @@ matches a directory of that name anywhere else under the mount.
 
 Each interceptor has its own list.  If the mount's chain goes on to another
 interceptor, eg, `lws-login`, the request still has to pass that one.
+
+### Letting some nets through unchallenged
+
+`bypass-cidrs` lists nets, IPv4 or IPv6, whose peers the captcha lets through
+unasked, eg, your own LAN, or a search engine's crawler that you want to
+index the pages:
+
+```json
+            "lws_captcha_ratelimit": {
+                ...
+                "bypass-cidrs": [ "10.199.0.0/16", "fd00:1234::/48",
+                                  "66.249.64.0/19" ]
+            }
+```
+
+The peer is the address the connection really comes from: nothing the client
+says, eg, `X-Forwarded-For`, is consulted.  A client that can reach the
+server over IPv6 usually will, so list your v6 prefix as well as your v4 net.
+Coming from inside the LAN to the server's public name, check which address
+the server sees in its logs: a router doing hairpin NAT may present itself, or
+its public address, as the peer.
+
+As with `bypass-paths`, it is the captcha's own list: the request still has to
+pass any other interceptor in the mount's chain.
+
+This is not `lws-login`'s `whitelist`, which does the opposite, refusing
+anybody **not** on the nets.  The captcha ignores a `whitelist` it is given,
+with a warning.
 
 ## Stacking with `lws-login`
 
