@@ -13,6 +13,19 @@ platforms that lack enough memory to hold a framebuffer, but can stream the
 rendered data out over SPI or i2c to a display device that does have its own
 (usually write-only) framebuffer memory.
 
+## What it decodes
+
+|Colour type|Bit depths|Given as|
+|---|---|---|
+|Greyscale|1, 2, 4, 8|a byte a pixel: under 8 bits, scaled so the most is 255|
+|Greyscale with alpha|8|two bytes a pixel|
+|RGB|8, 16|3 or 6 bytes a pixel, as the file has them|
+|RGBA|8, 16|4 or 8 bytes a pixel, as the file has them|
+
+Not palette images, 16-bit greyscale, or interlaced images.  A line and
+its filter byte have to fit in the 32KB window, which is 8,319 pixels of
+8-bit RGBA.  The chunks' CRCs and the data's Adler-32 are not checked.
+
 ## Creating and destroying the decoding context
 
 The apis to create and destroy a decoding context are very simple...

@@ -70,15 +70,13 @@ struct upng_unfline {
 	unsigned int		bypp;
 	unsigned int		bypl;
 
-	uint8_t			*lines;
+	uint8_t			*lines; /* two of bypl, then one of expl */
 	unsigned int		bpp;
+	unsigned int		expl; /* see upng_line_extra() */
 
 	unsigned int		y;
-	unsigned long		diff;
-	unsigned long		ibp;
 	unsigned long		sp;
 
-	char			padded;
 	char			alt;
 };
 
@@ -144,12 +142,32 @@ struct lws_upng_t {
 	 */
 	lws_stateful_ret_t	failed;
 
+	/*
+	 * The zlib header, and how much of it has come: not sctr, which the
+	 * chunk headers between the IDATs it may be cut into count with
+	 */
+	uint16_t		zlib;
+	uint8_t			zlib_seen;
+
 	uint8_t			no_more_input;
 	char			hold_at_metadata;
 };
 
 static lws_stateful_ret_t
 lws_upng_decode(lws_upng_t *upng, const uint8_t **buf, size_t *size);
+
+/*
+ * Pixels of less than 8 bits are packed into the line's bytes.  They are
+ * given a byte each, scaled so that the most they can be is 255, which is
+ * what lws_upng_get_pixelsize() says of them: so past the line pair there is
+ * a third line, of the width, that they are expanded into.
+ */
+
+static unsigned int
+upng_line_extra(const lws_upng_t *u)
+{
+	return u->u.bpp < 8 ? u->width : 0;
+}
 
 static int
 paeth(int a, int b, int c)
@@ -247,7 +265,6 @@ upng_emit_line(lws_upng_t *u, const uint8_t **ppix, const uint8_t **pos,
 	       size_t *size, char hold_at_metadata)
 {
 	struct upng_unfline	*uf = &u->u;
-	unsigned long		obp;
 	lws_stateful_ret_t	ret = LWS_SRET_OK;
 
 	u->hold_at_metadata = hold_at_metadata;
@@ -277,9 +294,8 @@ upng_emit_line(lws_upng_t *u, const uint8_t **ppix, const uint8_t **pos,
 	if (u->inf->outpos_linear - u->inf->consumed_linear < uf->bypl + 1)
 		return ret;
 
-	obp		= uf->alt ? uf->bypl : 0;
 	uf->precon	= uf->alt ? uf->lines : uf->lines + uf->bypl;
-	uf->recon	= &uf->lines[obp];
+	uf->recon	= uf->alt ? uf->lines + uf->bypl : uf->lines;
 	*ppix		= uf->recon;
 	uf->filterType	= lws_upng_win(u->inf, u->inf->consumed_linear %
 					      u->inf->info_size);
@@ -292,26 +308,17 @@ upng_emit_line(lws_upng_t *u, const uint8_t **ppix, const uint8_t **pos,
 		goto out;
 	}
 
-	if (uf->padded) {
-		unsigned long x;
+	if (uf->expl) {
+		unsigned int max = (1u << uf->bpp) - 1, x, bit;
+		uint8_t *ex = uf->lines + 2 * uf->bypl;
 
-		for (x = 0; x < (unsigned long)u->width * (unsigned long)uf->bpp; x++) {
-			uint8_t bit = (uint8_t)((lws_upng_win(u->inf,
-					((uf->ibp) >> 3) % u->inf->info_size) >>
-						(7 - ((uf->ibp) & 7))) & 1);
-			uf->ibp++;
-
-			if (!bit)
-				uf->lines[obp >> 3] &=
-					(uint8_t)(~(1 << (7 - (obp & 7))));
-			else
-				uf->lines[obp >> 3] = (uint8_t)(uf->lines[obp >> 3] |
-						(uint8_t)(1 << (7 - (obp & 7))));
-
-			obp++;
+		for (x = 0; x < u->width; x++) {
+			bit = x * uf->bpp;
+			ex[x] = (uint8_t)(((uf->recon[bit >> 3] >>
+				(8 - uf->bpp - (bit & 7))) & max) * (255 / max));
 		}
 
-		uf->ibp += uf->diff;
+		*ppix = ex;
 	}
 
 out:
@@ -371,13 +378,8 @@ determine_format(lws_upng_t* upng) {
 			return LWS_UPNG_BADFORMAT;
 		}
 	case LWS_UPNG_LUMA:
+		/* PNG has it at 8 and 16 bits only: there is no packed form */
 		switch (upng->color_depth) {
-		case 1:
-			return LWS_UPNG_LUMINANCE_ALPHA1;
-		case 2:
-			return LWS_UPNG_LUMINANCE_ALPHA2;
-		case 4:
-			return LWS_UPNG_LUMINANCE_ALPHA4;
 		case 8:
 			return LWS_UPNG_LUMINANCE_ALPHA8;
 		default:
@@ -502,16 +504,12 @@ lws_upng_decode(lws_upng_t* u, const uint8_t **_pos, size_t *_size)
 				return LWS_SRET_FATAL + 14;
 
 			u->u.y		= 0;
-			u->u.ibp	= 0;
 			u->u.bypp	= (u->u.bpp + 7) / 8;
-			u->u.bypl	= u->width * u->u.bypp;
+			/* the line as the file has it, packed if under 8 bpp */
+			u->u.bypl	= (u->width * u->u.bpp + 7) / 8;
+			u->u.expl	= upng_line_extra(u);
 
 			u->u.alt	= 0; /* which of the two lines to write to */
-			u->u.padded	= u->u.bpp < 8 &&
-					  u->width * u->u.bpp !=
-					  ((u->width * u->u.bpp + 7) / 8) * 8;
-			u->u.diff	= (((u->width * u->u.bpp + 7) / 8) * 8) -
-						(u->width * u->u.bpp);
 
 			u->of++;
 			u->sctr = 0;
@@ -530,7 +528,8 @@ lws_upng_decode(lws_upng_t* u, const uint8_t **_pos, size_t *_size)
 				 */
 
 				if (u->u.bypl > UINT_MAX / 2 ||
-				    UPNG_INF_WINDOW + sizeof(inflator_ctx_t) >
+				    UPNG_INF_WINDOW + sizeof(inflator_ctx_t) +
+							u->u.expl >
 					      UINT_MAX - (u->u.bypl * 2)) {
 					lwsl_err("%s: ims overflow\n",
 						 __func__);
@@ -549,12 +548,26 @@ lws_upng_decode(lws_upng_t* u, const uint8_t **_pos, size_t *_size)
 					win = (size_t)all;
 
 				/*
+				 * A line is unfiltered out of the window once
+				 * all of it is there, so it has to fit: one
+				 * that does not would have been written over
+				 * before it was read
+				 */
+				if ((uint64_t)u->u.bypl + 1 > win) {
+					lwsl_notice("%s: line of %u is longer "
+						    "than the window\n",
+						    __func__, u->u.bypl);
+
+					return LWS_SRET_FATAL + 28;
+				}
+
+				/*
 				 * The decoder state and the two lines are one
 				 * allocation, a few KB; the window, which is
 				 * most of it, is in 1KB pieces if it must be
 				 */
 				ims = sizeof(inflator_ctx_t) +
-						(size_t)(u->u.bypl * 2);
+				      (size_t)(u->u.bypl * 2) + u->u.expl;
 
 				/*
 				 * We must publish how much of the caller's
@@ -625,7 +638,13 @@ lws_upng_decode(lws_upng_t* u, const uint8_t **_pos, size_t *_size)
 				break;
 			}
 			if (u->ctype != LWS_FOURCC('I','D','A','T')) {
-				if (!(u->ctype & (32 << 24)))
+				/*
+				 * A PLTE says it is critical, and is only so
+				 * for a palette image, which we do not accept:
+				 * in an RGB one it is a suggested palette
+				 */
+				if (!(u->ctype & (32 << 24)) &&
+				    u->ctype != LWS_FOURCC('P','L','T','E'))
 					/* says it is critical... */
 					 return LWS_SRET_FATAL + 27;
 
@@ -636,40 +655,44 @@ lws_upng_decode(lws_upng_t* u, const uint8_t **_pos, size_t *_size)
 				break;
 			}
 
-			if (u->chunklen < 2)
-				return LWS_SRET_FATAL + 31;
-
-			/* it's a usable IDAT */
+			/*
+			 * It's a usable IDAT, of any length: the zlib stream
+			 * is cut into IDATs wherever the encoder liked, which
+			 * can be after one byte of it or none
+			 */
 
 			u->of++;
 			break;
 
 		case UOF_INSIDE:
+			if (!u->chunklen) {
+				/* an empty IDAT, or the end of a short one */
+				u->chunklen = 4; /* skip the 32-bit CRC */
+				u->of = UOF_SKIP_CHUNK_LEN;
+				break;
+			}
+
 			if (!u->inf->subsequent) {
 				/*
-				 * The first IDAT starts with the 2-byte zlib
+				 * The image data starts with the 2-byte zlib
 				 * header, which may come split over any number
-				 * of calls.  Collect and check it before the
-				 * inflater sees any of the chunk.  The IDAT is
-				 * at least 2 bytes, checked above.
+				 * of calls, and of IDATs.  Collect and check it
+				 * before the inflater sees any of the data.
 				 */
 
-				u->acc = (u->acc << 8) | *pos++;
+				u->zlib = (uint16_t)((u->zlib << 8) | *pos++);
 				u->chunklen--;
-				if (++u->sctr != 2)
+				if (++u->zlib_seen != 2)
 					break;
 
-				u->sctr = 0;
-				u->acc &= 0xffff;
-
-				if (u->acc % 31)
+				if (u->zlib % 31)
 					return LWS_SRET_FATAL + 31;
 
-				if (((u->acc >> 8) & 15) != 8 ||
-				    ((u->acc >> 12) & 15) > 7)
+				if (((u->zlib >> 8) & 15) != 8 ||
+				    ((u->zlib >> 12) & 15) > 7)
 					return LWS_SRET_FATAL + 31;
 
-				if ((u->acc >> 5) & 1)
+				if ((u->zlib >> 5) & 1)
 					return LWS_SRET_FATAL + 31;
 
 				u->inf->subsequent = 1;
@@ -777,7 +800,8 @@ lws_upng_heap(lws_upng_t *u)
 	/* the window's pieces are 1KB each, so round up to them */
 	return lws_fp_heap(u, sizeof(*u)) +
 	       (u->inf ? lws_fp_heap(u->inf, sizeof(inflator_ctx_t) +
-					     (size_t)(u->u.bypl * 2)) +
+					     (size_t)(u->u.bypl * 2) +
+					     u->u.expl) +
 			 (((size_t)u->inf->info_size + LWS_UPNG_WIN_UNIT - 1) &
 					~(size_t)(LWS_UPNG_WIN_UNIT - 1)) : 0);
 }

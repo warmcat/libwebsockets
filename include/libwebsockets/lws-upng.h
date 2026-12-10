@@ -31,6 +31,12 @@
  * output at a time, statefully.
  */
 
+/*
+ * What the image is.  The lines of one whose samples are less than 8 bits
+ * are given a byte a pixel, scaled so that the most a sample can be is 255.
+ * PNG has no greyscale with alpha of less than 8 bits: those are never given.
+ */
+
 typedef enum lws_upng_format_t {
 	LWS_UPNG_BADFORMAT,
 	LWS_UPNG_RGB8,
