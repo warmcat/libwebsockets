@@ -1241,7 +1241,13 @@ if (CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUCXX OR COMPILER_IS_CLANG)
     endif()
 
 	if (LWS_WITH_ASAN)
-		set (ASAN_FLAGS "-fsanitize=address -fsanitize=undefined -fsanitize-address-use-after-scope -fsanitize-undefined-trap-on-error")
+		#
+		# Undefined behaviour stops the program with its report, rather
+		# than a trap: a trap is a bare SIGILL with nothing to read, and
+		# the checks clang can't trap on (eg, -fsanitize=function) were
+		# left as log lines the test ran past.
+		#
+		set (ASAN_FLAGS "-fsanitize=address -fsanitize=undefined -fsanitize-address-use-after-scope -fno-sanitize-recover=undefined")
 		if (NOT COMPILER_IS_CLANG)
 			set (ASAN_FLAGS "${ASAN_FLAGS} -fsanitize=pointer-compare -fsanitize=pointer-subtract -fsanitize=leak")
 		endif()
@@ -1536,8 +1542,8 @@ if (LWS_WITH_FUZZERS)
 	# UBSan doesn't recover, so undefined behaviour (signed overflow, a
 	# shift past the width, an index past a fixed array...) is a finding
 	# with its report and artifact like any ASan one, not a log line the
-	# fuzzer runs past.  Not -fsanitize-undefined-trap-on-error as the
-	# ASAN_FLAGS above have: a trap is a bare SIGILL with no report.
+	# fuzzer runs past.  Not -fsanitize-undefined-trap-on-error: a trap is
+	# a bare SIGILL with no report.
 	#
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g")
 endif()
