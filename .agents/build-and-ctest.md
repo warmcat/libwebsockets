@@ -13,12 +13,11 @@
    options from its own `lws_config.h` (missing fault injection, TLS code
    compiled with TLS off, ...).  Check for it first when a build fails
    inexplicably.  It comes back while the root `CMakeCache.txt` exists.
- - **`LWS_WITH_ASAN` turns on UBSan with trap-on-error**, so UB shows as a
-   bare SIGTRAP with no report (and there is no gdb here).  To see the
-   report, configure a tree with ASan off and
-   `-DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all"`, plus
-   `-fsanitize=undefined` in `CMAKE_EXE_LINKER_FLAGS` and
-   `CMAKE_SHARED_LINKER_FLAGS`.
+ - **`LWS_WITH_ASAN` also turns on UBSan, with `-fno-sanitize-recover=undefined`**:
+   UB stops the test with a readable report.  Before c991153fd it was
+   trap-on-error, a bare SIGILL/SIGTRAP; and checks clang can't trap on
+   (`-fsanitize=function`, eg a cb cast to `sul_cb_t`) only logged, so
+   older trees may hide such findings.
  - **The root filesystem (/tmp) is small:** gcc fails with "Cannot create
    temporary file" when it fills.  `TMPDIR=<build tree>/tmp` for make and
    ctest avoids it.  Never run two makes in one build tree at once
@@ -264,9 +263,7 @@
    `~/.aws/credentials` is missing: the proxy example returns -1 at
    OPERATIONAL, so all 12 sspc tests fail with ECONNREFUSED or time out.
  - Fuzz harnesses can link `lib/libwebsockets.a` and `extern`-declare
-   private functions (eg `lws_ss_policy_set()`).  For readable UBSan
-   reports, compile just the suspect .c files without
-   `-fsanitize-undefined-trap-on-error` and link them ahead of the archive.
+   private functions (eg `lws_ss_policy_set()`).
  - **On Linux, a UDP socket with SO_REUSEADDR that binds port 0 can be
    given a port another SO_REUSEADDR socket holds**, and the two take each
    other's datagrams, in or across processes.  lws_create_adopt_udp() now
