@@ -8,6 +8,7 @@ require_lws_config(LWS_WITH_DIR 1 requirements)
 require_lws_config(LWS_WITH_SYS_WHOIS 1 requirements)
 require_lws_config(LWS_WITH_CLIENT 1 requirements)
 require_lws_config(LWS_WITH_SYS_SMD 1 requirements)
+require_lws_config(LWS_WITH_DHT 1 requirements)
 
 if (requirements)
 	create_plugin(${PLUGIN_NAME} "lws-dht-dnssec-monitor" "protocol_lws_dht_dnssec_monitor.c;monitor-pki.c;monitor-acme.c;monitor-api.c;monitor-dnssec.c;monitor-inventory.c;monitor-geo.c;monitor-extip.c;monitor-whois.c;monitor-ipc-auth.c;monitor-serials.c;monitor-utils.c;monitor-proxy.c" "" "")
