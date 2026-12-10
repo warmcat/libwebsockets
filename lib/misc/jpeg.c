@@ -710,6 +710,7 @@ getMaxHuffCodes(uint8_t index)
 }
 
 static void createWinogradQuant(lws_jpeg_t *j, int16_t *pq);
+static lws_stateful_ret_t check_scan_comps(lws_jpeg_t *j);
 
 
 static lws_stateful_ret_t
@@ -1533,6 +1534,10 @@ init_scan(lws_jpeg_t *j)
 		/* fallthru */
 
 	case 2:
+		r = check_scan_comps(j);
+		if (r)
+			return r;
+
 		r = check_huff_tables(j);
 		if (r)
 			return r;
@@ -1584,6 +1589,69 @@ init_scan(lws_jpeg_t *j)
 	}
 
 	j->fs_is_phase = 0;
+
+	return LWS_SRET_OK;
+}
+
+/* How many MCUs cover the image, from what size an MCU is */
+
+static void
+mcu_counts(lws_jpeg_t *j)
+{
+	j->mcu_max_row = (uint16_t)
+			((j->image_width + (j->mcu_max_size_x - 1)) >>
+	                ((j->mcu_max_size_x == 8 || j->mcu_max_size_x == 1) ?
+					(j->is_progressive_tiny ? 0 : 3) :
+					(j->is_progressive_tiny ? 1 : 4)));
+	j->mcu_max_col = (uint16_t)
+			((j->image_height + (j->mcu_max_size_y - 1)) >>
+	                ((j->mcu_max_size_y == 8 || j->mcu_max_size_y == 1) ?
+					(j->is_progressive_tiny ? 0 : 3) :
+					(j->is_progressive_tiny ? 1 : 4)));
+
+	j->mcu_count_left_x = j->mcu_max_row;
+	j->mcu_count_left_y = j->mcu_max_col;
+}
+
+/*
+ * What the scan is of.  Only the first scan is decoded, so it has to be of
+ * something that makes a picture by itself: every component of the frame,
+ * or the luma alone, which decodes to grey.  Encoders that give the luma a
+ * scan to itself (mozjpeg's progressive images, baseline ones that are not
+ * interleaved) put it first.
+ *
+ * A scan of one component is not interleaved: whatever the frame's sampling
+ * is, its MCU is one block, and they are in rows across the component.
+ */
+
+static lws_stateful_ret_t
+check_scan_comps(lws_jpeg_t *j)
+{
+	uint8_t i, seen = 0;
+
+	if (j->is_progressive_tiny && (j->Ss || j->Ah)) {
+		/* not the first scan of the DC, which is what is decoded */
+		lwsl_jpeg("%s: first scan is not of the DC\n", __func__);
+
+		return LWS_SRET_FATAL + 36;
+	}
+
+	for (i = 0; i < j->comp_scan_count; i++)
+		seen = (uint8_t)(seen | (1 << j->comp_list[i]));
+
+	if (seen == (1 << j->frame_comps) - 1)
+		return LWS_SRET_OK;
+
+	if (seen != 1) {
+		lwsl_jpeg("%s: first scan lacks the luma\n", __func__);
+
+		return LWS_SRET_FATAL + 37;
+	}
+
+	j->mcu_max_blocks = 1;
+	j->mcu_max_size_x = j->mcu_max_size_y =
+			j->is_progressive_tiny ? 1 : 8;
+	mcu_counts(j);
 
 	return LWS_SRET_OK;
 }
@@ -1689,19 +1757,7 @@ init_frame(lws_jpeg_t *j)
 		j->mcu_max_size_y = (uint8_t)(j->mcu_max_size_y / 8);
 	}
 
-	j->mcu_max_row = (uint16_t)
-			((j->image_width + (j->mcu_max_size_x - 1)) >>
-	                ((j->mcu_max_size_x == 8 || j->mcu_max_size_x == 1) ?
-					(j->is_progressive_tiny ? 0 : 3) :
-					(j->is_progressive_tiny ? 1 : 4)));
-	j->mcu_max_col = (uint16_t)
-			((j->image_height + (j->mcu_max_size_y - 1)) >>
-	                ((j->mcu_max_size_y == 8 || j->mcu_max_size_y == 1) ?
-					(j->is_progressive_tiny ? 0 : 3) :
-					(j->is_progressive_tiny ? 1 : 4)));
-
-	j->mcu_count_left_x = j->mcu_max_row;
-	j->mcu_count_left_y = j->mcu_max_col;
+	mcu_counts(j);
 
 	return LWS_SRET_OK;
 }

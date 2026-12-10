@@ -72,12 +72,18 @@ typedef struct {
 	unsigned int		w, h, comps;	/* as it decodes */
 	unsigned int		pw, ph;	/* the pattern it was made from */
 	uint8_t			tiny;	/* progressive: 1/8 scale */
+	uint8_t			luma;	/* first scan is the luma alone: grey */
 } test_img_t;
 
 #define TI(_n, _w, _h, _c) { #_n, jpg_##_n, sizeof(jpg_##_n), \
-			     _w, _h, _c, _w, _h, 0 }
+			     _w, _h, _c, _w, _h, 0, 0 }
 #define TP(_n, _w, _h, _c, _pw, _ph) { #_n, jpg_##_n, sizeof(jpg_##_n), \
-				       _w, _h, _c, _pw, _ph, 1 }
+				       _w, _h, _c, _pw, _ph, 1, 0 }
+/* luma first: full size, and progressive */
+#define TL(_n, _w, _h) { #_n, jpg_##_n, sizeof(jpg_##_n), \
+			 _w, _h, 3, _w, _h, 0, 1 }
+#define TLP(_n, _w, _h, _pw, _ph) { #_n, jpg_##_n, sizeof(jpg_##_n), \
+				    _w, _h, 3, _pw, _ph, 1, 1 }
 
 static const test_img_t test_imgs[] = {
 	TI(gray,		29, 19, 1),
@@ -89,6 +95,9 @@ static const test_img_t test_imgs[] = {
 	TI(rgb_h2v2_dri,	45, 37, 3),
 	TP(rgb_h2v2_prog,	 6,  5, 3, 45, 37),
 	TP(gray_prog,		 4,  3, 1, 29, 19),
+	TL(luma_first,		45, 37),
+	TLP(luma_first_prog,	 6,  5, 45, 37),
+	TLP(luma_first_prog_dri, 6,  5, 45, 37),
 };
 
 /*
@@ -221,6 +230,47 @@ selftest_img(const test_img_t *ti)
 	if (decode_split(ti, 0, ti->len, ref)) {
 		e = 1;
 		goto bail;
+	}
+
+	/*
+	 * An image whose first scan is of the luma alone decodes to grey:
+	 * every pixel the luma of the pattern at the middle of its block, or
+	 * at the pattern's edge where the block runs past it, since these
+	 * images' blocks are flat
+	 */
+
+	if (ti->luma) {
+		/* how many pixels each way a block decodes to */
+		unsigned int blk = ti->tiny ? 1 : 8;
+
+		for (y = 0; y < ti->h; y++)
+			for (x = 0; x < ti->w; x++) {
+				unsigned int mx = (x / blk) * 8 + 4,
+					     my = (y / blk) * 8 + 4;
+				const uint8_t *px = ref + (y * ti->w + x) * 3;
+				int d;
+
+				if (mx > ti->pw - 1)
+					mx = ti->pw - 1;
+				if (my > ti->ph - 1)
+					my = ti->ph - 1;
+
+				d = (int)px[0] - (int)((
+				     299 * test_pix(mx, my, 0, ti->pw, ti->ph) +
+				     587 * test_pix(mx, my, 1, ti->pw, ti->ph) +
+				     114 * test_pix(mx, my, 2, ti->pw, ti->ph)) /
+									1000);
+
+				if (px[0] != px[1] || px[0] != px[2] ||
+				    d < -24 || d > 24) {
+					lwsl_err("%s: %s: %u, %u: %u %u %u, "
+						 "%d off\n", __func__, ti->name,
+						 x, y, px[0], px[1], px[2], d);
+					e++;
+				}
+			}
+
+		goto cuts;
 	}
 
 	/*
