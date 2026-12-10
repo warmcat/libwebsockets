@@ -244,7 +244,7 @@ huffman_tree_create_lengths(htree_t *tree, const unsigned *bitlen)
 {
 	unsigned int tree1d[NUM_DEFLATE_CODE_SYMBOLS], /* sized to worst */
 		     blcount[NUM_DEFLATE_CODE_SYMBOLS], /* sized to worst */
-		     nextcode[MAX_BIT_LENGTH + 1], bits, n, i,
+		     nextcode[MAX_BIT_LENGTH + 1], bits, n, i, left,
 		     nodefilled = 0, treepos = 0;
 
 	memset(blcount, 0, sizeof(blcount));
@@ -262,6 +262,20 @@ huffman_tree_create_lengths(htree_t *tree, const unsigned *bitlen)
 
 	assert(tree->maxbitlen && tree->maxbitlen - 1u <= LWS_ARRAY_SIZE(blcount));
 	assert(tree->maxbitlen - 1u <= LWS_ARRAY_SIZE(nextcode));
+
+	/*
+	 * Each bit of length doubles the codes there are, less the ones the
+	 * shorter lengths used.  Lengths that want more than that are not a
+	 * set of codes: the ones past the end wrap into the ones before, and
+	 * the tree built below would be something else's, without any error
+	 */
+
+	for (bits = 1, left = 1; bits <= (unsigned int)tree->maxbitlen; bits++) {
+		left <<= 1;
+		if (blcount[bits] > left)
+			return LWS_SRET_FATAL + 1;
+		left -= blcount[bits];
+	}
 
 	for (bits = 1; bits <= (unsigned int)tree->maxbitlen; bits++)
 		nextcode[bits] = (nextcode[bits - 1] + blcount[bits - 1]) << 1;
@@ -300,9 +314,11 @@ huffman_tree_create_lengths(htree_t *tree, const unsigned *bitlen)
 		}
 	}
 
-	for (n = 0; n < tree->numcodes * 2u; n++)
-		if (tree->tree2d[n] == EMPTY)
-			tree->tree2d[n] = 0;
+	/*
+	 * Lengths may leave codes unused.  Those stay EMPTY, which
+	 * huffman_decode_symbol() refuses if the data has one: they used to
+	 * be made symbol 0, so data that was not deflate decoded to something
+	 */
 
 	return LWS_SRET_OK;
 }
@@ -722,10 +738,9 @@ fill_l:
 			}
 
 			if (inf->code < FIRST_LENGTH_CODE_INDEX ||
-			    inf->code > LAST_LENGTH_CODE_INDEX) {
-				inf->treepos = 0;
-				continue;
-			}
+			    inf->code > LAST_LENGTH_CODE_INDEX)
+				/* 286 and 287 have codes, and mean nothing */
+				return LWS_SRET_FATAL + 11;
 
 			inf->exbits = huff_length_extra[inf->code -
 			                                FIRST_LENGTH_CODE_INDEX];
