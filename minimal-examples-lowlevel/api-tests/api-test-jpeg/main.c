@@ -70,11 +70,14 @@ typedef struct {
 	const uint8_t		*jpg;
 	size_t			len;
 	unsigned int		w, h, comps;	/* as it decodes */
+	unsigned int		pw, ph;	/* the pattern it was made from */
 	uint8_t			tiny;	/* progressive: 1/8 scale */
 } test_img_t;
 
-#define TI(_n, _w, _h, _c) { #_n, jpg_##_n, sizeof(jpg_##_n), _w, _h, _c, 0 }
-#define TP(_n, _w, _h, _c) { #_n, jpg_##_n, sizeof(jpg_##_n), _w, _h, _c, 1 }
+#define TI(_n, _w, _h, _c) { #_n, jpg_##_n, sizeof(jpg_##_n), \
+			     _w, _h, _c, _w, _h, 0 }
+#define TP(_n, _w, _h, _c, _pw, _ph) { #_n, jpg_##_n, sizeof(jpg_##_n), \
+				       _w, _h, _c, _pw, _ph, 1 }
 
 static const test_img_t test_imgs[] = {
 	TI(gray,		29, 19, 1),
@@ -84,7 +87,8 @@ static const test_img_t test_imgs[] = {
 	TI(gray_dri,		29, 19, 1),
 	TI(rgb_h1v1_dri,	37, 21, 3),
 	TI(rgb_h2v2_dri,	45, 37, 3),
-	TP(rgb_h2v2_prog,	 6,  5, 3),
+	TP(rgb_h2v2_prog,	 6,  5, 3, 45, 37),
+	TP(gray_prog,		 4,  3, 1, 29, 19),
 };
 
 /*
@@ -220,13 +224,43 @@ selftest_img(const test_img_t *ti)
 	}
 
 	/*
-	 * A progressive image decodes at 1/8 scale from its DC scan alone,
-	 * which isn't close enough to the pattern to check against it: it
-	 * must still decode the same however it is cut up
+	 * A progressive image decodes at 1/8 scale from its DC scan alone, a
+	 * pixel for each block: about what the pattern is at the block's
+	 * middle, or at the pattern's edge where the block runs past it.
+	 * Only about, since the pixels of an MCU share one chroma sample; but
+	 * a decode at the wrong contrast, or with an MCU missing, is further
+	 * off than this allows.
 	 */
 
-	if (ti->tiny)
+	if (ti->tiny) {
+		for (y = 0; y < ti->h; y++)
+			for (x = 0; x < ti->w; x++)
+				for (c = 0; c < ti->comps; c++) {
+					unsigned int mx = x * 8 + 4,
+						     my = y * 8 + 4;
+					int d;
+
+					if (mx > ti->pw - 1)
+						mx = ti->pw - 1;
+					if (my > ti->ph - 1)
+						my = ti->ph - 1;
+
+					d = (int)ref[(y * ti->w + x) *
+						     ti->comps + c] -
+					    (int)test_pix(mx, my,
+						ti->comps == 1 ? 2 : c,
+						ti->pw, ti->ph);
+
+					if (d < -44 || d > 44) {
+						lwsl_err("%s: %s: %u, %u: %d "
+							 "off\n", __func__,
+							 ti->name, x, y, d);
+						e++;
+					}
+				}
+
 		goto cuts;
+	}
 
 	/*
 	 * It is lossy, so it can only be close to the pattern.  Something

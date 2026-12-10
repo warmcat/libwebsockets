@@ -50,14 +50,6 @@
 #define MARKER_SCAN_LIMIT	1536
 
 /*
- * When the bit reader's lookahead meets the EOI, the bits it already holds
- * are still to be decoded: at most 16 of them (the octet being consumed and
- * one more), and every MCU takes at least one bit.  So this many MCUs after
- * the EOI is seen are enough to decode everything the image really has.
- */
-#define EOI_GRACE_MCUS		16
-
-/*
  * Set to 1 if right shifts on signed ints are always unsigned (logical) shifts
  * When 1, arithmetic right shifts will be emulated by using a logical shift
  * with special case code to ensure the sign bit is replicated.
@@ -264,8 +256,16 @@ struct lws_jpeg {
 	uint8_t			huff_valid;
 	uint8_t			quant_valid;
 
-	uint8_t			seen_eoi;
-	uint8_t			eoi_mcus; /* MCUs still allowed after EOI */
+	/*
+	 * The bit reader is up to two octets ahead of the decode, so it meets
+	 * the marker that ends the scan's data (the EOI, or in a progressive
+	 * image the tables of the next scan) while bits it already holds are
+	 * still to be decoded.  From then it pads with 1 bits, as the encoder
+	 * did, and counts the real bits down: a read that needs more than are
+	 * left is the end of the image.
+	 */
+	uint8_t			seen_eoi; /* the scan's data has ended */
+	uint8_t			real_bits; /* of it still in the reader */
 
 	uint8_t			bits_left;
 
@@ -360,10 +360,10 @@ get_octet(lws_jpeg_t *j, uint8_t *c, uint8_t ffcheck)
 
 	if (j->seen_eoi) {
 		/*
-		 * Past the EOI there is no more image, and whatever follows
-		 * it is not ours to read: pad with 1 bits, as the encoder
-		 * did, while the last MCUs are decoded from the bits already
-		 * taken
+		 * Past the end of the scan's data there is no more image, and
+		 * whatever follows it is not ours to read: pad with 1 bits, as
+		 * the encoder did, while the last MCUs are decoded from the
+		 * bits already taken
 		 */
 		*c = 0xff;
 
@@ -383,18 +383,12 @@ get_octet(lws_jpeg_t *j, uint8_t *c, uint8_t ffcheck)
 			return r;
 		j->ff_skip = 0;
 		if (c1) {
-			if (c1 == PJM_EOI) {
-				/* *c is the 0xff: the first of the padding */
-				j->seen_eoi = 1;
-				j->eoi_mcus = EOI_GRACE_MCUS;
-
-				return LWS_SRET_OK;
-			}
-
-			/* we stashed c1, but it was a marker... put it and the 0xff back */
-			j->stash[0] = 0xff;
-			j->stash[1] = c1;
-			j->stashc = 2;
+			/*
+			 * A marker.  Whichever it is, what the caller gets is
+			 * the first of the padding: set it here, since a call
+			 * resumed after the 0xff has not read it into *c
+			 */
+			*c = 0xff;
 
 			if (j->restart_interval &&
 			    c1 >= PJM_RST0 && c1 <= PJM_RST7) {
@@ -404,22 +398,54 @@ get_octet(lws_jpeg_t *j, uint8_t *c, uint8_t ffcheck)
 				 * restart interval while the last MCU of the
 				 * interval is still being decoded from the
 				 * bits it already has.  Pad with 1 bits, as
-				 * the encoder did, and leave the marker for
-				 * interval_restart() to find when the MCU
+				 * the encoder did, and put the marker back
+				 * for interval_restart() to find when the MCU
 				 * count says it is due
 				 */
-				*c = 0xff;
+				j->stash[0] = 0xff;
+				j->stash[1] = c1;
+				j->stashc = 2;
 
 				return LWS_SRET_OK;
 			}
 
-			lwsl_jpeg("%s: nonzero stuffed 0x%02X\n", __func__, c1);
+			/*
+			 * Any other marker ends the scan's data: the EOI, or
+			 * after the first scan of a progressive image, the
+			 * tables of its next one.  The register has its top
+			 * octet and bits_left more still to decode, the
+			 * caller's own read among them.
+			 */
+			j->seen_eoi = 1;
+			j->real_bits = (uint8_t)(8 + j->bits_left);
 
-			return LWS_SRET_FATAL + 35;
+			return LWS_SRET_OK;
 		}
 
 		*c = 0xff;
 	}
+
+	return LWS_SRET_OK;
+}
+
+/*
+ * Counts bits taken from the reader against the real ones it has left, once
+ * the scan's data has ended.  Taking more than there are is the end of the
+ * image: what was being decoded was made of padding.
+ */
+static lws_stateful_ret_t
+bits_used(lws_jpeg_t *j, uint8_t n)
+{
+	if (!j->seen_eoi)
+		return LWS_SRET_OK;
+
+	if (j->real_bits < n) {
+		j->real_bits = 0;
+
+		return LWS_SRET_FATAL + 35;
+	}
+
+	j->real_bits = (uint8_t)(j->real_bits - n);
 
 	return LWS_SRET_OK;
 }
@@ -448,8 +474,8 @@ get_bits8(lws_jpeg_t *j, uint8_t *v, uint8_t numBits, uint8_t ffcheck)
 	}
 
 	*v = (uint8_t)(ret >> (16 - origBits));
-	
-	return LWS_SRET_OK;
+
+	return bits_used(j, origBits);
 }
 
 static lws_stateful_ret_t
@@ -480,6 +506,10 @@ get_bits16(lws_jpeg_t *j, uint16_t *v, uint8_t numBits, uint8_t ffcheck)
 		 */
 
 		j->fs_gb16_ret = (uint16_t)((ret & 0xff00) | (j->bits >> 8));
+
+		r = bits_used(j, 8);
+		if (r)
+			return r;
 	}
 
 	ret = j->fs_gb16_ret;
@@ -503,8 +533,8 @@ get_bits16(lws_jpeg_t *j, uint16_t *v, uint8_t numBits, uint8_t ffcheck)
 	}
 
 	*v = (uint16_t)(ret >> (16 - origBits));
-	
-	return LWS_SRET_OK;
+
+	return bits_used(j, numBits);
 }
 
 static LWS_INLINE lws_stateful_ret_t
@@ -530,8 +560,8 @@ get_bit(lws_jpeg_t *j, uint16_t *v)
 	j->bits = (uint16_t)(j->bits << 1);
 
 	*v = ret;
-	
-	return LWS_SRET_OK;
+
+	return bits_used(j, 1);
 }
 
 static uint16_t
@@ -2547,14 +2577,8 @@ lws_jpeg_mcu_next(lws_jpeg_t *j)
 					 &j->huff_tab1 : &j->huff_tab0,
 				       compDCTab ?
 					 j->huff_val1 : j->huff_val0);
-			if (r) {
-				if (r == LWS_SRET_FATAL + 35) {
-					j->mcu_count_left_x = 1;
-					j->mcu_count_left_y = 1;
-					return LWS_SRET_OK;
-				}
+			if (r)
 				return r;
-			}
 
 			j->fs_mcu_phase++;
 			
@@ -2579,6 +2603,15 @@ lws_jpeg_mcu_next(lws_jpeg_t *j)
 			dc = (int16_t)(huff_extend(xr, j->fs_mcu_s) +
 								j->last_dc[id]);
 			j->last_dc[id] = (int16_t)dc;
+			if (j->is_progressive_tiny)
+				/*
+				 * The first scan of a progressive image may
+				 * leave the low Al bits of its DC values for
+				 * later scans: what it gives is the value
+				 * shifted down by them
+				 */
+				dc = (int16_t)(dc * (1 << j->Al));
+
 			j->coeffs[0] = (int16_t)(dc * pQ[0]);
 
 			j->fs_mcu_k = 1;
@@ -3006,30 +3039,23 @@ lws_jpeg_emit_next_line(lws_jpeg_t *j, const uint8_t **ppix,
 				return LWS_SRET_OK;
 
 			/*
-			 * The bit reader sees the EOI up to two octets before
-			 * the decode has used the bits in front of it, so the
-			 * MCUs in progress and following still decode, from
-			 * those bits and then 1-bit padding.  A well-formed
-			 * image runs out of MCUs first.  One whose EOI came
-			 * early gets EOI_GRACE_MCUS, which covers every real
-			 * bit, and then no more MCUs are coming: retire the
-			 * MCU budget and emit the band we prepared; when the
-			 * ring realigns, the check above returns OK and we
-			 * stop.
+			 * The bit reader sees the end of the scan's data up
+			 * to two octets before the decode has used the bits in
+			 * front of it, so the MCUs in progress and following
+			 * still decode from those bits.  A well-formed image
+			 * runs out of MCUs first.  In one whose data ended
+			 * early, an MCU needs more bits than there really are:
+			 * it is not placed, and no more MCUs are coming, so
+			 * retire the MCU budget and emit the band we prepared;
+			 * when the ring realigns, the check above returns OK
+			 * and we stop.
 			 */
-
-			if (j->seen_eoi && !j->eoi_mcus)
-				goto retire;
 
 			r = lws_jpeg_mcu_next(j);
 			if (r && j->seen_eoi)
-				/* failing on the padding is just the end */
 				goto retire;
 			if (r)
 				goto fin;
-
-			if (j->seen_eoi)
-				j->eoi_mcus--;
 
 			if (j->mcu_count_left_x)
 				j->mcu_count_left_x--;
@@ -3054,6 +3080,13 @@ retire:
 	j->mcu_count_left_x = 0;
 	j->mcu_count_left_y = 0;
 	r = LWS_SRET_OK;
+
+	if (!j->mcu_ofs_x)
+		/*
+		 * No MCU of this row was decoded: the band still holds the
+		 * row before, which was given already
+		 */
+		goto fin;
 
 intra:
 	/*
