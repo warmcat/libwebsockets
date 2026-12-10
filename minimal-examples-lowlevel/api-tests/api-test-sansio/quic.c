@@ -211,6 +211,9 @@ struct qt_spec {
 					 * loss comes this much later */
 	unsigned int	keepalive_secs;	/* the server vhost's, 0 for the
 					 * default */
+	uint8_t		split_hello;	/* the server's ServerHello goes in
+					 * several Initials, as one too long
+					 * for a packet does */
 };
 
 /* a traffic secret, as the taps gave it */
@@ -1897,6 +1900,13 @@ qt_case(const struct qt_spec *spec, const char *record_dir,
 	if (lws_fi_add(&info.fic, &fi))
 		return 1;
 	lws_xos_init(&info.fic.xos, QT_SEED);
+	if (spec->split_hello) {
+		fi.name = "wsi/quic_initial_split";
+		if (lws_fi_add(&info.fic, &fi)) {
+			lws_fi_destroy(&info.fic);
+			return 1;
+		}
+	}
 
 	q.cx = lws_create_context(&info);
 	if (!q.cx) {
@@ -2062,6 +2072,7 @@ static const struct qt_spec qt_specs[] = {
 	{ .name = "quic-h3-reset", .keepalive_secs = 2, .lose_srv_close = 1,
 	  .late_cli_ms = 1000 },
 	{ .name = "quic-h3-drain", .dup_cli_close = 1 },
+	{ .name = "quic-h3-hello-split", .split_hello = 1 },
 };
 
 int

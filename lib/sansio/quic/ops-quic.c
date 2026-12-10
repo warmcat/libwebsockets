@@ -5964,6 +5964,20 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 			if (send_len == 0 && f->len > 0)
 				break;
 
+#if defined(LWS_WITH_SYS_FAULT_INJECTION)
+			/*
+			 * quic_initial_split: a server's Initial takes only a
+			 * little of its CRYPTO data, so its ServerHello goes in
+			 * several, as one too long for a packet does: one with
+			 * a post-quantum key share is
+			 */
+			if (f->type == LWS_QUIC_FT_CRYPTO && qn->is_server &&
+			    level == LWS_QUIC_LEVEL_INITIAL &&
+			    send_len > LWS_QUIC_FI_INITIAL_SPLIT &&
+			    lws_fi(&wsi->fic, "quic_initial_split"))
+				send_len = LWS_QUIC_FI_INITIAL_SPLIT;
+#endif
+
 			/* Serialize the frame type */
 			uint8_t type = f->type;
 			if (send_len < f->len && (type & 0xf8) == LWS_QUIC_FT_STREAM) {
@@ -6569,6 +6583,28 @@ lws_quic_packet_sent(struct lws *wsi, const struct lws_quic_tx_pkt *tp, int n)
 	return 0;
 }
 
+/*
+ * Whether any of our Initial CRYPTO data is still to go.  The peer has no
+ * Handshake keys until it has read all of it (RFC 9001 4.1.4): a Handshake
+ * packet sent before the last of it is one the peer cannot open and drops,
+ * and the handshake waits for a probe timeout to send it again.  A
+ * ServerHello with a post-quantum key share is more than a packet.
+ */
+static int
+lws_quic_initial_crypto_pending(struct lws_quic_netconn *qn)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			qn->pending_tx[LWS_QUIC_LEVEL_INITIAL].head) {
+		const struct lws_quic_tx_frame *f = lws_container_of(d,
+					struct lws_quic_tx_frame, list);
+
+		if (f->type == LWS_QUIC_FT_CRYPTO)
+			return 1;
+	} lws_end_foreach_dll(d);
+
+	return 0;
+}
+
 /* what we must do with a packet we put in the datagram */
 static void
 lws_quic_conn_tx_took(struct lws_quic_netconn *qn,
@@ -6589,9 +6625,10 @@ lws_quic_conn_tx_took(struct lws_quic_netconn *qn,
 /*
  * A server's datagram with an ack-eliciting Initial in it must be 1200 bytes
  * at least (RFC 9000 14.1).  The Handshake packet that comes next goes in it
- * too (12.2), padded to make it up, or if there is none to go, an Initial of
- * padding.  Either way the Initial counts against what we may send the
- * client's address before it is validated (8.1) by no more than it must.
+ * too (12.2), padded to make it up, or if there is none to go, or more of the
+ * Initial CRYPTO data is to go first (lws_quic_initial_crypto_pending()), an
+ * Initial of padding.  Either way the Initial counts against what we may send
+ * the client's address before it is validated (8.1) by no more than it must.
  * Returns the datagram's length.
  */
 static int
@@ -6609,6 +6646,10 @@ lws_quic_conn_tx_coalesce(struct lws *nwsi, uint8_t *buf, size_t max, int n)
 		return n;
 
 	for (i = 0; i < LWS_ARRAY_SIZE(levels); i++) {
+		if (levels[i] == LWS_QUIC_LEVEL_HANDSHAKE &&
+		    lws_quic_initial_crypto_pending(qn))
+			continue;
+
 		memset(co, 0, sizeof(*co));
 		co->level	= levels[i];
 		co->one_level	= 1;
@@ -6639,8 +6680,9 @@ lws_quic_conn_tx_coalesce(struct lws *nwsi, uint8_t *buf, size_t max, int n)
  * content source's tx"): one packet per encryption level per pass, Initial >
  * Handshake > Application, into IO's buffer sized to the path MTU, but for
  * a server's Initial, which takes the Handshake packet after it into its
- * datagram (lws_quic_conn_tx_coalesce()).  first starts the connection's
- * pass.
+ * datagram (lws_quic_conn_tx_coalesce()), and for an Initial with more
+ * CRYPTO data to go, which another follows (lws_quic_conn_tx_sent()).  first
+ * starts the connection's pass.
  */
 static int
 lws_quic_conn_tx(struct lws *nwsi, uint8_t *buf, size_t max,
@@ -6731,7 +6773,16 @@ lws_quic_conn_tx_sent(struct lws *nwsi, int n)
 				LWS_TO_KILL_ASYNC);
 	}
 
-	qn->tx_level = last->level + 1;
+	/*
+	 * The pass stays at Initial while its CRYPTO data is not all gone,
+	 * rather than going on to a Handshake packet the peer cannot open
+	 * yet.  Not a close, which goes once at each level.
+	 */
+	if (last->level == LWS_QUIC_LEVEL_INITIAL && !last->has_close &&
+	    lws_quic_initial_crypto_pending(qn))
+		qn->tx_level = LWS_QUIC_LEVEL_INITIAL;
+	else
+		qn->tx_level = last->level + 1;
 
 	return 0;
 }

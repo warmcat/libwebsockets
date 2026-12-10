@@ -3214,7 +3214,11 @@ h2_early_answer_half(struct lws_context *cx, struct lws_vhost *vh,
 				   "ab",
 			  data2[] = "\x00\x00\x01\x00\x01\x00\x00\x00\x01"
 				   "c";
-	static uint8_t blk[128], fr[256], out[32768];
+	/*
+	 * out holds the whole answer, /file's all of EARLY_FILE, which grows
+	 * with each new transcript: as much as the transport's tx does
+	 */
+	static uint8_t blk[128], fr[256], out[65536];
 	static struct transport tp;
 	int sv[2], ended = 0, rst = 0, m;
 	size_t n, o, outl, body = 0, want = 3; /* "ok\n" */

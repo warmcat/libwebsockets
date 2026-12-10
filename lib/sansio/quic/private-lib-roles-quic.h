@@ -66,6 +66,11 @@ extern const struct lws_role_ops role_ops_quic;
  * with frames in it has this many PATH_CHALLENGE frames added
  */
 #define LWS_QUIC_FI_PATH_CHALLENGES	16
+/*
+ * Fault injection quic_initial_split: a server's Initial packet takes at most
+ * this much CRYPTO data
+ */
+#define LWS_QUIC_FI_INITIAL_SPLIT	64
 
 /* counts what fault injection quic_stats logs, see fi_stats */
 #if defined(LWS_WITH_SYS_FAULT_INJECTION)
