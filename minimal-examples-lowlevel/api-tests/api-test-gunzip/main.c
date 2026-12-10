@@ -172,6 +172,33 @@ blk_fixed(bw_t *bw, int final, size_t ofs, size_t len)
 	bw_put_huff(bw, 0, 7); /* end of block */
 }
 
+/*
+ * The start of a final block that gives its own codes: for 257 literal and
+ * length symbols and one distance symbol, whose code lengths are coded with
+ * the first n code length codes, of the lengths at cl, in the order deflate
+ * gives those in: 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2,
+ * 14, 1, 15
+ */
+
+static void
+blk_dynamic_start(bw_t *bw, const uint8_t *cl, int n)
+{
+	bw_put(bw, 1, 1);
+	bw_put(bw, 2, 2);
+	bw_put(bw, 0, 5);
+	bw_put(bw, 0, 5);
+	bw_put(bw, (uint32_t)(n - 4), 4);
+	while (n--)
+		bw_put(bw, *cl++, 3);
+}
+
+/* code length code lengths for blk_dynamic_start(): see where they are used */
+
+static const uint8_t cl_unused[] = { 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				     0, 2 },
+		     cl_over[] =   { 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				     0, 0, 0, 2 };
+
 /* the trailer for plain[0 .. len), returns the gzip length */
 
 static size_t
@@ -351,6 +378,68 @@ selftest(void)
 	blk_stored(&bw, 1, 0, 0);
 	len = gz_end(&bw, 0);
 	fails += check("empty stored final", gz, len, plain, 0, RES_OK);
+
+	/*
+	 * What is not deflate is broken, not something else's data.  The
+	 * fixed codes have a code for length symbols 286 and 287, which mean
+	 * nothing
+	 */
+
+	gz_start(&bw);
+	bw_put(&bw, 1, 1);
+	bw_put(&bw, 1, 2);
+	bw_put_huff(&bw, 0xc6, 8); /* 286 */
+	bw_put_huff(&bw, 0, 7); /* end of block */
+	len = gz_end(&bw, 0);
+	fails += check("length symbol 286", gz, len, plain, 0, RES_FATAL);
+
+	/*
+	 * A block whose own codes are 00 for 'a' and 01 for the end of the
+	 * block, so nothing starts with a 1; and then has 10.  The code
+	 * lengths are coded 0 for "18", 10 for "0", 11 for "2".
+	 */
+
+	gz_start(&bw);
+	blk_dynamic_start(&bw, cl_unused, 16);
+	bw_put(&bw, 0, 1);		/* 97 symbols without a code */
+	bw_put(&bw, 97 - 11, 7);
+	bw_put_huff(&bw, 3, 2);		/* 'a': 2 bits */
+	bw_put(&bw, 0, 1);		/* 158 without */
+	bw_put(&bw, 138 - 11, 7);
+	bw_put(&bw, 0, 1);
+	bw_put(&bw, 20 - 11, 7);
+	bw_put_huff(&bw, 3, 2);		/* end of block: 2 bits */
+	bw_put_huff(&bw, 2, 2);		/* the distance symbol: none */
+	bw_put_huff(&bw, 0, 2);		/* 'a' */
+	bw_put_huff(&bw, 2, 2);		/* nothing's code */
+	bw_put_huff(&bw, 1, 2);		/* end of block */
+	len = gz_end(&bw, 0);
+	fails += check("a code that is not in the set", gz, len,
+		       (const uint8_t *)"a", 1, RES_FATAL);
+
+	/*
+	 * And one that says 'a', 'b' and the end of the block each have a
+	 * code of 1 bit, of which there are two.  The code lengths are coded
+	 * 0 for "18", 10 for "0", 11 for "1".
+	 */
+
+	gz_start(&bw);
+	blk_dynamic_start(&bw, cl_over, 18);
+	bw_put(&bw, 0, 1);		/* 97 symbols without a code */
+	bw_put(&bw, 97 - 11, 7);
+	bw_put_huff(&bw, 3, 2);		/* 'a': 1 bit */
+	bw_put_huff(&bw, 3, 2);		/* 'b': 1 bit */
+	bw_put(&bw, 0, 1);		/* 157 without */
+	bw_put(&bw, 138 - 11, 7);
+	bw_put(&bw, 0, 1);
+	bw_put(&bw, 19 - 11, 7);
+	bw_put_huff(&bw, 3, 2);		/* end of block: 1 bit */
+	bw_put_huff(&bw, 2, 2);		/* the distance symbol: none */
+	bw_put_huff(&bw, 0, 1);		/* 'a' */
+	bw_put_huff(&bw, 1, 1);		/* 'b' */
+	len = gz_end(&bw, 0);
+	fails += check("more codes than there are", gz, len,
+		       (const uint8_t *)"ab", 2, RES_FATAL);
 
 	return fails;
 }
