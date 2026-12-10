@@ -2884,25 +2884,39 @@ lws_fx_mul(lws_fx_t *r, const lws_fx_t *a, const lws_fx_t *b)
 	return r;
 }
 
+/*
+ * Long division of the binary 32.32 magnitudes, done unsigned: both are below
+ * 2^63, so the remainder can always be doubled without loss, and the whole
+ * part of the quotient is kept apart from its 32 fraction bits so it can
+ * saturate, since a large value over a small one does not fit 32.32.
+ * Dividing by zero gives zero.
+ */
+
 const lws_fx_t *
 lws_fx_div(lws_fx_t *r, const lws_fx_t *a, const lws_fx_t *b)
 {
-	int64_t _a = lws_fix64_abs(a), _b = lws_fix64_abs(b), q = 0, d, m;
+	uint64_t n = (uint64_t)lws_fix64_abs(a), d = (uint64_t)lws_fix64_abs(b),
+		 w = 0, f = 0;
+	int64_t q;
+	int c = 0;
 
-	if (!_b)
-		_a = 0;
-	else {
-		int c = 64 / 2 + 1;
+	if (d) {
+		w = n / d;
+		n %= d;
 
-		while (_a && c >= 0) {
-			d = _a / _b;
-			m = (_a % _b);
-			if (m < 0)
-				m = -m;
-			_a = m << 1;
-			q += d << (c--);
+		while (n && c < 32) {
+			n <<= 1;
+			f <<= 1;
+			if (n >= d) {
+				n -= d;
+				f |= 1;
+			}
+			c++;
 		}
-		_a = q >> 1;
+		f <<= 32 - c;
+
+		if (w > (uint64_t)INT32_MAX)
+			w = (uint64_t)INT32_MAX;
 	}
 
 	/*
@@ -2911,18 +2925,30 @@ lws_fx_div(lws_fx_t *r, const lws_fx_t *a, const lws_fx_t *b)
 	 * 0.01499999
 	 */
 
+	q = (int64_t)((w << 32) | f);
 	if (lws_neg(a) ^ lws_neg(b))
-		_a = -_a;
-	lws_fix3232(r, _a);
+		q = -q;
+	lws_fix3232(r, q);
 
 	return r;
 }
 
+/* there is no real root of a negative value: the result is zero */
+
 const lws_fx_t *
 lws_fx_sqrt(lws_fx_t *r, const lws_fx_t *a)
 {
-	uint64_t t, q = 0, b = 1ull << 62, v = ((uint64_t)a->whole << 32) +
-	    	 (((uint64_t)a->frac << 32) / LWS_FX_FRACTION_MSD);
+	uint64_t t, q = 0, b = 1ull << 62, v;
+
+	if (lws_neg(a)) {
+		r->whole = 0;
+		r->frac = 0;
+
+		return r;
+	}
+
+	v = ((uint64_t)a->whole << 32) +
+	    (((uint64_t)a->frac << 32) / LWS_FX_FRACTION_MSD);
 
 	while (b > 0x40) {
 		t = q + b;
