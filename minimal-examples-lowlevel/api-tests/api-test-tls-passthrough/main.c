@@ -709,6 +709,13 @@ callback_front(struct lws *wsi, enum lws_callback_reasons reason,
 static void
 step_next(void);
 
+static void
+step_next_cb(lws_sorted_usec_list_t *sul)
+{
+	(void)sul;
+	step_next();
+}
+
 static int
 callback_capture(struct lws *wsi, enum lws_callback_reasons reason,
 		 void *user, void *in, size_t len)
@@ -757,7 +764,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		lwsl_notice("%s: step %d: connection error: %s\n", __func__,
 			    step, in ? (const char *)in : "?");
 		step_closed = 1;
-		lws_sul_schedule(context, 0, &sul_step, (sul_cb_t)step_next, 1);
+		lws_sul_schedule(context, 0, &sul_step, step_next_cb, 1);
 		break;
 
 	case LWS_CALLBACK_RECEIVE_CLIENT_HTTP: {
@@ -803,7 +810,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!step_closed) {
 			step_closed = 1;
 			lws_sul_schedule(context, 0, &sul_step,
-					 (sul_cb_t)step_next,
+					 step_next_cb,
 #if defined(TPT_QUIC)
 					 /* time for the client to ack the end */
 					 step == ST_H3_CID_SPOOF ?
@@ -857,7 +864,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!step_closed) {
 			step_closed = 1;
 			lws_sul_schedule(context, 0, &sul_step,
-					 (sul_cb_t)step_next, 1);
+					 step_next_cb, 1);
 		}
 		break;
 
@@ -956,9 +963,6 @@ loopback6(void)
  */
 static lws_sorted_usec_list_t sul_guard;
 #define TPT_GUARD_US		(8 * LWS_US_PER_SEC)
-
-static void
-step_next(void);
 
 static void
 guard_cb(lws_sorted_usec_list_t *sul)
