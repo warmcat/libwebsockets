@@ -237,10 +237,17 @@ typedef struct lws_metric_caliper {
 			   (u_mt_t)(lws_now_usecs() - \
 					   _name.us_start)); \
 					  }  lws_metrics_caliper_done(_name);  }
+/*
+ * pwsi may be NULL, meaning no connection tags qualify the event.  The
+ * member address is only formed under the test, so a literal NULL pwsi
+ * leaves no &NULL->member expression for UBSan to instrument.
+ */
 #define lws_metrics_caliper_report_hist(_name, pwsi) if (_name.mt) { \
+		lws_dll2_owner_t *_lmc_tow2 = NULL; \
+		if (pwsi) \
+			_lmc_tow2 = &(pwsi)->cal_conn.mtags_owner; \
 		lws_metrics_hist_bump_priv_tagged(lws_metrics_priv_to_pub(_name.mt), \
-						  &_name.mtags_owner, \
-						  pwsi ? &((pwsi)->cal_conn.mtags_owner) : NULL); \
+						  &_name.mtags_owner, _lmc_tow2); \
 		lws_metrics_caliper_done(_name);  }
 
 #define lws_metrics_caliper_cancel(_name) { lws_metrics_caliper_done(_name); }
