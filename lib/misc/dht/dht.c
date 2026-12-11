@@ -26,7 +26,6 @@
 
 #include "private-lib-misc-dht.h"
 
-static const uint8_t zeroes[20]		= {0};
 static const uint8_t v4prefix[16] = {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0
 };
@@ -1689,6 +1688,8 @@ lws_dht_create(const lws_dht_info_t *info)
 
 #if defined(LWS_WITH_DHT_BACKEND)
 	{
+		/* each family's bucket list starts as one bucket at id 0 */
+		static const uint8_t zeroes[20] = { 0 };
 		struct bucket *b = lws_zalloc(sizeof(*b), __func__);
 
 		if (!b) {
