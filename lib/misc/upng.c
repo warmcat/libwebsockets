@@ -314,7 +314,7 @@ upng_emit_line(lws_upng_t *u, const uint8_t **ppix, const uint8_t **pos,
 
 		for (x = 0; x < u->width; x++) {
 			bit = x * uf->bpp;
-			ex[x] = (uint8_t)(((uf->recon[bit >> 3] >>
+			ex[x] = (uint8_t)((((unsigned int)uf->recon[bit >> 3] >>
 				(8 - uf->bpp - (bit & 7))) & max) * (255 / max));
 		}
 
