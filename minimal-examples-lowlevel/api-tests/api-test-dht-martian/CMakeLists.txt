@@ -14,6 +14,7 @@ set(SRCS main.c)
 #
 set(requirements 1)
 require_lws_config(LWS_WITH_DHT 1 requirements)
+require_lws_config(LWS_WITH_DHT_BACKEND 1 requirements)
 require_lws_config(LWS_PLAT_OPTEE 0 requirements)
 
 if (requirements)

@@ -11,6 +11,7 @@ set(SRCS main.c)
 
 set(requirements 1)
 require_lws_config(LWS_WITH_DHT 1 requirements)
+require_lws_config(LWS_WITH_DHT_BACKEND 1 requirements)
 require_lws_config(LWS_WITH_JOSE 1 requirements)
 require_lws_config(LWS_WITH_GENCRYPTO 1 requirements)
 require_lws_config(LWS_WITH_SYS_ASYNC_DNS_DNSSEC 1 requirements)
