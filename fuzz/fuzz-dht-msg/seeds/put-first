@@ -1,0 +1,2 @@
+PUT 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0 61 $ORIGIN example.com.
+@ 3600 IN SOA ns1 admin 1 2 3 4 5

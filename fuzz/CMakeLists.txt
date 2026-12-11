@@ -115,6 +115,11 @@ if (LWS_WITH_SECURE_STREAMS AND
 	lws_add_fuzz_target(ss-policy)
 endif()
 
+# the DHT RPC-over-data parser takes the datagram as it is, no DHT is made
+if (LWS_WITH_DHT)
+	lws_add_fuzz_target(dht-msg)
+endif()
+
 # the wsi-bound protocol parsers need the evil-peer helper in peer.h, which
 # uses socketpair + adopt, so they are POSIX-only
 

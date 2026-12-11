@@ -172,6 +172,7 @@ doesn't fail.
 | `fuzz-jose` | JWK / JWS / JWE layer above lejp (`lib/jose/`) | first byte selects import / compact / flattened / JOSE-header / JWE decrypt, second selects the fixed oct / RSA / EC / 128-bit oct key; needs `LWS_WITH_JOSE`.  Its JWE seeds are lws' own AES key wrap and ECDH-ES encryptions to those keys, so decryption is reached: `LWS_FUZZ_JOSE_SEEDS=<dir> fuzz-jose` makes new ones |
 | `fuzz-cose` | cose_key import + signature validator (`lib/cose/`) | first byte selects import vs validate against a fixed key set, second the sigtype; needs `LWS_WITH_COSE` |
 | `fuzz-struct` | `lws_struct` JSON to C structs and back (`lib/misc/lws-struct-lejp.c`) | JSON for one of two schemas with every kind of member, in two chunks; what it parses is serialized, parsed again and serialized again, and must come back the same (see below); needs `LWS_WITH_STRUCT_JSON` |
+| `fuzz-dht-msg` | DHT RPC-over-data datagram parser (`lws_dht_msg_parse()` in `lib/misc/dht/dht.c`) | the input is the datagram, unterminated as `dht_deliver()` passes it; a parsed hash must be lowercase hex, the payload must lie inside the datagram, the fields must round-trip through `lws_dht_msg_gen()`, and a payload `lws_dht_valid_domain_name()` accepts must have the shape it documents; needs `LWS_WITH_DHT` |
 | `fuzz-ss-policy` | the Secure Streams JSON policy parser (`lib/secure-streams/policy-json.c`), which a device takes from the network | a policy in two chunks, only from a `{`, as a trusted parse takes anything else for a file's path; what a complete one built is walked for ASan, then abandoned |
 | `fuzz-adns` | async-dns response parser + dnssec (`lib/system/async-dns/`) | each input is delivered as the response to a real pending query, tid patched in; the only nameserver is a UDP sink the harness binds itself, so nothing leaves the process; first byte selects query type and DNSSEC mode |
 | `fuzz-srv-h1` | an h1 server connection and its application (`lib/sansio/http/`, `lib/roles/http/server/`) | sansIO: the input is a program of what the peer and the network do (see below); the server answers POSTs through `lws_spa`, streams, redirects, serves a file mount with ranges and gzip, and upgrades to ws with pmd |
@@ -325,7 +326,8 @@ connection isn't made, so what lws itself sends there isn't seen.
 The wsi-bound h1, h2/hpack and ws parsers are covered via `peer.h` and,
 server and client side, `sansio-peer.h`, and
 the standalone decoders (lejp, lecp, qpack, upng, jpeg, lhp and its
-layout, tokenize + helpers, JOSE, COSE, async-dns) directly.  The remaining untrusted-input
+layout, tokenize + helpers, JOSE, COSE, async-dns, the DHT RPC-over-data
+messages) directly.  The remaining untrusted-input
 surfaces, easiest first:
 
  - the other parsers that take bytes from a malicious *server*: mqtt rx
@@ -334,7 +336,8 @@ surfaces, easiest first:
  - Secure Streams serialized proxy / client deserializers
    (`lib/secure-streams/serialized/`): byte state machines over a local
    unix socket, evil-peer shape against the proxy's listener
- - dht bencode / rpc (`lib/misc/dht`): needs a dht ctx with a UDP wsi
+ - dht bencode KRPC (`lib/misc/dht/dht-bencode.c`): needs a dht ctx with a
+   UDP wsi
  - auth-dns zone parser (`lib/system/auth-dns/`), jrpc (`lib/misc/jrpc/`),
    sshd userauth / bipacket
  - a QUIC *client* playing against `fuzz-quic`'s idea of a server: the
