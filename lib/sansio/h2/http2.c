@@ -521,6 +521,15 @@ lws_wsi_h2_adopt(struct lws *parent_wsi, struct lws *wsi)
 	 * subsequently walks out of bounds.
 	 */
 	wsi->mux_substream = 1;
+#if defined(LWS_ROLE_WS)
+	/*
+	 * A ws ask (it has the client ws object) joining the connection asks
+	 * with an extended CONNECT (RFC 8441), like the connection's first
+	 * stream does when it migrates: otherwise it goes as a plain GET
+	 */
+	if (wsi->ws)
+		wsi->do_ws = 1;
+#endif
 #endif
 	wsi->h2.initialized = 1;
 
