@@ -474,6 +474,27 @@ struct lws_dht_ctx {
 	lws_dll2_owner_t	verb_owner;
 };
 
+/*
+ * The node's time.  All of a node is on pt 0, with its suls, so that is the
+ * thread whose time it has: an embedder running its own loop gives it with
+ * lws_service_set_now() (READMEs/README.sans-io-split.md, "Time"), and
+ * until one does, it is the platform's clock read when asked.  A node
+ * decides by these and never by the platform's clock, or one driven by an
+ * embedder's clock would take its deadlines from another's.
+ */
+
+static LWS_INLINE lws_usec_t
+dht_now(const struct lws_dht_ctx *ctx)
+{
+	return lws_pt_now(&ctx->vhost->context->pt[0]);
+}
+
+static LWS_INLINE time_t
+dht_now_wall(const struct lws_dht_ctx *ctx)
+{
+	return lws_pt_now_wall(&ctx->vhost->context->pt[0]);
+}
+
 #if defined(LWS_WITH_DHT_BACKEND)
 /*
  * The bucket chains are dll2 owners, but the code needs to walk them in

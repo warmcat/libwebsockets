@@ -243,7 +243,7 @@ static void
 dht_req_pending_add(struct lws_dht_ctx *ctx, const uint8_t *tid,
 		    size_t tid_len, const struct sockaddr *sa, size_t salen)
 {
-	time_t now = (time_t)lws_now_secs();
+	time_t now = dht_now_wall(ctx);
 	int n, slot = 0;
 	size_t cl = dht_sa_len(sa);
 
@@ -284,7 +284,7 @@ int
 dht_req_pending_take(struct lws_dht_ctx *ctx, const uint8_t *tid,
 		     size_t tid_len, const struct sockaddr *from)
 {
-	time_t now = (time_t)lws_now_secs();
+	time_t now = dht_now_wall(ctx);
 	int n;
 
 	for (n = 0; n < (int)LWS_ARRAY_SIZE(ctx->req_pending); n++)
@@ -333,7 +333,7 @@ tid_match(const uint8_t *tid, const char *prefix,
 int
 node_blacklisted(struct lws_dht_ctx *ctx, const struct sockaddr *sa, size_t salen)
 {
-	lws_usec_t now = lws_now_usecs();
+	lws_usec_t now = dht_now(ctx);
 	int i;
 
 	if (salen > sizeof(struct sockaddr_storage))
@@ -363,7 +363,7 @@ void
 dht_blacklist_endpoint(struct lws_dht_ctx *ctx, const struct sockaddr *sa,
 		       size_t salen, const char *reason)
 {
-	lws_usec_t now = lws_now_usecs();
+	lws_usec_t now = dht_now(ctx);
 	struct dht_blacklisted *b = NULL;
 	int i;
 
@@ -628,7 +628,7 @@ lws_dht_sb_pending_add(struct lws_dht_ctx *ctx, unsigned short seq,
 		       const struct sockaddr *sa, size_t salen,
 		       const lws_dht_hash_t *infohash)
 {
-	time_t now = (time_t)lws_now_secs();
+	time_t now = dht_now_wall(ctx);
 	int n, slot = 0;
 
 	if (salen > sizeof(ctx->sb_pending[0].ss) ||
