@@ -70,17 +70,25 @@ enum {
 	ST_INNER_EXCESS,
 };
 
+/*
+ * The largest signature we make or check: an ML-DSA-87 one.  It also bounds
+ * the RSA modulus we accept, since a signature is the size of that.
+ */
+#define LWS_COSE_MAX_SIG_LEN		LWS_GENMLDSA_MAX_SIG_LEN
+
 typedef struct lws_cose_sig_alg {
 	lws_dll2_t			list;
-	uint8_t				rhash[512];
+	uint8_t				rhash[LWS_COSE_MAX_SIG_LEN];
 	const lws_cose_key_t		*cose_key;
 	struct lws_genhash_ctx		hash_ctx;
 	union {
 		struct lws_genec_ctx	ecdsactx;
 		struct lws_genrsa_ctx	rsactx;
 		struct lws_genhmac_ctx	hmacctx;
+		struct lws_genmldsa_ctx	mldsactx;
 	} u;
 	uint8_t				*eddsa_in;
+	/**< EdDSA and ML-DSA sign the whole Sig_structure, buffered here */
 	size_t				eddsa_in_len;
 	size_t				eddsa_in_alloc;
 	cose_param_t			cose_alg;
@@ -106,7 +114,7 @@ typedef struct lws_cose_validate_param_stack {
 struct lws_cose_validate_context {
 	lws_cose_validate_create_info_t	info;
 	uint8_t				mac[LWS_GENHASH_LARGEST];
-	uint8_t				sig_agg[512];
+	uint8_t				sig_agg[LWS_COSE_MAX_SIG_LEN];
 	lws_cose_validate_param_stack_t	st[3];
 	lws_dll2_owner_t		algs;
 	lws_dll2_owner_t		results;
@@ -179,4 +187,8 @@ lws_cose_sign_alg_complete(lws_cose_sig_alg_t *alg);
 
 void
 lws_cose_sign_alg_destroy(lws_cose_sig_alg_t **_alg);
+
+/* the ML-DSA alg for a COSE alg, or -1 if it is not one */
+int
+lws_cose_alg_to_mldsa(cose_param_t cose_alg);
 

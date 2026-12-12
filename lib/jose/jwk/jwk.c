@@ -53,6 +53,11 @@ static const char *okp_names[] = {
 };
 static const char okp_b64[] = { 0, 1, 1 };
 
+static const char *akp_names[] = {
+	"pub", "priv",
+};
+static const char akp_b64[] = { 1, 1 };
+
 int
 lws_jwk_dump(struct lws_jwk *jwk)
 {
@@ -88,6 +93,11 @@ lws_jwk_dump(struct lws_jwk *jwk)
 		elems = LWS_GENCRYPTO_OKP_KEYEL_COUNT;
 		enames = okp_names;
 		b64 = okp_b64;
+		break;
+	case LWS_GENCRYPTO_KTY_AKP:
+		elems = LWS_GENCRYPTO_MLDSA_KEYEL_COUNT;
+		enames = akp_names;
+		b64 = akp_b64;
 		break;
 	}
 
@@ -168,7 +178,7 @@ lws_jwk_init_jps(struct lws_jwk_parse_state *jps,
 		memset(jwk, 0, sizeof(*jwk));
 
 	jps->jwk		= jwk;
-	jps->possible		= F_RSA | F_EC | F_OCT | F_OKP;
+	jps->possible		= F_KTY_ALL;
 	jps->per_key_cb		= cb;
 	jps->user		= user;
 	jps->pos		= 0;
@@ -296,6 +306,37 @@ lws_jwk_generate(struct lws_context *context, struct lws_jwk *jwk,
 	}
 		break;
 
+	case LWS_GENCRYPTO_KTY_AKP:
+	{
+		struct lws_genmldsa_ctx ctx;
+		int a = curve ? lws_genmldsa_alg_from_name(curve,
+							    strlen(curve)) : -1;
+
+		if (a < 0) {
+			lwsl_err("%s: AKP needs an ML-DSA alg\n", __func__);
+
+			return 1;
+		}
+
+		memset(&ctx, 0, sizeof(ctx));
+		if (lws_genmldsa_create(&ctx, context,
+					(enum lws_genmldsa_alg)a))
+			return 1;
+
+		lwsl_notice("%s: generating %s key\n", __func__, curve);
+
+		n = lws_genmldsa_new_keypair(&ctx, NULL, jwk->e);
+		lws_genmldsa_destroy(&ctx);
+		if (n || lws_jwk_strdup_meta(jwk, JWK_META_ALG, curve,
+					     (int)strlen(curve))) {
+			lwsl_err("%s: problem generating ML-DSA key\n",
+				 __func__);
+			lws_jwk_destroy(jwk);
+			return 1;
+		}
+	}
+		break;
+
 	case LWS_GENCRYPTO_KTY_UNKNOWN:
 	default:
 		lwsl_err("%s: unknown kty\n", __func__);
@@ -309,7 +350,8 @@ int
 lws_jwk_rfc7638_fingerprint(struct lws_jwk *jwk, char *digest32)
 {
 	struct lws_genhash_ctx hash_ctx;
-	size_t tmpsize = 2536;
+	/* room for an ML-DSA-87 public key's thumbprint input */
+	size_t tmpsize = 4096;
 	char *tmp;
 	int n, m = (int)tmpsize;
 

@@ -70,6 +70,12 @@ lws_cose_val_alg_create(struct lws_context *cx, lws_cose_key_t *ck,
 		type = 2;
 		break;
 
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
+		type = 5;
+		break;
+
 	/* HMAC algs */
 
 	case LWSCOSE_WKAHMAC_256_64:
@@ -149,6 +155,31 @@ lws_cose_val_alg_create(struct lws_context *cx, lws_cose_key_t *ck,
 		if (lws_geneddsa_set_key(&alg->u.ecdsactx, ck->e))
 			goto bail_ecdsa2;
 		break;
+
+	case 5: /* ML-DSA (RFC9964), over the whole Sig_structure */
+	{
+		struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_MLDSA_KEYEL_COUNT];
+
+		if (lws_cose_key_checks(ck, LWSCOSE_WKKTV_AKP, cose_alg, op,
+					NULL))
+			goto bail_hmac;
+
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_PK] =
+				ck->e[LWS_GENCRYPTO_MLDSA_KEYEL_PK];
+		/* verifying needs only the public key */
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].buf = NULL;
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].len = 0;
+
+		if (lws_genmldsa_create(&alg->u.mldsactx, cx,
+			(enum lws_genmldsa_alg)lws_cose_alg_to_mldsa(cose_alg)))
+			goto bail_hmac;
+		if (lws_genmldsa_set_key(&alg->u.mldsactx, el)) {
+			lwsl_notice("%s: ML-DSA key import fail\n", __func__);
+			lws_genmldsa_destroy(&alg->u.mldsactx);
+			goto bail_hmac;
+		}
+		break;
+	}
 
 	case 3: /* HMAC */
 		/*
@@ -236,12 +267,15 @@ lws_cose_val_alg_hash(lws_cose_sig_alg_t *alg, const uint8_t *in, size_t in_len)
 		return lws_genhmac_update(&alg->u.hmacctx, in, in_len);
 
 	case LWSCOSE_WKAEDDSA_ALG_EDDSA:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
 	{
 		size_t need = alg->eddsa_in_len + in_len, na;
 		uint8_t *n;
 
 		/*
-		 * EdDSA isn't hash-then-sign, so we have no choice except to
+		 * EdDSA and ML-DSA aren't hash-then-sign, so we have no choice except to
 		 * buffer the whole Sig_structure... but for cose_sign1 the
 		 * payload comes straight from the wire without going via the
 		 * stash, so this is the only place its size is bounded.  Cap
@@ -329,6 +363,17 @@ lws_cose_val_alg_destroy(struct lws_cose_validate_context *cps,
 						against, against_len);
 		}
 		lws_genec_destroy(&alg->u.ecdsactx);
+		lws_free_set_NULL(alg->eddsa_in);
+		break;
+
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
+		if (res && against && !alg->failed)
+			res->result = lws_genmldsa_verify(&alg->u.mldsactx,
+						alg->eddsa_in, alg->eddsa_in_len,
+						against, against_len);
+		lws_genmldsa_destroy(&alg->u.mldsactx);
 		lws_free_set_NULL(alg->eddsa_in);
 		break;
 

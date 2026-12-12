@@ -88,6 +88,11 @@ private key is kept as its 32-byte seed.  Where the tls library has its own
 ML-DSA (today, OpenSSL 3.5+) it is used; otherwise lws uses its own
 implementation, and the two interoperate.
 
+JOSE and COSE use it for RFC9964 signatures: JWS algs and COSE algs
+`ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87`, with `AKP` keys (`pub`, and `priv`
+as the seed).  `lws_jwk_generate()` and `lws_cose_key_generate()` make one
+when given the `AKP` key type, and the alg name in place of the curve.
+
 ## Using the generic layer
 
 All the necessary includes are part of `libwebsockets.h`.
@@ -173,6 +178,7 @@ The JOSE RFCs define specific short names for different algorithms
 |RS256, RS384, RS512|SHA256/384/512|RSA
 |ES256, ES384, ES521|SHA256/384/512|EC
 |EdDSA|None|Ed25519 or Ed448 (Requires OpenSSL)
+|ML-DSA-44, ML-DSA-65, ML-DSA-87|None|ML-DSA (RFC9964), AKP keys, every tls backend
 
 ### JWE
 

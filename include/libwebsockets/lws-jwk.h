@@ -60,7 +60,8 @@ typedef int (*lws_jwk_key_import_callback)(struct lws_jwk *s, void *user);
 
 struct lws_jwk_parse_state {
 	struct lws_jwk *jwk;
-	char b64[(((8192 / 8) * 4) / 3) + 1]; /* enough for 8Kb key */
+	/* enough for an 8Kb RSA key, or an ML-DSA-87 public key */
+	char b64[((LWS_GENMLDSA_MAX_PK_LEN + 2) / 3) * 4 + 1];
 	lws_jwk_key_import_callback per_key_cb;
 	void *user;
 	int pos;
@@ -221,7 +222,8 @@ lws_jwk_dump(struct lws_jwk *jwk);
  * \param jwk: the JWK object to fingerprint
  * \param kty: One of the LWS_GENCRYPTO_KTY_ key types
  * \param bits: for OCT and RSA keys, the number of bits
- * \param curve: for EC keys, the name of the curve
+ * \param curve: for EC and OKP keys, the name of the curve; for AKP keys, the
+ *		alg, eg "ML-DSA-65"
  *
  * Returns 0 for OK or nonzero for failure
  */

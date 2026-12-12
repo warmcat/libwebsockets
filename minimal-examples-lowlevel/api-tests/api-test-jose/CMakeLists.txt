@@ -6,7 +6,7 @@ include(CheckCSourceCompiles)
 include(LwsCheckRequirements)
 
 set(SAMP lws-api-test-jose)
-set(SRCS main.c jwk.c jws.c jwe.c)
+set(SRCS main.c jwk.c jws.c jwe.c mldsa.c)
 
 set(requirements 1)
 require_lws_config(LWS_WITH_JOSE 1 requirements)

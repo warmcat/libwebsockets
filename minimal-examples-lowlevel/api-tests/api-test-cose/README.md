@@ -27,6 +27,16 @@ Selftests for the COSE key, validation and signing apis
 
    - EdDSA COSE_Sign1 signing and validation, where the TLS backend has EdDSA
 
+ - `mldsa.c`: RFC9964 ML-DSA
+
+   - a COSE_Sign1 and AKP COSE_Key made outside lws (OpenSSL 3.5 signing
+     a hand-encoded Sig_structure) must validate, and not with a changed
+     signature or payload, nor with the key's alg taken out
+
+   - for each of ML-DSA-44/65/87, a generated AKP key's COSE_Sign1 must
+     validate, also with its public part exported and imported again,
+     which must not be able to sign
+
 ## build
 
 ```

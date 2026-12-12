@@ -70,6 +70,12 @@ lws_cose_sign_alg_create(struct lws_context *cx, const lws_cose_key_t *ck,
 		type = 2;
 		break;
 
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
+		type = 5;
+		break;
+
 
 	/* HMAC algs */
 
@@ -150,6 +156,31 @@ lws_cose_sign_alg_create(struct lws_context *cx, const lws_cose_key_t *ck,
 		if (lws_geneddsa_set_key(&alg->u.ecdsactx, ck->e))
 			goto bail_ecdsa2;
 		break;
+
+	case 5: /* ML-DSA (RFC9964), over the whole Sig_structure */
+	{
+		struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_MLDSA_KEYEL_COUNT];
+
+		if (lws_cose_key_checks(ck, LWSCOSE_WKKTV_AKP, cose_alg, op,
+					NULL))
+			goto bail_hmac;
+
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_PK] =
+				ck->e[LWS_GENCRYPTO_MLDSA_KEYEL_PK];
+		/* signing needs the seed, the pk must be the one it makes */
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED] =
+				ck->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED];
+
+		if (lws_genmldsa_create(&alg->u.mldsactx, cx,
+			(enum lws_genmldsa_alg)lws_cose_alg_to_mldsa(cose_alg)))
+			goto bail_hmac;
+		if (lws_genmldsa_set_key(&alg->u.mldsactx, el)) {
+			lwsl_notice("%s: ML-DSA key import fail\n", __func__);
+			lws_genmldsa_destroy(&alg->u.mldsactx);
+			goto bail_hmac;
+		}
+		break;
+	}
 
 	case 3: /* HMAC */
 		/*
@@ -235,6 +266,9 @@ lws_cose_sign_alg_hash(lws_cose_sig_alg_t *alg, const uint8_t *in, size_t in_len
 		return lws_genhmac_update(&alg->u.hmacctx, in, in_len);
 
 	case LWSCOSE_WKAEDDSA_ALG_EDDSA:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
 	{
 		uint8_t *n;
 		n = lws_realloc(alg->eddsa_in, alg->eddsa_in_len + in_len, "eddsa sigin");
@@ -310,6 +344,28 @@ lws_cose_sign_alg_complete(lws_cose_sig_alg_t *alg)
 		}
 
 		lws_genec_destroy(&alg->u.ecdsactx);
+		lws_free_set_NULL(alg->eddsa_in);
+		break;
+	}
+
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
+	{
+		const struct lws_genmldsa_info *info = lws_genmldsa_info(
+				alg->u.mldsactx.alg);
+
+		/* an empty Sig_structure can't happen, but costs nothing */
+
+		if (!alg->failed && info &&
+		    !lws_genmldsa_sign(&alg->u.mldsactx, alg->eddsa_in,
+				       alg->eddsa_in_len, alg->rhash,
+				       sizeof(alg->rhash)))
+			alg->rhash_len = info->sig_len;
+		else
+			alg->failed = 1;
+
+		lws_genmldsa_destroy(&alg->u.mldsactx);
 		lws_free_set_NULL(alg->eddsa_in);
 		break;
 	}

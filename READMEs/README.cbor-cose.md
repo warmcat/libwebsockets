@@ -8,16 +8,17 @@
 |README| ./READMEs/README.cbor-cose.md
 
 COSE is the CBOR equivalent of the JOSE suite of crypto objects and operations.
-You can represent public and private EC, RSA and SYMMETRIC keys, and sets of
+You can represent public and private EC, RSA, SYMMETRIC, OKP and AKP (ML-DSA)
+keys, and sets of
 keys of various types; import the logical keys to and from CBOR; and sign /
 verify and encrypt / decrypt payloads using structured CBOR.  Key generation is
 also supported.
 
 |type|operations|algs|
 |---|---|---|
-|lws_cose_key_t|import, export, generation|EC / RSA / SYMMETRIC / OKP|
-|cose_sign1|sign, validate|ES256/384/512, RS256/384/512, EdDSA|
-|cose_sign|sign, validate|ES256/384/512, RS256/384/512, EdDSA|
+|lws_cose_key_t|import, export, generation|EC / RSA / SYMMETRIC / OKP / AKP|
+|cose_sign1|sign, validate|ES256/384/512, RS256/384/512, EdDSA, ML-DSA-44/65/87|
+|cose_sign|sign, validate|ES256/384/512, RS256/384/512, EdDSA, ML-DSA-44/65/87|
 |cose_mac0|sign, validate|HS256/HS256_64/384/512|
 |cose_mac|validate only|HS256/HS256_64/384/512|
 
@@ -29,7 +30,11 @@ An increasing number of higher-level IETF specifications use COSE underneath.
 ## cose_key and sets
 
 Lws provides an `lws_cose_key_t` object to contain a single key's metadata and
-key material for EC, RSA, SYMMETRIC and OKP key types.
+key material for EC, RSA, SYMMETRIC, OKP and AKP key types.
+
+AKP keys (RFC9964) hold ML-DSA keys: `pub`, and `priv`, which is the 32-byte
+seed.  An AKP key must carry its alg, eg `-49` for ML-DSA-65, and is only
+used with that alg.
 
 There is a commandline tool wrapping the key dumping and generation apis
 available at `./minimal-examples/crypto/lws-crypto-cose-key`
@@ -76,9 +81,10 @@ This creates an `lws_cose_key_t`, generates a key (SYMMETRIC) or keypair into
 it and returns a pointer to it.
 
 `cose_kty` is one of `LWSCOSE_WKKTV_OKP`, `LWSCOSE_WKKTV_EC2`, `LWSCOSE_WKKTV_RSA`,
-or `LWSCOSE_WKKTV_SYMMETRIC`.  `bits` is valid for RSA keys and for EC keys,
+`LWSCOSE_WKKTV_SYMMETRIC` or `LWSCOSE_WKKTV_AKP`.  `bits` is valid for RSA keys and for EC keys,
 `curve` should be a well-known curve name, one of `P-256`, `P-384`, `P-521`, `Ed25519` or `Ed448`
-currently.  `use_mask` is a bitfield made up of  (1 << LWSCOSE_WKKO_...) set to
+currently.  For AKP keys, `curve` is instead the alg, `ML-DSA-44`, `ML-DSA-65`
+or `ML-DSA-87`, which the key is then tied to.  `use_mask` is a bitfield made up of  (1 << LWSCOSE_WKKO_...) set to
 enable the usage on the key.
 
 ### cose_key export to CBOR

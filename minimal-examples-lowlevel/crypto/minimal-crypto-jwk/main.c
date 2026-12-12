@@ -34,8 +34,8 @@ static const struct lws_switches switches[] = {
 	[LWS_SW_B]	= { "-b",              "Number of bits to generate (e.g. 2048, 4096)" },
 	[LWS_SW_C]	= { "-c",              "Format output as C array for header files" },
 	[LWS_SW_D]	= { "-d",              "Debug logs (e.g. -d 15)" },
-	[LWS_SW_T]	= { "-t",              "Key type to generate (RSA, EC, OCT)" },
-	[LWS_SW_V]	= { "-v",              "Alias for --curve" },
+	[LWS_SW_T]	= { "-t",              "Key type to generate (RSA, EC, OCT, AKP)" },
+	[LWS_SW_V]	= { "-v",              "Alias for --curve; for AKP, the alg (e.g. ML-DSA-65)" },
 	[LWS_SW_HELP]	= { "--help",		"Show this help information (-h, --help)" },
 };
 
@@ -133,9 +133,16 @@ int main(int argc, const char **argv)
 			else
 				if (!strcmp(p, "EC"))
 					kty = LWS_GENCRYPTO_KTY_EC;
-				else {
+				else
+				if (!strcmp(p, "AKP")) {
+					kty = LWS_GENCRYPTO_KTY_AKP;
+					/* the alg comes via --curve or -v */
+					if (!lws_cmdline_option(argc, argv,
+						switches[LWS_SW_CURVE].sw))
+						curve = "ML-DSA-65";
+				} else {
 					lwsl_err("Unknown key type (must be "
-						 "OCT, RSA or EC)\n");
+						 "OCT, RSA, EC or AKP)\n");
 
 					return 1;
 				}

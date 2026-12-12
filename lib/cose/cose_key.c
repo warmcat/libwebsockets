@@ -35,8 +35,9 @@
 struct lws_cose_key_parse_state {
 	struct lws_cose_key		*ck;
 	/**< single key created here if pkey_set is NULL */
-	char				buf[(8192 / 8) + 1];
-	/**< enough for 8Kb key, only needed during parse */
+	char				buf[LWS_GENMLDSA_MAX_PK_LEN + 1];
+	/**< enough for an 8Kb RSA key, or an ML-DSA-87 public key, only needed
+	 * during parse */
 	lws_cose_key_import_callback	per_key_cb;
 	lws_dll2_owner_t		*pkey_set;
 	/**< if non-NULL, expects a [ key set ], else single key */
@@ -91,6 +92,10 @@ static const char *ec_names[] = {
 	"crv", "x", "d", "y",
 };
 
+static const char *akp_names[] = {
+	"pub", "priv",
+};
+
 void
 lws_cose_key_dump(const struct lws_cose_key *ck)
 {
@@ -119,6 +124,10 @@ lws_cose_key_dump(const struct lws_cose_key *ck)
 	case LWS_GENCRYPTO_KTY_OKP:
 		elems = LWS_GENCRYPTO_OKP_KEYEL_COUNT;
 		enames = ec_names; /* okp uses same names as ec basically, crv, x, d */
+		break;
+	case LWS_GENCRYPTO_KTY_AKP:
+		elems = LWS_GENCRYPTO_MLDSA_KEYEL_COUNT;
+		enames = akp_names;
 		break;
 
 	default:
@@ -149,8 +158,23 @@ lws_cose_key_dump(const struct lws_cose_key *ck)
 #endif
 
 static const char * const kty_strings[] = { NULL,
-	"OKP", "EC2", "RSA", "SYMMETRIC", "HSS_LMS", "WALNUTDSA"
+	"OKP", "EC2", "RSA", "SYMMETRIC", "HSS_LMS", "WALNUTDSA", "AKP"
 };
+
+int
+lws_cose_alg_to_mldsa(cose_param_t cose_alg)
+{
+	switch (cose_alg) {
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_44:
+		return LWS_GENMLDSA_ML_DSA_44;
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_65:
+		return LWS_GENMLDSA_ML_DSA_65;
+	case LWSCOSE_WKAMLDSA_ALG_ML_DSA_87:
+		return LWS_GENMLDSA_ML_DSA_87;
+	}
+
+	return -1;
+}
 
 int
 lws_cose_key_checks(const lws_cose_key_t *key, int64_t kty, cose_param_t alg,
@@ -229,6 +253,27 @@ lws_cose_key_checks(const lws_cose_key_t *key, int64_t kty, cose_param_t alg,
 		lwsl_notice("%s: alg fail 2\n", __func__);
 
 		goto bail;
+	}
+
+	/*
+	 * RFC9964 3: but an AKP key must have its alg, which says what its pub
+	 * and priv are.  For ML-DSA, priv is the 32-byte seed.
+	 */
+
+	if (kty == LWSCOSE_WKKTV_AKP) {
+		int a = lws_cose_alg_to_mldsa(alg);
+		const struct lws_genmldsa_info *info = a < 0 ? NULL :
+				lws_genmldsa_info((enum lws_genmldsa_alg)a);
+
+		if (!info || key->cose_alg != alg ||
+		    key->e[LWS_GENCRYPTO_MLDSA_KEYEL_PK].len != info->pk_len ||
+		    (key_op == LWSCOSE_WKKO_SIGN &&
+		     key->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].len !=
+						LWS_GENMLDSA_SEED_LEN)) {
+			lwsl_notice("%s: AKP key not usable for alg %d\n",
+				    __func__, (int)alg);
+			goto bail;
+		}
 	}
 
 	/* ...
@@ -397,12 +442,15 @@ lws_cose_curve_id_to_name(cose_param_t id)
 }
 
 static const char * const wk_algs[] = {
-	"ES256", "ES384", "ES512"
+	"ES256", "ES384", "ES512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"
 };
 static signed char wk_alg_indexes[] = {
 	LWSCOSE_WKAECDSA_ALG_ES256,
 	LWSCOSE_WKAECDSA_ALG_ES384,
 	LWSCOSE_WKAECDSA_ALG_ES512,
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_44,
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_65,
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_87,
 };
 
 /*
@@ -598,6 +646,11 @@ cb_cose_key(struct lecp_ctx *ctx, char reason)
 					kty_str = "SYMMETRIC";
 					cps->ck->gencrypto_kty =
 							LWS_GENCRYPTO_KTY_OCT;
+					break;
+				case LWSCOSE_WKKTV_AKP:
+					kty_str = "AKP";
+					cps->ck->gencrypto_kty =
+							LWS_GENCRYPTO_KTY_AKP;
 					break;
 				// case LWSCOSE_WKKTV_HSS_LMS:
 				// case LWSCOSE_WKKTV_WALNUTDSA:
@@ -851,6 +904,20 @@ cb_cose_key(struct lecp_ctx *ctx, char reason)
 					goto bail;
 
 				cps->gencrypto_eidx = LWS_GENCRYPTO_OCT_KEYEL_K;
+				break;
+			case LWSCOSE_WKKTV_AKP:
+				switch ((int)ctx->item.u.i64) {
+				case LWSCOSE_WKAKP_PUB:
+					cps->gencrypto_eidx =
+						LWS_GENCRYPTO_MLDSA_KEYEL_PK;
+					break;
+				case LWSCOSE_WKAKP_PRIV:
+					cps->gencrypto_eidx =
+						LWS_GENCRYPTO_MLDSA_KEYEL_SEED;
+					break;
+				default:
+					goto bail;
+				}
 				break;
 			default:
 				lwsl_warn("%s: unknown kty\n", __func__);
@@ -1288,6 +1355,39 @@ lws_cose_key_generate(struct lws_context *context, cose_param_t cose_kty,
 	}
 		break;
 
+	case LWSCOSE_WKKTV_AKP:
+	{
+		struct lws_genmldsa_ctx ctx;
+		int a = curve ? lws_genmldsa_alg_from_name(curve,
+							   strlen(curve)) : -1;
+
+		/* RFC9964: the key is for one alg, named by curve here */
+
+		if (a < 0) {
+			lwsl_err("%s: AKP needs an ML-DSA alg\n", __func__);
+			goto fail;
+		}
+
+		ck->gencrypto_kty = LWS_GENCRYPTO_KTY_AKP;
+		ck->cose_alg = LWSCOSE_WKAMLDSA_ALG_ML_DSA_44 - a;
+
+		memset(&ctx, 0, sizeof(ctx));
+		if (lws_genmldsa_create(&ctx, context,
+					(enum lws_genmldsa_alg)a))
+			goto fail;
+
+		lwsl_notice("%s: generating %s key\n", __func__, curve);
+
+		n = lws_genmldsa_new_keypair(&ctx, NULL, ck->e);
+		lws_genmldsa_destroy(&ctx);
+		if (n) {
+			lwsl_err("%s: problem generating ML-DSA key\n",
+				 __func__);
+			goto fail;
+		}
+	}
+		break;
+
 	default:
 		lwsl_err("%s: unknown kty\n", __func__);
 		goto fail;
@@ -1312,18 +1412,22 @@ struct lws_cose_key *
 lws_cose_key_import(lws_dll2_owner_t *pkey_set, lws_cose_key_import_callback cb,
 		    void *user, const uint8_t *in, size_t len)
 {
-	struct lws_cose_key_parse_state cps;
+	struct lws_cose_key_parse_state *cps;
+	struct lws_cose_key *ck = NULL;
 	struct lecp_ctx ctx;
 	int m;
 
-	memset(&cps, 0, sizeof(cps));
+	/* it collects key blobs up to an ML-DSA-87 public key: not on stack */
+	cps = lws_zalloc(sizeof(*cps), __func__);
+	if (!cps)
+		return NULL;
 
-	cps.per_key_cb		= cb;
-	cps.user		= user;
-	cps.pkey_set		= pkey_set;
-	cps.gencrypto_eidx	= -1;
+	cps->per_key_cb		= cb;
+	cps->user		= user;
+	cps->pkey_set		= pkey_set;
+	cps->gencrypto_eidx	= -1;
 
-	lecp_construct(&ctx, cb_cose_key, &cps, NULL, 0);
+	lecp_construct(&ctx, cb_cose_key, cps, NULL, 0);
 	m = lecp_parse(&ctx, in, len);
 	lecp_destruct(&ctx);
 
@@ -1335,10 +1439,7 @@ lws_cose_key_import(lws_dll2_owner_t *pkey_set, lws_cose_key_import_callback cb,
 		 * CBOR) it was never called, so we must clean up any
 		 * partially-created key here
 		 */
-		lws_cose_key_destroy(&cps.ck);
-		lws_cose_key_set_destroy(&cps.import_set);
-
-		return NULL;
+		goto bail;
 	}
 
 	/*
@@ -1347,14 +1448,12 @@ lws_cose_key_import(lws_dll2_owner_t *pkey_set, lws_cose_key_import_callback cb,
 	 * return.
 	 */
 
-	if (!cps.ck) {
+	if (!cps->ck) {
 		lwsl_notice("%s: no key map in input\n", __func__);
-		lws_cose_key_set_destroy(&cps.import_set);
-
-		return NULL;
+		goto bail;
 	}
 
-	switch (cps.ck->gencrypto_kty) {
+	switch (cps->ck->gencrypto_kty) {
 	case LWS_GENCRYPTO_KTY_UNKNOWN:
 		lwsl_notice("%s: missing or unknown ktys\n", __func__);
 		goto bail;
@@ -1368,30 +1467,34 @@ lws_cose_key_import(lws_dll2_owner_t *pkey_set, lws_cose_key_import_callback cb,
 	 * it made, so keys the caller holds pointers to stay valid.
 	 */
 
-	if (cps.pkey_set) {
-		if (lws_dll2_foreach_safe(&cps.import_set, &cps,
+	if (cps->pkey_set) {
+		if (lws_dll2_foreach_safe(&cps->import_set, cps,
 					  lws_cose_key_import_memb_check)) {
 			lwsl_notice("%s: key set member fails checks\n",
 				    __func__);
 			goto bail;
 		}
 
-		lws_dll2_foreach_safe(&cps.import_set, cps.pkey_set,
+		lws_dll2_foreach_safe(&cps->import_set, cps->pkey_set,
 				      lws_cose_key_set_memb_move);
 	}
 
-	return cps.ck;
+	ck = cps->ck;
+	goto out;
 
 bail:
-	lws_cose_key_destroy(&cps.ck);
-	lws_cose_key_set_destroy(&cps.import_set);
+	lws_cose_key_destroy(&cps->ck);
+	lws_cose_key_set_destroy(&cps->import_set);
+out:
+	lws_explicit_bzero(cps, sizeof(*cps));
+	lws_free(cps);
 
-	return NULL;
+	return ck;
 }
 
 /* gencrypto element orering -> cose key parameters */
 
-static const signed char ckp[4][12] = {
+static const signed char ckp[5][12] = {
 	{ /* LWS_GENCRYPTO_KTY_OCT (1) */
 		/* LWS_GENCRYPTO_OCT_KEYEL_K */ LWSCOSE_WKSYMKP_KEY_VALUE,
 	},
@@ -1419,6 +1522,10 @@ static const signed char ckp[4][12] = {
 		/* LWS_GENCRYPTO_OKP_KEYEL_CRV */ LWSCOSE_WKOKP_CRV,
 		/* LWS_GENCRYPTO_OKP_KEYEL_X */   LWSCOSE_WKOKP_X,
 		/* LWS_GENCRYPTO_OKP_KEYEL_D */   LWSCOSE_WKOKP_D,
+	},
+	{ /* LWS_GENCRYPTO_KTY_AKP (5) */
+		/* LWS_GENCRYPTO_MLDSA_KEYEL_PK */   LWSCOSE_WKAKP_PUB,
+		/* LWS_GENCRYPTO_MLDSA_KEYEL_SEED */ LWSCOSE_WKAKP_PRIV,
 	}
 };
 
@@ -1462,6 +1569,9 @@ lws_cose_key_export(lws_cose_key_t *ck, lws_lec_pctx_t *ctx, int flags)
 			break;
 		case LWS_GENCRYPTO_KTY_OKP:
 			ctx->opaque[2] = (1 << LWS_GENCRYPTO_OKP_KEYEL_X);
+			break;
+		case LWS_GENCRYPTO_KTY_AKP:
+			ctx->opaque[2] = (1 << LWS_GENCRYPTO_MLDSA_KEYEL_PK);
 			break;
 		default:
 			goto fail;

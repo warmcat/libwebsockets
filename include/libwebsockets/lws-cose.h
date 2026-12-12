@@ -78,6 +78,12 @@ enum {
 
 	LWSCOSE_WKAEDDSA_ALG_EDDSA		= -8,
 
+	/*  RFC9964: ML-DSA algs */
+
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_44		= -48,
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_65		= -49,
+	LWSCOSE_WKAMLDSA_ALG_ML_DSA_87		= -50,
+
 	/*  RFC8152: Table 7: HMAC algs */
 
 	LWSCOSE_WKAHMAC_256_64			= 4,
@@ -175,6 +181,7 @@ enum {
 	LWSCOSE_WKKTV_SYMMETRIC			= 4,
 	LWSCOSE_WKKTV_HSS_LMS			= 5,
 	LWSCOSE_WKKTV_WALNUTDSA			= 6,
+	LWSCOSE_WKKTV_AKP			= 7, /* RFC9964 */
 
 
 	/* RFC8152: Table 22: Elliptic Curves
@@ -202,6 +209,11 @@ enum {
 	LWSCOSE_WKOKP_CRV			= -1,
 	LWSCOSE_WKOKP_X				= -2,
 	LWSCOSE_WKOKP_D				= -4,
+
+	/* RFC9964: Algorithm Key Pair (AKP) Parameters */
+
+	LWSCOSE_WKAKP_PUB			= -1,
+	LWSCOSE_WKAKP_PRIV			= -2,
 
 	/* Additional from
 	 * https://www.iana.org/assignments/cose/cose.xhtml#key-type-parameters

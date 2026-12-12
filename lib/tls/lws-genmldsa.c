@@ -38,6 +38,19 @@ static const struct lws_genmldsa_info genmldsa_info[] = {
 	{ "ML-DSA-87", 2592, 4627 },
 };
 
+int
+lws_genmldsa_alg_from_name(const char *name, size_t len)
+{
+	unsigned int n;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(genmldsa_info); n++)
+		if (len == strlen(genmldsa_info[n].name) &&
+		    !strncmp(name, genmldsa_info[n].name, len))
+			return (int)n;
+
+	return -1;
+}
+
 const struct lws_genmldsa_info *
 lws_genmldsa_info(enum lws_genmldsa_alg alg)
 {

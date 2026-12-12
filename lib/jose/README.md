@@ -24,6 +24,8 @@ useful implementations of JWS, JWE and JWK.
 
  - All RFC7517 / JWK forms: octet, RSA and EC
 
+ - OKP (RFC8037, Ed25519 / Ed448) and AKP (RFC9964, ML-DSA)
+
  - singleton and keys[] arrays of keys supported
 
 ### Symmetric ciphers
@@ -51,6 +53,8 @@ looks like this
 |EC|Recommended+|yes|
 |RSA|Required|yes|
 |oct|Required|yes|
+|OKP|Optional|yes (where the tls library has EdDSA)|
+|AKP|Optional|yes, ML-DSA (RFC9964)|
 
 |JWE alg|JWA|lws|
 |---|---|---|
@@ -68,6 +72,8 @@ section 3.2), and JWEs using it are rejected rather than decrypted.  Use
 |HS256|Required|yes|
 |RS256|Recommended+|yes|
 |ES256|Recommended|yes|
+|EdDSA|Optional|yes (where the tls library has it)|
+|ML-DSA-44, ML-DSA-65, ML-DSA-87|Optional|yes (RFC9964), on every tls library|
 
 ## Minimal Example tools
 

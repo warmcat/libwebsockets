@@ -23,9 +23,9 @@ Keys produced with openssl and mbedtls backends are completely interchangeable.
 Commandline option|Meaning
 ---|---
 -d <loglevel>|Debug verbosity in decimal, eg, -d15
--t <type>|RSA, OCT or EC
+-t <type>|RSA, OCT, EC or AKP (ML-DSA, RFC9964)
 -b <bits>|For RSA and OCT, key size in bits
--v <curve>|For EC keys, the curve, eg, "P-384"... this implies the key bits
+-v <curve>|For EC keys, the curve, eg, "P-384"... this implies the key bits.  For AKP keys, the alg, "ML-DSA-44", "ML-DSA-65" (the default) or "ML-DSA-87"
 --kid "ID string"|Key identity string
 --use "use[ use]"|Key use restriction (mutually exclusive with --key-ops): sig, enc
 --alg <alg>|Specify the algorithm the key is designed for, eg "RSA-OAEP"

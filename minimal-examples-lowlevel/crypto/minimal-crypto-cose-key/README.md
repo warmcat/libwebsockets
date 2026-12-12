@@ -32,11 +32,11 @@ $ ./bin/lws-crypto-cose-key --kty EC2 --curve P-521 --kid sec512 >ec512.key
 
 |Option|Meaning|
 |---|---|
-|--kty type|Key type, one of OKP, EC2, RSA or SYMMETRIC|
+|--kty type|Key type, one of OKP, EC2, RSA, SYMMETRIC or AKP (ML-DSA, RFC9964)|
 |-k \<keyset filepath\>|One or a set of cose_keys|
 |--kid string|Specifies the key ID to use as a string|
 |--kid-hex HEXSTRING|Specifies the key ID to use as a hex blob|
-|--curve curve|For EC type key creation, specify the curve|
+|--curve curve|For EC type key creation, specify the curve; for AKP, the alg, eg `ML-DSA-65`|
 |--stdin filepath|Makes tool fetch from filepath instead of stdin (useful for CI)|
 |--stdout filepath|Makes tool write to filepath instead of stdout (useful for CI)|
 

@@ -1,0 +1,98 @@
+/*
+ * ML-DSA-44 JOSE known answers, made outside lws: the keypair is OpenSSL
+ * 3.5's from the seed 00 01 02 .. 1f, the JWS signature is OpenSSL's over the
+ * JWS Signing Input (pure ML-DSA, empty context, as RFC9964 asks), and the
+ * RFC7638 thumbprint was computed with Python's hashlib over
+ * {"alg":"ML-DSA-44","kty":"AKP","pub":"..."}.
+ *
+ * This file is made available under the Creative Commons CC0 1.0
+ * Universal Public Domain Dedication.
+ */
+
+static const char mldsa_jws[] =
+	"eyJhbGciOiJNTC1EU0EtNDQifQ.bHdzIE1MLURTQSBKV1Mga25vd24gYW5zd2Vy."
+	"-st0RptmbS9ZilImEEQWkYXo70nWw-cFrykNFAouQX0hHJUbkEG__n6Zi-Qm80gc"
+	"MM4a8TCFlHq0icItI0KZLjm3DteOYcISiGk6LsLneqEHmJIyBpC_62r96XxDBm0-"
+	"9vNQCWheaaAp6JOugtVO3uaKjo4Co7u9t1oZ7vSemY-hiDBzUiTS8lxIwqELmo15"
+	"85dceiw8CLgPWe5kNmAAS6AyYazama4YcFmXLJ-y6EnIRNLWoxCp52aA3xJhFlpG"
+	"kuoSo5uLT9YkyYRKPQg38LwQkiODJ-_Je2YfDb00BTyQMSM03a593XgIPNtBW8Lq"
+	"Fu-n5ZLS_Z0aB4rtZroRgr1hisKKo6ILDQHA57Gwa67WHgki_jtCwqnwrjImAX3Q"
+	"W_qKYd0xWzlboPLoTzDUc1r-Cn9Md23tEb1weDW1dhWq3IbU7anXrt5LgrDkFVPX"
+	"JgXT2vU47JoEzodERgRBpLICoqTENLeEUnnxGkrVWhzt-TXU61U73qgKlVkioaZ8"
+	"qDebykwkuOJbrHqQIluWHiIBYVyii34cUDGinEMQ9R9UlfRAw694vCMSkMUMMjOn"
+	"e_bolV-dvxvLg5fJGsNJ-zhsD4_H736tPSQ0eOOnrg743lUS4wtsBNf5sfFIw8HN"
+	"ztHaV7PBE-Y64slRk9rqa1BUcTz1cmekbVXDkBicThBSL__T6pCUwnFvljvC4vDt"
+	"golenkspKaMbnHs5PHZHkVhg1zyL_g6-ZNi7RAhiX8fIqhO6SzE6UL8f9h9ut_oE"
+	"ziCxqPuzaWg2667FTPe-V6-YMh7ZO6YiXPaLpz-M-X_SqjjY9X7uFMCdTUs_jObQ"
+	"NM_L0gr-9HSoD5nBSg77CDJTSgf6L1pwiKxc8Fo2ecbXutXXJDc90xDTSZjxEZWQ"
+	"4M0uuEBIK9bDlihx2H5mNgFgE7V2msPtVbkeEiGg-aCpzxiI2ylLzqm3zIDl2nCv"
+	"Cp4B-mYV2XwBWiQfmsrBm3SEENMMyhe4AmmtipSwIB20KCveS_Woww5HumOA3U3B"
+	"5VHH2LI0Gqnsh5h18EB9j-H26k7lOvKnCdJ_XzzqC7YufLhg3Kha-fIQChgx3c9q"
+	"tGtiQaUCdPWc4iOen7kE5KEEKtSU_Vu2JfRuqB2Kiu5mIAeozwpv2Ar4gkfFFjV3"
+	"1sN3far9jWewDzBXYe_QGZACFBlR7wXiw4zO3GUNqt_BbR4pOFGg76IcNpjL4i8V"
+	"G1TlS_lLuQZ3uouX0CMyoPhaw6TA9_t4EbZBGGDAOuOoJNG2KpA8t7isYRJ3Lqst"
+	"G57eTufR78YjyWMRbxd1QARDOJoezGef18TcfL6h0RDofxaTRQ7CgJUeD8nVVr11"
+	"Q_AOe1fy342AsASwi9sWX4y2Bls9YdC-v5UpT6f3g9kYIZrv_xK1Zef8ZSm3-Rm7"
+	"CNYbvLtQN9HrCRoXd7plil1f-lddGHSRjTyoRtrHoq51QZmzYAMY1uxTWDkzXQP6"
+	"oFNusSbFnZj-zOjqaRQhlyA5erYrCadD4YDsucicZ4sktoGvCPJP1kOUXce_EZx6"
+	"aD_eaQh8L2u1gAAPtRcpsxFvKYOxvo4HeaJznnRKCnj6WKVWBl0YByPhwADTFX3x"
+	"FFd_2T592NqC939wnJ9ACnVsuk4GdK-fDjNpxVF6amHTNFpQZ3_nwveaJu50UMXO"
+	"M_1lCenmFnK752BQbdDT9lzVxfnhsDy2DD8j4L65Iy9AGyhlj4TkoRw4C2z_VFsR"
+	"oXyhZsbFUUpJuldiLaVHjtA1t-0gdOm_Y3aC-9YKTl4DzQ30cD_VUXC09f_F09Gl"
+	"ZjrSTDMduSeLSjHQyfVtquzkc1NbxtNq5KCoWrrkN8vUMuJmAVIKM_t7p88_awG8"
+	"iFbuMDQg7RURdPsT2VCl0O00ugLhxWnkQTnHvxHilC3T5ePSZl7OIUuhZibdxpXe"
+	"5BoUYGVGwnQVn9m0B-h26PXbLyDWpb347VXjRnFzHLJR6_7567Vjb6tsJ_E_2_IK"
+	"LK3R-c9QiDfoD5USmFqfxpBJ2p5F-Prmv_9u59EVBGjuJrkQmewbjZpGHF6A9-TC"
+	"fKgKBGxz9_a_MwLAopzdh-VEfSVcBkEnMpMLDbta_4ZgWMdGTJO723OjQ--_dU3j"
+	"ylr6uY4TwNdMWm28fAvF6YUTrVz7hqAixzPb0hNazlWjWItUfOZ6MA6otw93EqSw"
+	"YcDoZFlKrihKDcYgamPSk9e7jyCw5L8LzdF16xEpEa4bPlBzA0A5GmXKvI76gcu5"
+	"RA7YeWn8SqaLI1kmtWWWOH_FjAERfrtV3BOAht34tjV9sG3GGF5C5RTI5mgFoa4Y"
+	"F5XaJKg5YuFbpcIQcRkkrXdC5axIZqhyA4f367EAIPIEBv2_pETJdkbZi9_ZFuuv"
+	"-2zsyqeSgWzdI1Xvk5UlSrfOPU2PhsDnKAk3CyTIg7Q2ESVWmBx9u6HtNCVxaQKv"
+	"VaweVI-a5Yg0-HZ2ScVQEEFjpZSbVjKti4BUuRm_60N2Yz0cThqVdVXe2n3758Qn"
+	"6R1fYOFw-8jc-dIqP9NCR7Co6oV4bFLT6R0TNxw6sDD7qeYBBET64R9Rx_UUvvgz"
+	"o2uZe2_vJfRRTTMDd1IPiiUmypS0L2s8OPOZJAhQrZY5EgD2hUZYtToycCyt8kaU"
+	"wVy2ytzPLQV2L-4HaFEONKJ70ECDBYCqRVhPctRW6ttf9ZKug71bGNaEIVGGa0wM"
+	"pK3H3h2VpSVdflYrrs61c_3uyUQeYL6M1rdUTP4ikXdFfLx5hO1mN6-b8mL_YY1A"
+	"Q7Ykwgvb6K2Dj-1iPam6ysIpTO35WD50fguUQDJVrvS7QtZ8Qx-lEZEvSaJGjKUT"
+	"WFDzC0oYvi6lWpyRPm1itBCGUu0bGGyC4kEYi3fQr-SKPmAy2Wggh8pjuNfCvhHO"
+	"5oBEKhBrQKtOWU6oIkmdyNZAp1koWJMJnaY4QOweZ9diFcqQft9mhkqnjJ_2tuS4"
+	"K3OOdMAoeXnUhsByGq8DXusSJhft3es2VRjArglvQoSfqD_vXtyUI_z-orPHAc8o"
+	"ku1gC9-Acsy0v4pOzUEaDNVsmtb3t0khcgzp7N4SquRSXEZGD7_dt5ICKN6iWTFO"
+	"KL-5_yr3dw1KCrWYjoNHkHBUp-RzbwmcFv1-qnw2FPIMMT1ea4CIlK6vusLGyMrW"
+	"7_L7ITU8P0JPVWKHia2w6RweJy83RVdegZLGydne4OwOGTxia3iMqb7f8wAAAAAA"
+	"AAAAAAAAAAAAAAAAAAAAABMgMDs";
+
+static const char mldsa_jwk_pub_b64[] =
+	"17K0clSq4NtF55MNSpjSyX2PE5fReJ2voXAksxbpvslPyZRtQvGbeadBO7qjPnFJ"
+	"y0LtURVpOsBB-suYit61_g4dhjEYSZW1ksOX0ilOLhT5CqQUujgmiZrEP0zMrLwm"
+	"6agyuVEY1ctDPL75ZgsAE44IF_YediyidMNq1VTrIqrBFi5KsBrLoeOMTv2PgLZb"
+	"Mz0PcuVd_nHOnB67mInnxWEGwP1zgDoq7P6v3teqPLLO2lTRK9jNNqeM-XWUO0er"
+	"0l6ICsRS5XQu0ejRqCr6huWQx1jBWuTShA2SvKGlCQ9ASWWX_KfYuVE_GhvabpUK"
+	"qpjeRnUH1KT1pPBZkhZYLDVy9i7aiQWrNYFnDEoCd3oz4Mpylf2PT_bRoKOnaD1l"
+	"9fX3_GDaAj6CbF-SFEwC99G6EHWYdVPqk2f8122ZC3-pnNRa_biDbUPkWfUYffBY"
+	"R5cJoB6mg1k1-nBGCZDNPcG6QBupS6sd3kGsZ6szGdysoGBI1MTu8n7hOpwX0FOP"
+	"Qw8tZC3CQVZg3niHfY2KvHJSOXjAQuQoX0MZhGxEEmJCl2hEwQ5Va6IVtacZ5Z0M"
+	"ayqW05hZBx_cws3nUkp77a5U6FsxjoVOj-Ky8-36yXGRKCcKr9HlBEw6T9r9n_Mf"
+	"kHhLjo5FlhRKDa9YZRHT2ZYrnqla8Ze05fxg8rHtFd46W-9fib3HnZEFHZsoFudP"
+	"pUUx79wcvnTUSIV_R2vNWPIcC2U7O3ak4HamVZowJxhVXMY_dIWaq6uSXwI4YcqM"
+	"0Pe62yhx9n1VMm10URNa1F9KG6aRGPuyyKMO7JOS7z-XcGbJrdXHEMxkexUU0hfZ"
+	"WMcBfD6Q_SDATmdLkEhuk3CjGgAdMvRzl55JBnSefkd_oLdFCPil8jeDErg8Jb04"
+	"jKCw__dHi69CtxZn7arJfEaxKWQ-WG5bBVoMIRlG1PNuZ1vtWGD6BCoxXZgmFk1q"
+	"kjfDWl-_SVSQpb1N8ki5XEqud4S2BWcxZqxCRbW0sIKgnpMj5i8geMW3Z4NEbe_X"
+	"Nq06NwLUmwiYRJAKYYMzl7xEGbMNepegs4fBkRR0xNQbU-Mql3rLbw6nXbZbs55Z"
+	"5wHnaVfe9vLURVnDGncSK1IE47XCGfFoixTtC8C4AbPm6C3NQ-nA6fQXRM2YFb0b"
+	"yIINi7Ej8E-s0bG2hd1aKxuNu_PtkzZw8JWhgLTxktCLELj6u9_MKyRRjjLuoKXg"
+	"yQTKhEeACD87DNLQuLavZ7w1W5SUAl3HsKePqA46Lb_rUTKIUdYHgZjpSTZRrnh-"
+	"wCUfkiujDp9R32Km1yeEzz3SBTkxdt-jJKUSvZSXCjbdNKUUqGeR8Os28BRbCatk"
+	"ZRtKAxOymWEaKhxIiRYnWYdooxFAYLpEQ0ht9RUioc6IswmFwhb45u0XjdVnswSg"
+	"1Mr7qIKig0LxepqiauWNtjAIPSw1j99WbD9dYqQoVnvJ6ozpXKoPNUdLC_qPM5ol"
+	"CrTfzyCDvo7vvBBV4Y_hU3DuyyYFZtg_8GshGq7EPKKbVMzQD4gVokZe8LRlFcx-"
+	"QfMSTwnv_3OTCatYspoUWaALzlA46TjJZ49y6w5O5f2q5m2fhXP8l_xCtJWfS_i2"
+	"HXhDPoawM11ukZHE2L9IezkFwQjP1qwksM633LfPUfhNDtaHuV6uscUzwG8NlwI9"
+	"kqcIJYN7Wbpst9TlawqHwgOGKujzFbpZJejt76Z5NpoiAnZhUfFqll-fgeznbMBw"
+	"tVhp5NuXhM8FyDCzJCyDEg";
+
+/* RFC7638 thumbprint, SHA-256 over the alg, kty and pub members */
+static const char mldsa_jwk_thumb_hex[] =
+	"5ea4bc280581d12738d9b99678ac5a9fdf1e40a7074b80d538719cfe4affebc1";

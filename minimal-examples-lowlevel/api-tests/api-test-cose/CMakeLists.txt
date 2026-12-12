@@ -6,7 +6,7 @@ include(CheckCSourceCompiles)
 include(LwsCheckRequirements)
 
 set(SAMP lws-api-test-cose)
-set(SRCS main.c keys.c sign.c)
+set(SRCS main.c keys.c sign.c mldsa.c)
 
 set(requirements 1)
 require_lws_config(LWS_WITH_COSE 1 requirements)

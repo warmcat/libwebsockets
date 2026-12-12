@@ -23,10 +23,10 @@ enum {
 
 static const struct lws_switches switches[] = {
 	[LWS_SW_BITS]	= { "--bits",          "Number of bits for the generated key (e.g. 2048)" },
-	[LWS_SW_CURVE]	= { "--curve",         "EC algorithm curve (e.g. P-256)" },
+	[LWS_SW_CURVE]	= { "--curve",         "EC curve (e.g. P-256), or the AKP alg (e.g. ML-DSA-65)" },
 	[LWS_SW_KID]	= { "--kid",           "Apply Key ID text format string" },
 	[LWS_SW_KID_HEX]	= { "--kid-hex",       "Apply Key ID in hex format" },
-	[LWS_SW_KTY]	= { "--kty",           "Key type (OKP, EC2, RSA, SYMMETRIC)" },
+	[LWS_SW_KTY]	= { "--kty",           "Key type (OKP, EC2, RSA, SYMMETRIC, AKP)" },
 	[LWS_SW_STDIN]	= { "--stdin",         "Take input from standard input" },
 	[LWS_SW_STDOUT]	= { "--stdout",        "Output to standard output" },
 	[LWS_SW_D]	= { "-d",              "Debug logs (e.g. -d 15)" },
@@ -56,11 +56,15 @@ static const char *ec_names[] = {
 	"crv", "x", "d", "y",
 };
 
+static const char *akp_names[] = {
+	"pub", "priv",
+};
+
 static void
 cose_key_dump(const struct lws_cose_key *ck)
 {
 	const char **enames;
-	char hex[2048], dump[3072];
+	char hex[(LWS_GENMLDSA_MAX_PK_LEN * 2) + 1], dump[3072];
 	int elems;
 	size_t l;
 	int n;
@@ -81,6 +85,10 @@ cose_key_dump(const struct lws_cose_key *ck)
 	case LWS_GENCRYPTO_KTY_EC:
 		elems = LWS_GENCRYPTO_EC_KEYEL_COUNT;
 		enames = ec_names;
+		break;
+	case LWS_GENCRYPTO_KTY_AKP:
+		elems = LWS_GENCRYPTO_MLDSA_KEYEL_COUNT;
+		enames = akp_names;
 		break;
 
 	default:
@@ -285,7 +293,7 @@ no_stdin:
 
 	p = lws_cmdline_option(argc, argv, switches[LWS_SW_KTY].sw);
 	if (!p) {
-		lwsl_err("%s: use --kty OKP|EC2|RSA|SYMMETRIC\n",
+		lwsl_err("%s: use --kty OKP|EC2|RSA|SYMMETRIC|AKP\n",
 					__func__);
 		goto bail;
 	}
@@ -298,19 +306,24 @@ no_stdin:
 		cose_kty = LWSCOSE_WKKTV_RSA;
 	if (!strcmp(p, "SYMMETRIC") || !strcmp(p, "SYM"))
 		cose_kty = LWSCOSE_WKKTV_SYMMETRIC;
+	if (!strcmp(p, "AKP"))
+		cose_kty = LWSCOSE_WKKTV_AKP;
 
 	if (!cose_kty) {
-		lwsl_err("%s: use --kty OKP|EC2|RSA|SYMMETRIC\n",
+		lwsl_err("%s: use --kty OKP|EC2|RSA|SYMMETRIC|AKP\n",
 			 __func__);
 		goto bail;
 	}
 
 	crv = NULL;
 	if (cose_kty == LWSCOSE_WKKTV_OKP ||
-	    cose_kty == LWSCOSE_WKKTV_EC2) {
+	    cose_kty == LWSCOSE_WKKTV_EC2 ||
+	    cose_kty == LWSCOSE_WKKTV_AKP) {
+		/* for AKP, it's the alg, eg ML-DSA-65 */
 		crv = lws_cmdline_option(argc, argv, switches[LWS_SW_CURVE].sw);
 		if (!crv) {
-			lwsl_err("%s: use --curve P-256 etc\n", __func__);
+			lwsl_err("%s: use --curve P-256 (or ML-DSA-65 for AKP) "
+				 "etc\n", __func__);
 			goto bail;
 		}
 	}

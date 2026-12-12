@@ -36,7 +36,8 @@ static const char * const kty_names[] = {
 	"oct",		/* LWS_GENCRYPTO_KTY_OCT */
 	"RSA",		/* LWS_GENCRYPTO_KTY_RSA */
 	"EC",		/* LWS_GENCRYPTO_KTY_EC */
-	"OKP"		/* LWS_GENCRYPTO_KTY_OKP */
+	"OKP",		/* LWS_GENCRYPTO_KTY_OKP */
+	"AKP"		/* LWS_GENCRYPTO_KTY_AKP */
 };
 
 /*
@@ -57,7 +58,8 @@ const char * const jwk_tok[] = {
 	"use"				/* mutually exclusive with "key_ops" */,
 	"key_ops"			/* mutually exclusive with "use" */,
 	"x5c",				/* generic */
-	"alg"				/* generic */
+	"alg",				/* generic */
+	"pub", "priv"			/* AKP */
 }, * const jwk_outer_tok[] = {
 	"keys[]",
 	"keys[].e", "keys[].n", "keys[].d", "keys[].p", "keys[].q", "keys[].dp",
@@ -67,11 +69,12 @@ const char * const jwk_tok[] = {
 	"keys[].crv", "keys[].x", "keys[].y",	/* EC (also "D") */
 	"keys[].kid", "keys[].use"	/* mutually exclusive with "key_ops" */,
 	"keys[].key_ops",		/* mutually exclusive with "use" */
-	"keys[].x5c", "keys[].alg"
+	"keys[].x5c", "keys[].alg",
+	"keys[].pub", "keys[].priv"
 };
 
 static unsigned int tok_map[] = {
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		 0xff,
+	F_KTY_ALL | F_META |		 0xff,
 	F_RSA |				F_B64U | F_M | LWS_GENCRYPTO_RSA_KEYEL_E,
 	F_RSA |				F_B64U | F_M | LWS_GENCRYPTO_RSA_KEYEL_N,
 	F_RSA | F_EC | F_OKP |		F_B64U |       LWS_GENCRYPTO_RSA_KEYEL_D,
@@ -81,19 +84,22 @@ static unsigned int tok_map[] = {
 	F_RSA |				F_B64U |       LWS_GENCRYPTO_RSA_KEYEL_DQ,
 	F_RSA |				F_B64U |       LWS_GENCRYPTO_RSA_KEYEL_QI,
 
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		 F_M | JWK_META_KTY,
+	F_KTY_ALL | F_META |		 F_M | JWK_META_KTY,
 		       F_OCT |		F_B64U | F_M | LWS_GENCRYPTO_OCT_KEYEL_K,
 
 		F_EC | F_OKP |				 F_M | LWS_GENCRYPTO_EC_KEYEL_CRV,
 		F_EC | F_OKP |		F_B64U | F_M | LWS_GENCRYPTO_EC_KEYEL_X,
 		F_EC |			F_B64U | F_M | LWS_GENCRYPTO_EC_KEYEL_Y,
 
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		       JWK_META_KID,
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		       JWK_META_USE,
+	F_KTY_ALL | F_META |		       JWK_META_KID,
+	F_KTY_ALL | F_META |		       JWK_META_USE,
 
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		       JWK_META_KEY_OPS,
-	F_RSA | F_EC | F_OCT | F_OKP | F_META | F_B64 |	       JWK_META_X5C,
-	F_RSA | F_EC | F_OCT | F_OKP | F_META |		       JWK_META_ALG,
+	F_KTY_ALL | F_META |		       JWK_META_KEY_OPS,
+	F_KTY_ALL | F_META | F_B64 |	       JWK_META_X5C,
+	F_KTY_ALL | F_META |		       JWK_META_ALG,
+
+	F_AKP |				F_B64U | F_M | LWS_GENCRYPTO_MLDSA_KEYEL_PK,
+	F_AKP |				F_B64U |       LWS_GENCRYPTO_MLDSA_KEYEL_SEED,
 };
 
 /*
@@ -105,7 +111,7 @@ static unsigned int tok_map[] = {
  */
 
 static const uint16_t jwk_meta_limit[LWS_COUNT_JWK_ELEMENTS] = {
-	[JWK_META_KTY]		= 8,	/* "RSA", "EC", "oct", "OKP" */
+	[JWK_META_KTY]		= 8,	/* "RSA", "EC", "oct", "OKP", "AKP" */
 	[JWK_META_KID]		= 256,	/* typically a short key id or URL */
 	[JWK_META_USE]		= 8,	/* "sig" or "enc" */
 	[JWK_META_KEY_OPS]	= 128,	/* all defined ops, space-separated */
@@ -150,6 +156,16 @@ struct lexico {
 	{ "kty",	JWK_META_KTY,			LEX_META | LEX_THUMB },
 	{ "use",	JWK_META_USE,			LEX_META },
 	{ "x",		LWS_GENCRYPTO_OKP_KEYEL_X,	LEX_THUMB },
+	{ "x5c",	JWK_META_X5C,			LEX_META }
+}, lexico_akp[] =  {
+	/* RFC9964 6: alg is required, and part of the thumbprint */
+	{ "alg",	JWK_META_ALG,			LEX_META | LEX_THUMB },
+	{ "key_ops",	JWK_META_KEY_OPS,		LEX_META },
+	{ "kid",	JWK_META_KID,			LEX_META },
+	{ "kty",	JWK_META_KTY,			LEX_META | LEX_THUMB },
+	{ "priv",	LWS_GENCRYPTO_MLDSA_KEYEL_SEED,	LEX_PRIV },
+	{ "pub",	LWS_GENCRYPTO_MLDSA_KEYEL_PK,	LEX_THUMB },
+	{ "use",	JWK_META_USE,			LEX_META },
 	{ "x5c",	JWK_META_X5C,			LEX_META }
 }, lexico_oct[] =  {
 	/* the only key material of a symmetric key is the secret itself */
@@ -279,7 +295,7 @@ cb_jwk(struct lejp_ctx *ctx, char reason)
 		 * ACME specifies the keys must be ordered in lexographic
 		 * order - where kty is not first.
 		 */
-		jps->possible = F_RSA | F_EC | F_OCT | F_OKP;
+		jps->possible = F_KTY_ALL;
 
 		/*
 		 * lws_jwk_destroy() only frees the elements, it leaves ->kty
@@ -389,6 +405,35 @@ cb_jwk(struct lejp_ctx *ctx, char reason)
 		    jwk->e[LWS_GENCRYPTO_RSA_KEYEL_D].buf)
 			jwk->private_key = 1;
 
+		/*
+		 * RFC9964 3: an AKP key's alg is required, and says what its
+		 * pub and priv are.  For ML-DSA, priv is the 32-byte seed.
+		 */
+		if (jwk->kty == LWS_GENCRYPTO_KTY_AKP) {
+			const struct lws_genmldsa_info *info;
+			int a = -1;
+
+			if (jwk->meta[JWK_META_ALG].buf)
+				a = lws_genmldsa_alg_from_name(
+					(const char *)jwk->meta[JWK_META_ALG].buf,
+					jwk->meta[JWK_META_ALG].len);
+			info = a < 0 ? NULL :
+				lws_genmldsa_info((enum lws_genmldsa_alg)a);
+			if (!info ||
+			    jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_PK].len !=
+								info->pk_len ||
+			    (jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].buf &&
+			     jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].len !=
+						LWS_GENMLDSA_SEED_LEN)) {
+				lwsl_notice("%s: AKP needs an ML-DSA alg and "
+					    "keys of its size\n", __func__);
+				return -3;
+			}
+
+			if (jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].buf)
+				jwk->private_key = 1;
+		}
+
 		if (jwk->kty == LWS_GENCRYPTO_KTY_RSA)
 			for (n = 0; n < LWS_GENCRYPTO_RSA_KEYEL_COUNT; n++)
 				if (jwk->e[n].buf)
@@ -445,7 +490,7 @@ cb_jwk(struct lejp_ctx *ctx, char reason)
 	 * not trying to tell us that it'jwk RSA now when we saw a "crv"
 	 * earlier) and then reduce the possibilities to just the one that
 	 * kty told. */
-	case F_RSA | F_EC | F_OCT | F_OKP | F_META | F_M | JWK_META_KTY:
+	case F_KTY_ALL | F_META | F_M | JWK_META_KTY:
 
 		if (ctx->npos == 3 && !strncmp(ctx->buf, "oct", 3)) {
 			if (!(jps->possible & F_OCT))
@@ -475,6 +520,13 @@ cb_jwk(struct lejp_ctx *ctx, char reason)
 			jps->possible = F_OKP;
 			goto cont;
 		}
+		if (ctx->npos == 3 && !strncmp(ctx->buf, "AKP", 3)) {
+			if (!(jps->possible & F_AKP))
+				goto elements_mismatch;
+			jwk->kty = LWS_GENCRYPTO_KTY_AKP;
+			jps->possible = F_AKP;
+			goto cont;
+		}
 		lws_strnncpy(dotstar, ctx->buf, ctx->npos, sizeof(dotstar));
 		lwsl_err("%s: Unknown KTY '%s'\n", __func__, dotstar);
 		return -1;
@@ -492,7 +544,7 @@ cont:
 
 		/* chunking has been collated */
 
-		poss = idx & (F_RSA | F_EC | F_OCT | F_OKP);
+		poss = idx & F_KTY_ALL;
 		jps->possible &= poss;
 		if (!jps->possible)
 			goto elements_mismatch;
@@ -521,7 +573,9 @@ cont:
 
 			if (_lws_jwk_set_el_jwk_b64(&jwk->e[idx & 0x7f],
 						    jps->b64, jps->pos,
-						    LWS_JWE_LIMIT_KEY_ELEMENT_BYTES) < 0)
+						    (idx & F_AKP) ?
+						      LWS_GENMLDSA_MAX_PK_LEN :
+						      LWS_JWE_LIMIT_KEY_ELEMENT_BYTES) < 0)
 				goto bail;
 
 			return 0;
@@ -755,6 +809,11 @@ _lws_jwk_export(struct lws_jwk *jwk, int flags, int thumb, char *p, int *len)
 		limit = LWS_ARRAY_SIZE(lexico_okp);
 		asym = 1;
 		break;
+	case LWS_GENCRYPTO_KTY_AKP:
+		l = lexico_akp;
+		limit = LWS_ARRAY_SIZE(lexico_akp);
+		asym = 1;
+		break;
 	default:
 		lwsl_err("%s: unknown kty %d\n", __func__, jwk->kty);
 		return -1;
@@ -948,7 +1007,8 @@ int
 lws_jwk_load(struct lws_jwk *jwk, const char *filename,
 	     lws_jwk_key_import_callback cb, void *user)
 {
-	unsigned int buflen = 4096;
+	/* an ML-DSA-87 private key is ~3.6KB of JSON */
+	unsigned int buflen = 8192;
 	char *buf = lws_malloc(buflen, "jwk-load");
 	int n;
 
@@ -976,7 +1036,7 @@ bail:
 int
 lws_jwk_save(struct lws_jwk *jwk, const char *filename)
 {
-	const size_t bufsize = 4096;
+	const size_t bufsize = 8192;
 	char *buf = lws_malloc(bufsize, "jwk-save");
 	int buflen = (int)bufsize, n, m;
 

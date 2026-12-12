@@ -32,6 +32,10 @@
 #define F_EC	(1 << 14)	/* Elliptic curve key */
 #define F_OCT	(1 << 15)	/* octet key */
 #define F_OKP	(1 << 16)	/* OKP key */
+#define F_AKP	(1 << 17)	/* AKP key (RFC9964), eg ML-DSA */
+
+/* every key type, ie, what a key may be before anything narrows it down */
+#define F_KTY_ALL (F_RSA | F_EC | F_OCT | F_OKP | F_AKP)
 
 void
 lws_jwk_destroy_elements(struct lws_gencrypto_keyelem *el, int m);
@@ -61,4 +65,4 @@ lws_jwk_init_jps(struct lws_jwk_parse_state *jps,
 signed char
 cb_jwk(struct lejp_ctx *ctx, char reason);
 
-extern const char * const jwk_tok[19], * const jwk_outer_tok[19];
+extern const char * const jwk_tok[21], * const jwk_outer_tok[21];

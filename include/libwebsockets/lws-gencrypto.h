@@ -34,7 +34,8 @@ enum lws_gencrypto_kty {
 	LWS_GENCRYPTO_KTY_OCT,
 	LWS_GENCRYPTO_KTY_RSA,
 	LWS_GENCRYPTO_KTY_EC,
-	LWS_GENCRYPTO_KTY_OKP
+	LWS_GENCRYPTO_KTY_OKP,
+	LWS_GENCRYPTO_KTY_AKP	/* RFC9964 "Algorithm Key Pair", eg ML-DSA */
 };
 
 /*
@@ -111,7 +112,8 @@ enum lws_gencrypto_kem_tok {
 
 /*
  * ML-DSA key elements, as the FIPS 204 byte strings.  The private key is
- * kept as its seed.  Not used with JWK.
+ * kept as its seed.  With JWK and COSE, these are the elements of an AKP
+ * key (RFC9964), "pub" and "priv"; the key's alg says which ML-DSA it is.
  */
 
 enum lws_gencrypto_mldsa_tok {

@@ -26,6 +26,8 @@ int
 test_jws(struct lws_context *context);
 int
 test_jwe(struct lws_context *context);
+int
+test_jws_mldsa(struct lws_context *context);
 
 int main(int argc, const char **argv)
 {
@@ -61,6 +63,8 @@ int main(int argc, const char **argv)
 	result |= test_jws(context);
 	lwsl_notice("%d\n", result);
 	result |= test_jwe(context);
+	lwsl_notice("%d\n", result);
+	result |= test_jws_mldsa(context);
 	lwsl_notice("%d\n", result);
 
 	lwsl_user("Completed: %s\n", result ? "FAIL" : "PASS");

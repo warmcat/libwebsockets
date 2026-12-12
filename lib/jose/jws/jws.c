@@ -498,6 +498,81 @@ lws_jws_compact_encode(struct lws_jws_map *map_b64, /* b64-encoded */
  * the JOSE header and signature, decoded versions too.
  */
 
+/*
+ * RFC9964 ML-DSA over the JWS Signing Input, b64(hdr) "." b64(payload).
+ *
+ * The key must be kty AKP with the JWS's own alg.  With sig_out, signs into
+ * it (which must hold the alg's sig_len) and returns the length; otherwise
+ * verifies sig_in, returning 0 if it is good.  -1 for any problem.
+ */
+static int
+lws_jws_mldsa(struct lws_context *context, const struct lws_jose_jwe_alg *alg,
+	      struct lws_jwk *jwk, const struct lws_jws_map *map_b64,
+	      const uint8_t *sig_in, size_t sig_in_len, uint8_t *sig_out)
+{
+	struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_MLDSA_KEYEL_COUNT];
+	const struct lws_genmldsa_info *info;
+	struct lws_genmldsa_ctx ctx;
+	size_t in_len;
+	uint8_t *in;
+	int a, n = -1;
+
+	a = lws_genmldsa_alg_from_name(alg->alg, strlen(alg->alg));
+	if (a < 0 || jwk->kty != LWS_GENCRYPTO_KTY_AKP ||
+	    !jwk->meta[JWK_META_ALG].buf ||
+	    lws_genmldsa_alg_from_name(
+			(const char *)jwk->meta[JWK_META_ALG].buf,
+			jwk->meta[JWK_META_ALG].len) != a) {
+		lwsl_notice("%s: key is not AKP for %s\n", __func__, alg->alg);
+
+		return -1;
+	}
+	info = lws_genmldsa_info((enum lws_genmldsa_alg)a);
+
+	/* verifying needs only the public key, so skip deriving it again */
+
+	el[LWS_GENCRYPTO_MLDSA_KEYEL_PK] = jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_PK];
+	el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].buf = NULL;
+	el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED].len = 0;
+	if (sig_out)
+		el[LWS_GENCRYPTO_MLDSA_KEYEL_SEED] =
+				jwk->e[LWS_GENCRYPTO_MLDSA_KEYEL_SEED];
+
+	in_len = map_b64->len[LJWS_JOSE] + 1 + map_b64->len[LJWS_PYLD];
+	in = lws_malloc(in_len, "jws mldsa in");
+	if (!in)
+		return -1;
+
+	memcpy(in, map_b64->buf[LJWS_JOSE], map_b64->len[LJWS_JOSE]);
+	in[map_b64->len[LJWS_JOSE]] = '.';
+	memcpy(in + map_b64->len[LJWS_JOSE] + 1, map_b64->buf[LJWS_PYLD],
+	       map_b64->len[LJWS_PYLD]);
+
+	memset(&ctx, 0, sizeof(ctx));
+	if (lws_genmldsa_create(&ctx, context, (enum lws_genmldsa_alg)a))
+		goto bail;
+
+	if (lws_genmldsa_set_key(&ctx, el)) {
+		lwsl_notice("%s: key import fail\n", __func__);
+		goto bail1;
+	}
+
+	if (sig_out) {
+		if (!lws_genmldsa_sign(&ctx, in, in_len, sig_out,
+				       info->sig_len))
+			n = info->sig_len;
+	} else
+		if (!lws_genmldsa_verify(&ctx, in, in_len, sig_in, sig_in_len))
+			n = 0;
+
+bail1:
+	lws_genmldsa_destroy(&ctx);
+bail:
+	lws_free(in);
+
+	return n;
+}
+
 int
 lws_jws_sig_confirm(struct lws_jws_map *map_b64, struct lws_jws_map *map,
 		    struct lws_jwk *jwk, struct lws_context *context)
@@ -685,6 +760,15 @@ lws_jws_sig_confirm(struct lws_jws_map *map_b64, struct lws_jws_map *map,
 			goto bail;
 		}
 
+		break;
+
+	case LWS_JOSE_ENCTYPE_MLDSA:
+		if (lws_jws_mldsa(context, jose->alg, jwk, map_b64,
+				  (const uint8_t *)map->buf[LJWS_SIG],
+				  map->len[LJWS_SIG], NULL)) {
+			lwsl_notice("%s: verify fail\n", __func__);
+			goto bail;
+		}
 		break;
 
 	case LWS_JOSE_ENCTYPE_EDDSA:
@@ -944,7 +1028,10 @@ lws_jws_sign_from_b64(struct lws_jose *jose, struct lws_jws *jws,
 					  b64_sig, sig_len);
 	}
 
+	/* EdDSA and ML-DSA sign the input itself, not a hash of it */
+
 	if (jose->alg->algtype_signing != LWS_JOSE_ENCTYPE_EDDSA &&
+	    jose->alg->algtype_signing != LWS_JOSE_ENCTYPE_MLDSA &&
 	    (lws_genhash_init(&hash_ctx, jose->alg->hash_type) ||
 	     lws_genhash_update(&hash_ctx, jws->map_b64.buf[LJWS_JOSE],
 					  jws->map_b64.len[LJWS_JOSE]) ||
@@ -994,6 +1081,25 @@ lws_jws_sign_from_b64(struct lws_jose *jose, struct lws_jws *jws,
 		if (n < 0) {
 			lwsl_err("%s: lws_jws_base64_enc failed\n", __func__);
 		}
+
+		return n;
+
+	case LWS_JOSE_ENCTYPE_MLDSA:
+		buf = lws_malloc(LWS_GENMLDSA_MAX_SIG_LEN, "jws mldsa sign");
+		if (!buf)
+			return -1;
+
+		n = lws_jws_mldsa(jws->context, jose->alg, jws->jwk,
+				  &jws->map_b64, NULL, 0, buf);
+		if (n < 0) {
+			lws_free(buf);
+			lwsl_notice("%s: ML-DSA sign fail\n", __func__);
+			return -1;
+		}
+
+		n = lws_jws_base64_enc((char *)buf, (unsigned int)n, b64_sig,
+				       sig_len);
+		lws_free(buf);
 
 		return n;
 
@@ -1427,7 +1533,10 @@ static int lws_jwt_vsign_via_info(struct lws_context *ctx, struct lws_jwk *jwk,
 	/* prepare the space for the b64 signature in the map */
 
 	if (lws_jws_alloc_element(&jws.map_b64, LJWS_SIG, p, &tlr,
-				  (size_t)lws_base64_size(LWS_JWE_LIMIT_KEY_ELEMENT_BYTES),
+				  (size_t)lws_base64_size(
+					jwk->kty == LWS_GENCRYPTO_KTY_AKP ?
+					  LWS_GENMLDSA_MAX_SIG_LEN :
+					  LWS_JWE_LIMIT_KEY_ELEMENT_BYTES),
 				  0)) {
 		r = __LINE__; goto bail1;
 	}

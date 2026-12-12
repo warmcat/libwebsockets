@@ -202,6 +202,31 @@ static const struct lws_jose_jwe_alg lws_gencrypto_jws_alg_map[] = {
 		LWS_JOSE_ENCTYPE_NONE,
 		"EdDSA", NULL, 0, 0, 0
 	},
+	/*
+	 * RFC9964: ML-DSA (FIPS 204) signs the JWS Signing Input itself, with
+	 * an empty context.  The key is kty AKP, with the same alg.
+	 */
+	{
+		LWS_GENHASH_TYPE_UNKNOWN,
+		LWS_GENHMAC_TYPE_UNKNOWN,
+		LWS_JOSE_ENCTYPE_MLDSA,
+		LWS_JOSE_ENCTYPE_NONE,
+		"ML-DSA-44", NULL, 0, 0, 0
+	},
+	{
+		LWS_GENHASH_TYPE_UNKNOWN,
+		LWS_GENHMAC_TYPE_UNKNOWN,
+		LWS_JOSE_ENCTYPE_MLDSA,
+		LWS_JOSE_ENCTYPE_NONE,
+		"ML-DSA-65", NULL, 0, 0, 0
+	},
+	{
+		LWS_GENHASH_TYPE_UNKNOWN,
+		LWS_GENHMAC_TYPE_UNKNOWN,
+		LWS_JOSE_ENCTYPE_MLDSA,
+		LWS_JOSE_ENCTYPE_NONE,
+		"ML-DSA-87", NULL, 0, 0, 0
+	},
 #if 0
 	Not yet supported
 

@@ -89,6 +89,17 @@ struct lws_genmldsa_ctx {
 LWS_VISIBLE LWS_EXTERN const struct lws_genmldsa_info *
 lws_genmldsa_info(enum lws_genmldsa_alg alg);
 
+/** lws_genmldsa_alg_from_name() - get the ML-DSA alg from its name
+ *
+ * \param name: the alg name, eg "ML-DSA-65", as used by JOSE (RFC9964)
+ * \param len: the length of \p name
+ *
+ * Returns the alg, eg LWS_GENMLDSA_ML_DSA_65, or -1 if \p name is not an
+ * ML-DSA alg.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_genmldsa_alg_from_name(const char *name, size_t len);
+
 /** lws_genmldsa_create() - Create a genmldsa
  *
  * \param ctx: your genmldsa context
