@@ -35,6 +35,22 @@
 #define LWS_SIZE_EC25519_PUBKEY 32
 #define LWS_SIZE_EC25519_PRIKEY 64
 
+/*
+ * mlkem768x25519-sha256: the client sends its ML-KEM-768 encapsulation key
+ * then its X25519 public key, the server replies with the ML-KEM-768
+ * ciphertext then its X25519 public key
+ */
+#define LWS_SIZE_MLKEM768_EK	1184
+#define LWS_SIZE_MLKEM768_CT	1088
+#define LWS_SIZE_HYBRID_C_INIT	(LWS_SIZE_MLKEM768_EK + LWS_SIZE_EC25519)
+#define LWS_SIZE_HYBRID_S_REPLY	(LWS_SIZE_MLKEM768_CT + LWS_SIZE_EC25519)
+
+/*
+ * Our KEX_ECDH_REPLY, padded: K_S, the server's exchange value and the
+ * signature, the largest exchange value being the hybrid's S_REPLY
+ */
+#define LWS_SIZE_KEX_REPLY	(LWS_SIZE_HYBRID_S_REPLY + 256)
+
 #define LWS_SIZE_SHA256		32
 #define LWS_SIZE_SHA512		64
 
@@ -401,11 +417,24 @@ struct lws_ssh_keys {
 	uint8_t full_length:1;
 };
 
+/* the key exchanges we offer, in our order of preference */
+
+enum lws_ssh_kex_alg {
+	LWS_SSH_KEX_NONE,		/* nothing in common (yet) */
+	LWS_SSH_KEX_MLKEM768X25519,	/* mlkem768x25519-sha256 */
+	LWS_SSH_KEX_C25519,		/* curve25519-sha256 (RFC8731) */
+	LWS_SSH_KEX_C25519_LIBSSH,	/* curve25519-sha256@libssh.org */
+};
+
 struct lws_kex {
-	uint8_t kex_r[256];
-	uint8_t Q_C[LWS_SIZE_EC25519]; /* client eph public key aka 'e' */
+	/* our KEX_ECDH_REPLY, the plaintext then where it is encrypted to */
+	uint8_t kex_r[LWS_SIZE_KEX_REPLY];
+	uint8_t kex_wr[LWS_PRE + LWS_SIZE_KEX_REPLY + POLY1305_TAGLEN];
+	/* client exchange value: Q_C, or the hybrid's C_INIT */
+	uint8_t Q_C[LWS_SIZE_HYBRID_C_INIT];
 	uint8_t eph_pri_key[LWS_SIZE_EC25519]; /* server eph private key */
 	uint8_t Q_S[LWS_SIZE_EC25519]; /* server ephemeral public key */
+	uint8_t ct[LWS_SIZE_MLKEM768_CT]; /* hybrid: our ML-KEM ciphertext */
 	uint8_t kex_cookie[16];
 	uint8_t *I_C; /* malloc'd copy of client KEXINIT payload */
 	uint8_t *I_S; /* malloc'd copy of server KEXINIT payload */
@@ -416,6 +445,7 @@ struct lws_kex {
 	uint8_t match_bitfield;
 	uint8_t newkeys; /* which sides newkeys have been applied */
 	uint8_t ecdh_init_seen; /* the peer's KEX_ECDH_INIT has arrived */
+	uint8_t kex_alg; /* enum lws_ssh_kex_alg: the client's first we have */
 
 	/*
 	 * The peer's host key name-list is parsed one name at a time; cache
@@ -568,6 +598,12 @@ ed25519_key_parse(uint8_t *p, size_t len, char *type, size_t type_len,
 
 extern int
 kex_ecdh(struct per_session_data__sshd *pss, uint8_t *result, uint32_t *plen);
+
+extern int
+lws_ssh_kex_alg_from_name(const char *name);
+
+extern size_t
+lws_ssh_kex_q_c_len(int kex_alg);
 
 extern uint32_t
 lws_g32(uint8_t **p);

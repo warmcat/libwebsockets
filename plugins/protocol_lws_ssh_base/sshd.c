@@ -208,7 +208,9 @@ offer(struct per_session_data__sshd *pss, uint8_t *p, uint32_t len, int first,
 
 	lp = p;
 	p += 4;
-	n = lws_snprintf((char *)p, lws_ptr_diff_size_t(end, p), "curve25519-sha256@libssh.org");
+	n = lws_snprintf((char *)p, lws_ptr_diff_size_t(end, p),
+			 "mlkem768x25519-sha256,"
+			 "curve25519-sha256,curve25519-sha256@libssh.org");
 	p += lws_p32(lp, (uint32_t)n);
 
 	/* Server Host Key Algorithms */
@@ -322,8 +324,16 @@ handle_name(struct per_session_data__sshd *pss)
 
 	switch (pss->parser_state) {
 	case SSH_KEX_NL_KEX_ALGS:
-		if (!strcmp(pss->name, "curve25519-sha256@libssh.org"))
-			kex->match_bitfield |= 1;
+		/*
+		 * The kex is the first one in the client's list that we also
+		 * support (RFC4253 7.1)
+		 */
+		if (!kex->kex_alg) {
+			kex->kex_alg = (uint8_t)
+					lws_ssh_kex_alg_from_name(pss->name);
+			if (kex->kex_alg)
+				kex->match_bitfield |= 1;
+		}
 		break;
 	case SSH_KEX_NL_SHK_ALGS:
 		/*
@@ -1207,12 +1217,17 @@ again:
 			break;
 
 		case SSH_KEX_STATE_ECDH_Q_C:
-			if (pss->len != 32) {
+			/*
+			 * Its size depends on the kex, so it must have been
+			 * agreed before the client sends it
+			 */
+			if (!pss->kex->kex_alg || pss->len !=
+				     lws_ssh_kex_q_c_len(pss->kex->kex_alg)) {
 				lwsl_notice("wrong key len\n");
 				goto bail;
 			}
 			pss->kex->Q_C[pss->ctr++] = *p++;
-			if (pss->ctr != 32)
+			if (pss->ctr != pss->len)
 				break;
 			lwsl_info("Q_C parsed\n");
 			pss->parser_state = SSHS_MSG_EAT_PADDING;
@@ -2471,7 +2486,8 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 	struct per_session_data__sshd *pss =
 			(struct per_session_data__sshd *)user;
 	struct per_vhost_data__sshd *vhd = NULL;
-	uint8_t buf[LWS_PRE + 1024], *pp, *ps = &buf[LWS_PRE + 512], *ps1 = NULL;
+	uint8_t buf[LWS_PRE + 1024], *pp, *ps = &buf[LWS_PRE + 512], *ps1 = NULL,
+		*wb = &buf[LWS_PRE];
 	const struct lws_protocol_vhost_options *pvo;
 	const struct lws_protocols *prot;
 	struct lws_ssh_channel *ch;
@@ -2685,9 +2701,14 @@ lws_callback_raw_sshd(struct lws *wsi, enum lws_callback_reasons reason,
 		case SSH_WT_OFFER_REPLY:
 			if (!pss->kex)
 				goto bail;
-			memcpy(ps, pss->kex->kex_r, pss->kex->kex_r_len);
-			n = (int)pad_and_encrypt(&buf[LWS_PRE], ps,
-					    ps + pss->kex->kex_r_len, pss, 1);
+			/*
+			 * The hybrid kex reply is bigger than buf, so it is
+			 * encrypted into, and sent from, the kex's own buffer
+			 */
+			wb = pss->kex->kex_wr + LWS_PRE;
+			n = (int)pad_and_encrypt(wb, pss->kex->kex_r,
+					    pss->kex->kex_r +
+						    pss->kex->kex_r_len, pss, 1);
 			if (!n)
 				goto bail;
 			pss->kex_state = KEX_STATE_REPLIED_TO_OFFER;
@@ -3024,7 +3045,7 @@ bail:
 		}
 
 		if (n > 0) {
-			m = lws_write(wsi, (unsigned char *)buf + LWS_PRE, (unsigned int)n,
+			m = lws_write(wsi, wb, (unsigned int)n,
 				      LWS_WRITE_HTTP);
 
 			switch(o) {

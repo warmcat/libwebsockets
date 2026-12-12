@@ -13,7 +13,8 @@ remote heap OOB read).
 
 An sshd vhost (with runtime-generated ops) and a raw client run in one
 process.  The client does a real `curve25519-sha256@libssh.org` key
-exchange with the plugin's own primitives, checks the server's ed25519
+exchange with the plugin's own primitives (or, in the key exchange
+scenarios, the one they choose), checks the server's ed25519
 signature over the exchange hash, and drives the USERAUTH states over
 `chacha20-poly1305@openssh.com`:
 
@@ -74,6 +75,24 @@ And one more checks messages with nothing to act on are skipped whole:
 11. after the key exchange, `IGNORE`, `DEBUG` and `UNIMPLEMENTED`, then a
     `SERVICE_REQUEST`, all in one write: the `SERVICE_ACCEPT` must come
     back (their payloads used to be read as further message ids).
+
+And six check the key exchange choice, each on a fresh connection:
+
+12. `mlkem768x25519-sha256` (ML-KEM-768 + X25519), listed before
+    `curve25519-sha256`, must be the one used, and the client,
+    decapsulating the server's ciphertext, must reach the same keys (it
+    gets a `SERVICE_ACCEPT` it can decrypt),
+13. `curve25519-sha256` (RFC8731's name) must work too,
+14. a client listing `curve25519-sha256@libssh.org` before
+    `mlkem768x25519-sha256` must get the first: the client's order
+    decides (RFC4253 7.1), not the server's preference,
+15. a hybrid kex whose `KEX_ECDH_INIT` carries only a 32-byte curve25519
+    key must close the connection,
+16. a hybrid `C_INIT` whose ML-KEM-768 encapsulation key has a
+    coefficient >= q must close the connection (FIPS 203 7.2), rather
+    than be encapsulated to,
+17. a client with no kex in common must be closed on its
+    `KEX_ECDH_INIT`.
 
 The test exits 0 if all the expectations held.
 

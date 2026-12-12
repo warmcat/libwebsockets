@@ -230,6 +230,83 @@ ed25519_key_parse(uint8_t *p, size_t len, char *type, size_t type_len,
 	return 0;
 }
 
+static const char * const kex_names[] = {
+	[LWS_SSH_KEX_MLKEM768X25519]	= "mlkem768x25519-sha256",
+	[LWS_SSH_KEX_C25519]		= "curve25519-sha256",
+	[LWS_SSH_KEX_C25519_LIBSSH]	= "curve25519-sha256@libssh.org",
+};
+
+/* LWS_SSH_KEX_NONE if it's not a kex we support */
+
+int
+lws_ssh_kex_alg_from_name(const char *name)
+{
+	int n;
+
+	for (n = LWS_SSH_KEX_NONE + 1; n < (int)LWS_ARRAY_SIZE(kex_names); n++)
+		if (!strcmp(name, kex_names[n]))
+			return n;
+
+	return LWS_SSH_KEX_NONE;
+}
+
+/* the size of the client's exchange value in its KEX_ECDH_INIT */
+
+size_t
+lws_ssh_kex_q_c_len(int kex_alg)
+{
+	return kex_alg == LWS_SSH_KEX_MLKEM768X25519 ? LWS_SIZE_HYBRID_C_INIT :
+						       LWS_SIZE_EC25519;
+}
+
+/*
+ * mlkem768x25519-sha256 (draft-ietf-sshm-mlkem-hybrid-kex): encapsulate to
+ * the client's ML-KEM-768 key at the start of its C_INIT, into kex->ct.
+ *
+ * Its K is SHA-256(K_PQ || K_CL), where K_CL is the X25519 shared secret.
+ */
+static int
+kex_hybrid_k(struct per_session_data__sshd *pss, const uint8_t *k_cl,
+	     uint8_t *K)
+{
+	struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_KEM_KEYEL_COUNT];
+	struct lws_kex *kex = pss->kex;
+	uint8_t k_pq[LWS_GENKEM_SS_LEN];
+	struct lws_genhash_ctx hctx;
+	struct lws_genkem_ctx kctx;
+	int r = 1;
+
+	if (lws_genkem_create(&kctx, pss->vhd->context, LWS_GENKEM_ML_KEM_768))
+		return 1;
+
+	memset(el, 0, sizeof(el));
+	el[LWS_GENCRYPTO_KEM_KEYEL_EK].buf = kex->Q_C;
+	el[LWS_GENCRYPTO_KEM_KEYEL_EK].len = LWS_SIZE_MLKEM768_EK;
+
+	/* this checks the client's ek is well-formed (FIPS 203 7.2) */
+
+	if (lws_genkem_set_key(&kctx, el) ||
+	    lws_genkem_encapsulate(&kctx, kex->ct, sizeof(kex->ct), k_pq)) {
+		lwsl_notice("%s: client ML-KEM key rejected\n", __func__);
+		goto bail;
+	}
+
+	if (lws_genhash_init(&hctx, LWS_GENHASH_TYPE_SHA256))
+		goto bail;
+	if (lws_genhash_update(&hctx, k_pq, sizeof(k_pq)) ||
+	    lws_genhash_update(&hctx, k_cl, LWS_SIZE_EC25519)) {
+		lws_genhash_destroy(&hctx, NULL);
+		goto bail;
+	}
+	r = !!lws_genhash_destroy(&hctx, K);
+
+bail:
+	lws_genkem_destroy(&kctx);
+	lws_explicit_bzero(k_pq, sizeof(k_pq));
+
+	return r;
+}
+
 static int
 _genhash_update_len(struct lws_genhash_ctx *ctx, const void *input, size_t ilen)
 {
@@ -365,8 +442,14 @@ int
 kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 {
 	uint8_t pri_key[64], temp[64], payload_sig[64 + 32], *lp, kbi[64],
-		K[LWS_SIZE_EC25519]; /* the shared secret */
+		K[LWS_SIZE_EC25519], /* the shared secret */
+		k_cl[LWS_SIZE_EC25519]; /* hybrid: the X25519 part of it */
 	struct lws_kex *kex = pss->kex;
+	int hybrid = kex->kex_alg == LWS_SSH_KEX_MLKEM768X25519;
+	/* the client's X25519 public key ends its exchange value */
+	const uint8_t *q_c_x25519 = kex->Q_C +
+			lws_ssh_kex_q_c_len(kex->kex_alg) - LWS_SIZE_EC25519;
+	uint32_t s_len = hybrid ? LWS_SIZE_HYBRID_S_REPLY : LWS_SIZE_EC25519;
 	struct lws_genhash_ctx ctx;
         unsigned long long smlen;
 	uint8_t *p = reply + 5;
@@ -422,7 +505,7 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	 * An all-zero X means the client sent a low-order point, and we must
 	 * abort (RFC 8731 3).
 	 */
-	r = lws_x25519(K, kex->eph_pri_key, kex->Q_C);
+	r = lws_x25519(hybrid ? k_cl : K, kex->eph_pri_key, q_c_x25519);
 	/* the ephemeral private key has done its job */
 	lws_explicit_bzero(kex->eph_pri_key, sizeof(kex->eph_pri_key));
 	if (r) {
@@ -431,12 +514,27 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 		goto out;
 	}
 
-	/*
-	 * The whole 32 bytes of the number X are then converted into a big
-	 * integer k.  This conversion follows the network byte order. This
-	 * step differs from RFC5656.
-	 */
-	kbi_len = (uint32_t)lws_mpint_rfc4251(kbi, K, LWS_SIZE_EC25519, 1);
+	if (hybrid) {
+		if (kex_hybrid_k(pss, k_cl, K)) {
+			ret = SSH_DISCONNECT_KEY_EXCHANGE_FAILED;
+			goto out;
+		}
+
+		/*
+		 * The hybrid's K is a hash, and it is encoded as a string, not
+		 * an mpint, in the exchange hash and key derivation
+		 */
+		lws_p32(kbi, LWS_SIZE_SHA256);
+		memcpy(kbi + 4, K, LWS_SIZE_SHA256);
+		kbi_len = 4 + LWS_SIZE_SHA256;
+	} else
+		/*
+		 * The whole 32 bytes of the number X are then converted into a
+		 * big integer k.  This conversion follows the network byte
+		 * order. This step differs from RFC5656.
+		 */
+		kbi_len = (uint32_t)lws_mpint_rfc4251(kbi, K,
+						      LWS_SIZE_EC25519, 1);
 
 	/*
 	 * The exchange hash H is computed as the hash of the concatenation of
@@ -449,9 +547,12 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	 *      string    I_C, the payload of the client's SSH_MSG_KEXINIT
 	 *      string    I_S, the payload of the server's SSH_MSG_KEXINIT
 	 *      string    K_S, the host key
-	 *      mpint     Q_C, exchange value sent by the client
-	 *      mpint     Q_S, exchange value sent by the server
+	 *      string    Q_C, exchange value sent by the client
+	 *      string    Q_S, exchange value sent by the server
 	 *      mpint     K, the shared secret
+	 *
+	 * For the hybrid, the exchange values are the C_INIT and S_REPLY
+	 * strings, and K is a string.
 	 *
 	 * However there are a lot of unwritten details in the hash
 	 * definition...
@@ -488,9 +589,18 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 		goto hash_probs;
 	/* <---- */
 
-	if (_genhash_update_len(&ctx, kex->Q_C, LWS_SIZE_EC25519))
+	if (_genhash_update_len(&ctx, kex->Q_C,
+				lws_ssh_kex_q_c_len(kex->kex_alg)))
 		goto hash_probs;
-	if (_genhash_update_len(&ctx, kex->Q_S, LWS_SIZE_EC25519))
+
+	/* the hybrid's S_REPLY is our ML-KEM ciphertext, then our Q_S */
+
+	lws_p32((uint8_t *)&be, s_len);
+	if (lws_genhash_update(&ctx, (void *)&be, 4))
+		goto hash_probs;
+	if (hybrid && lws_genhash_update(&ctx, kex->ct, sizeof(kex->ct)))
+		goto hash_probs;
+	if (lws_genhash_update(&ctx, kex->Q_S, LWS_SIZE_EC25519))
 		goto hash_probs;
 
 	if (lws_genhash_update(&ctx, kbi, kbi_len))
@@ -539,9 +649,16 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	lws_sized_blob(&p, pss->K_S, LWS_SIZE_EC25519);
 	lws_p32(lp, (uint32_t)(lws_ptr_diff(p, lp) - 4));
 
-	/* Q_S (exchange value sent by the server) */
+	/* Q_S (exchange value sent by the server), or the hybrid's S_REPLY */
 
-	lws_sized_blob(&p, kex->Q_S, LWS_SIZE_EC25519);
+	lws_p32(p, s_len);
+	p += 4;
+	if (hybrid) {
+		memcpy(p, kex->ct, sizeof(kex->ct));
+		p += sizeof(kex->ct);
+	}
+	memcpy(p, kex->Q_S, LWS_SIZE_EC25519);
+	p += LWS_SIZE_EC25519;
 
 	/* signature of H */
 
@@ -580,6 +697,9 @@ kex_ecdh(struct per_session_data__sshd *pss, uint8_t *reply, uint32_t *plen)
 	 * (Here K is encoded as mpint and "A" as byte and session_id
 	 * as raw data.  "A" means the single character A, ASCII 65).
 	 *
+	 * kbi is K as encoded in the exchange hash: an mpint, or for the
+	 * hybrid, a string.
+	 *
 	 *
 	 */
 	for (c = 0; c < 3; c++)
@@ -601,6 +721,7 @@ out:
 	lws_explicit_bzero(servkey, sizeof(servkey));
 	lws_explicit_bzero(pri_key, sizeof(pri_key));
 	lws_explicit_bzero(K, sizeof(K));
+	lws_explicit_bzero(k_cl, sizeof(k_cl));
 	lws_explicit_bzero(kbi, sizeof(kbi));
 	lws_explicit_bzero(temp, sizeof(temp));
 	lws_explicit_bzero(payload_sig, sizeof(payload_sig));

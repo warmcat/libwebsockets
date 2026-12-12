@@ -40,10 +40,16 @@ the following functions:
 
 |Function|Crypto|
 |---|---|
-|KEX|curve25519-sha256@libssh.org|
+|KEX|mlkem768x25519-sha256 (post-quantum hybrid, preferred), curve25519-sha256, curve25519-sha256@libssh.org|
 |Server host key|ssh-rsa (4096b)|
 |Encryption|chacha20-poly1305@openssh.com|
 |Compression|None|
+
+The key exchange is the first one in the client's list that is also in ours.
+OpenSSH 9.9 and later ask for `mlkem768x25519-sha256` first, which combines
+ML-KEM-768 with X25519, so the session keys stay safe even if one of them
+is broken later.  Its ML-KEM-768 is `lws_genkem`: OpenSSL 3.5+'s where lws
+was built with that, otherwise lws's own, on every tls library.
 
 ## License
 

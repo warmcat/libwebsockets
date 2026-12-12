@@ -71,6 +71,13 @@
  *    scratch channel, so both named the second channel, or the first was
  *    dropped).
  *
+ * The key exchange is the client's first one the server also has: the
+ * hybrid mlkem768x25519-sha256, curve25519-sha256 and the libssh.org
+ * name must each complete, the client's order must decide, and a hybrid
+ * exchange value that is the wrong size, or whose ML-KEM-768 key is out
+ * of range, must close the connection, as must a kex with nothing in
+ * common.
+ *
  * Since the client uses the plugin's own packet cipher too, that cipher is
  * first checked against a known answer, made by an independent
  * implementation of OpenSSH's PROTOCOL.chacha20poly1305, so the two ends
@@ -98,6 +105,12 @@ enum scenario {
 	SC_PREKEX_USERAUTH,	/* USERAUTH_REQUEST before the kex */
 	SC_USERAUTH_WRONG_SVC,	/* USERAUTH_REQUEST, no ssh-userauth service */
 	SC_IGNORED_MSGS,	/* IGNORE, DEBUG, UNIMPLEMENTED are skipped */
+	SC_KEX_HYBRID,		/* mlkem768x25519-sha256 */
+	SC_KEX_RFC8731,		/* curve25519-sha256 */
+	SC_KEX_CLIENT_ORDER,	/* the client's first common kex is used */
+	SC_KEX_HYBRID_SHORT,	/* hybrid agreed, curve25519-sized C_INIT */
+	SC_KEX_HYBRID_BAD_EK,	/* hybrid C_INIT, ML-KEM ek out of range */
+	SC_KEX_NONE,		/* no kex in common */
 
 	SC_COUNT
 };
@@ -120,6 +133,7 @@ enum cli_state {
 	ST_CLI_EMPTY_SVC_ACCEPT,/* SERVICE_ACCEPT for the empty service name */
 	ST_CLI_WRONG_SVC_ACCEPT,/* SERVICE_ACCEPT for "ssh-connection" */
 	ST_CLI_IGNORED_SVC_ACCEPT,/* SERVICE_ACCEPT after the skipped msgs */
+	ST_CLI_KEX_SVC_ACCEPT,	/* SERVICE_ACCEPT over the kex's keys */
 	ST_CLI_EXPECT_CLOSE,	/* the server must close us now */
 	ST_CLI_DONE,		/* scenario passed, we are closing */
 };
@@ -153,12 +167,62 @@ static struct lws_ssh_keys cli_keys_cts;	/* we encrypt with these */
 static struct lws_ssh_keys cli_keys_stc;	/* we decrypt with these */
 static uint32_t cli_seq_tx, cli_seq_rx;
 static uint8_t cli_eph_pri[LWS_SIZE_EC25519];
-static uint8_t cli_Q_C[LWS_SIZE_EC25519];
+static uint8_t cli_Q_C[LWS_SIZE_HYBRID_C_INIT];	/* ML-KEM ek, X25519 pub */
+static uint32_t cli_Q_C_len;
+static struct lws_genkem_ctx cli_kem;		/* hybrid: our ML-KEM dk */
+static char cli_kem_valid;
 static uint8_t cli_I_C[256];		/* our KEXINIT payload */
 static uint32_t cli_I_C_len;
 static uint8_t cli_I_S[1024];		/* the server's KEXINIT payload */
 static uint32_t cli_I_S_len;
 static uint8_t session_id[LWS_SIZE_SHA256];
+
+/*
+ * The kex each scenario offers, the one it does, and how it breaks its
+ * KEX_ECDH_INIT if it means to
+ */
+
+enum {
+	KT_NONE,
+	KT_SHORT,	/* a curve25519-sized exchange value for the hybrid */
+	KT_BAD_EK,	/* a first ML-KEM ek coefficient of 4095, >= q */
+};
+
+static const struct sc_kex {
+	const char	*offer;	/* our kex_algorithms name-list */
+	int		alg;	/* enum lws_ssh_kex_alg we expect to use */
+	int		tamper;
+} sc_kex_default = {
+	"curve25519-sha256@libssh.org", LWS_SSH_KEX_C25519_LIBSSH, KT_NONE
+}, sc_kexes[] = {
+	[SC_KEX_HYBRID] = {
+		"mlkem768x25519-sha256,curve25519-sha256",
+		LWS_SSH_KEX_MLKEM768X25519, KT_NONE },
+	[SC_KEX_RFC8731] = {
+		"curve25519-sha256", LWS_SSH_KEX_C25519, KT_NONE },
+	[SC_KEX_CLIENT_ORDER] = {
+		/* the server prefers the hybrid, but the client's choice wins */
+		"curve25519-sha256@libssh.org,mlkem768x25519-sha256",
+		LWS_SSH_KEX_C25519_LIBSSH, KT_NONE },
+	[SC_KEX_HYBRID_SHORT] = {
+		"mlkem768x25519-sha256", LWS_SSH_KEX_MLKEM768X25519, KT_SHORT },
+	[SC_KEX_HYBRID_BAD_EK] = {
+		"mlkem768x25519-sha256", LWS_SSH_KEX_MLKEM768X25519,
+		KT_BAD_EK },
+	[SC_KEX_NONE] = {
+		"diffie-hellman-group14-sha256", LWS_SSH_KEX_C25519_LIBSSH,
+		KT_NONE },
+};
+
+static const struct sc_kex *
+cli_kex(void)
+{
+	if ((size_t)scenario < LWS_ARRAY_SIZE(sc_kexes) &&
+	    sc_kexes[scenario].offer)
+		return &sc_kexes[scenario];
+
+	return &sc_kex_default;
+}
 
 /* the runtime-generated authorized key material */
 
@@ -431,7 +495,7 @@ msg_service_request(const char *service)
 	return pac_done();
 }
 
-/* a KEXINIT offering exactly what the sshd plugin supports */
+/* a KEXINIT offering what the sshd plugin supports, and the scenario's kex */
 
 static int
 msg_kexinit(void)
@@ -440,7 +504,7 @@ msg_kexinit(void)
 	pay_u8(SSH_MSG_KEXINIT);
 	memset(pay + paylen, 0x5a, 16);		/* cookie */
 	paylen += 16;
-	pay_cstr("curve25519-sha256@libssh.org");
+	pay_cstr(cli_kex()->offer);
 	pay_cstr("ssh-ed25519");
 	pay_cstr("chacha20-poly1305@openssh.com");
 	pay_cstr("chacha20-poly1305@openssh.com");
@@ -460,17 +524,51 @@ msg_kexinit(void)
 	return pac_done();
 }
 
-/* our ephemeral curve25519 key, and the KEX_ECDH_INIT carrying it */
+/*
+ * Our ephemeral curve25519 key, and the KEX_ECDH_INIT carrying it.  For the
+ * hybrid, that is our C_INIT: an ephemeral ML-KEM-768 ek, then the curve25519
+ * public key.
+ */
 
 static int
 msg_ecdh_init(void)
 {
-	if (lws_x25519_new_keypair(context, cli_eph_pri, cli_Q_C))
+	struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_KEM_KEYEL_COUNT];
+	const struct sc_kex *k = cli_kex();
+	uint8_t *x = cli_Q_C;
+
+	cli_Q_C_len = LWS_SIZE_EC25519;
+
+	if (k->alg == LWS_SSH_KEX_MLKEM768X25519 && k->tamper != KT_SHORT) {
+		memset(el, 0, sizeof(el));
+		if (lws_genkem_create(&cli_kem, context, LWS_GENKEM_ML_KEM_768))
+			return 1;
+		cli_kem_valid = 1;
+		if (lws_genkem_new_keypair(&cli_kem, NULL, el) ||
+		    el[LWS_GENCRYPTO_KEM_KEYEL_EK].len != LWS_SIZE_MLKEM768_EK) {
+			lws_genkem_destroy_elements(el);
+			return 1;
+		}
+		memcpy(cli_Q_C, el[LWS_GENCRYPTO_KEM_KEYEL_EK].buf,
+		       LWS_SIZE_MLKEM768_EK);
+		lws_genkem_destroy_elements(el);
+
+		if (k->tamper == KT_BAD_EK) {
+			/* the first 12-bit coefficient is 4095 */
+			cli_Q_C[0] = 0xff;
+			cli_Q_C[1] |= 0x0f;
+		}
+
+		x += LWS_SIZE_MLKEM768_EK;
+		cli_Q_C_len = LWS_SIZE_HYBRID_C_INIT;
+	}
+
+	if (lws_x25519_new_keypair(context, cli_eph_pri, x))
 		return 1;
 
 	paylen = 0;
 	pay_u8(SSH_MSG_KEX_ECDH_INIT);
-	pay_str(cli_Q_C, sizeof(cli_Q_C));
+	pay_str(cli_Q_C, cli_Q_C_len);
 
 	return pac_done();
 }
@@ -623,7 +721,9 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	const uint8_t *p = pl, *end = pl + pl_len, *ks, *qs, *sb, *q, *n,
 		      *hostpub, *sig;
 	uint8_t K[LWS_SIZE_EC25519], kbi[LWS_SIZE_EC25519 + 5],
-		sm[64 + LWS_SIZE_SHA256], m[64 + LWS_SIZE_SHA256];
+		sm[64 + LWS_SIZE_SHA256], m[64 + LWS_SIZE_SHA256],
+		k_pq[LWS_GENKEM_SS_LEN];
+	int hybrid = cli_kex()->alg == LWS_SSH_KEX_MLKEM768X25519;
 	uint32_t ks_len, qs_len, sb_len, l, hp_len, sig_len;
 	struct lws_genhash_ctx gh;
 	unsigned long long mlen;
@@ -632,7 +732,8 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	if (get_str(&p, end, &ks, &ks_len) ||	/* K_S, host key blob */
 	    get_str(&p, end, &qs, &qs_len) ||	/* Q_S */
 	    get_str(&p, end, &sb, &sb_len) ||	/* signature of H */
-	    p != end || qs_len != LWS_SIZE_EC25519)
+	    p != end || qs_len != (hybrid ? LWS_SIZE_HYBRID_S_REPLY :
+					    LWS_SIZE_EC25519))
 		return 1;
 
 	/* K_S: string "ssh-ed25519", string 32-byte public key */
@@ -653,12 +754,33 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	    q != sb + sb_len)
 		return 1;
 
-	c = lws_x25519(K, cli_eph_pri, qs);
+	/* the server's curve25519 public key ends its exchange value */
+
+	c = lws_x25519(K, cli_eph_pri, qs + qs_len - LWS_SIZE_EC25519);
 	lws_explicit_bzero(cli_eph_pri, sizeof(cli_eph_pri));
 	if (c)
 		goto bail;
 
-	kbi_len = lws_mpint_rfc4251(kbi, K, LWS_SIZE_EC25519, 1);
+	if (hybrid) {
+		/*
+		 * K = SHA-256(K_PQ || K_CL), K_PQ from the ML-KEM ciphertext
+		 * the server's S_REPLY starts with, encoded as a string
+		 */
+		if (lws_genkem_decapsulate(&cli_kem, qs, LWS_SIZE_MLKEM768_CT,
+					   k_pq) ||
+		    lws_genhash_init(&gh, LWS_GENHASH_TYPE_SHA256))
+			goto bail;
+		if (lws_genhash_update(&gh, k_pq, sizeof(k_pq)) ||
+		    lws_genhash_update(&gh, K, LWS_SIZE_EC25519)) {
+			lws_genhash_destroy(&gh, NULL);
+			goto bail;
+		}
+		if (lws_genhash_destroy(&gh, kbi + 4))
+			goto bail;
+		poke_u32(kbi, LWS_SIZE_SHA256);
+		kbi_len = 4 + LWS_SIZE_SHA256;
+	} else
+		kbi_len = lws_mpint_rfc4251(kbi, K, LWS_SIZE_EC25519, 1);
 
 	if (lws_genhash_init(&gh, LWS_GENHASH_TYPE_SHA256))
 		goto bail;
@@ -668,7 +790,7 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 	    _genhash_update_len(&gh, cli_I_C, cli_I_C_len) ||
 	    _genhash_update_len(&gh, cli_I_S, cli_I_S_len) ||
 	    _genhash_update_len(&gh, ks, ks_len) ||
-	    _genhash_update_len(&gh, cli_Q_C, sizeof(cli_Q_C)) ||
+	    _genhash_update_len(&gh, cli_Q_C, cli_Q_C_len) ||
 	    _genhash_update_len(&gh, qs, qs_len) ||
 	    lws_genhash_update(&gh, kbi, (size_t)kbi_len)) {
 		lws_genhash_destroy(&gh, NULL);
@@ -701,6 +823,7 @@ cli_kex_reply(const uint8_t *pl, uint32_t pl_len)
 
 bail:
 	lws_explicit_bzero(K, sizeof(K));
+	lws_explicit_bzero(k_pq, sizeof(k_pq));
 	lws_explicit_bzero(kbi, sizeof(kbi));
 
 	return ret;
@@ -716,6 +839,10 @@ cli_transport_reset(void)
 	lws_explicit_bzero(&cli_keys_cts, sizeof(cli_keys_cts));
 	lws_explicit_bzero(&cli_keys_stc, sizeof(cli_keys_stc));
 	lws_explicit_bzero(cli_eph_pri, sizeof(cli_eph_pri));
+	if (cli_kem_valid) {
+		lws_genkem_destroy(&cli_kem);
+		cli_kem_valid = 0;
+	}
 	cli_seq_tx = cli_seq_rx = 0;
 	cli_I_C_len = cli_I_S_len = 0;
 	memset(session_id, 0, sizeof(session_id));
@@ -775,6 +902,15 @@ cli_kex_done(void)
 		cli_state = ST_CLI_IGNORED_SVC_ACCEPT;
 		break;
 
+	case SC_KEX_HYBRID:
+	case SC_KEX_RFC8731:
+	case SC_KEX_CLIENT_ORDER:
+		/* an answer we can decrypt shows both sides have the keys */
+		if (msg_service_request("ssh-userauth"))
+			return test_fail("tx prep");
+		cli_state = ST_CLI_KEX_SVC_ACCEPT;
+		break;
+
 	default:
 		return test_fail("no kex in this scenario");
 	}
@@ -806,6 +942,12 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		if (msg_ecdh_init())
 			return test_fail("tx prep");
 		cli_state = ST_CLI_KEX_REPLY;
+		/*
+		 * The server must close on an exchange value it can't use,
+		 * or on a KEX_ECDH_INIT with no kex agreed
+		 */
+		if (cli_kex()->tamper || scenario == SC_KEX_NONE)
+			cli_state = ST_CLI_EXPECT_CLOSE;
 		return cli_send_next();
 	}
 
@@ -1064,6 +1206,13 @@ handle_msg(uint8_t msg, const uint8_t *pl, uint32_t pl_len)
 		cli_state = ST_CLI_DONE;
 		return 1;
 
+	case ST_CLI_KEX_SVC_ACCEPT:
+		if (msg != SSH_MSG_SERVICE_ACCEPT)
+			return test_fail("expected SERVICE_ACCEPT (kex)");
+
+		cli_state = ST_CLI_DONE;
+		return 1;
+
 	default:
 		return test_fail("unexpected message");
 	}
@@ -1080,6 +1229,12 @@ static const enum cli_state scenario_first_state[] = {
 	[SC_PREKEX_USERAUTH]	= ST_CLI_EXPECT_CLOSE,
 	[SC_USERAUTH_WRONG_SVC]	= ST_CLI_KEX_KEXINIT,
 	[SC_IGNORED_MSGS]	= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_HYBRID]		= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_RFC8731]	= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_CLIENT_ORDER]	= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_HYBRID_SHORT]	= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_HYBRID_BAD_EK]	= ST_CLI_KEX_KEXINIT,
+	[SC_KEX_NONE]		= ST_CLI_KEX_KEXINIT,
 };
 
 /*
@@ -1096,7 +1251,13 @@ cli_first_msgs(void)
 	case SC_DISCONNECT_EMPTY:
 	case SC_USERAUTH_WRONG_SVC:
 	case SC_IGNORED_MSGS:
-		/* these scenarios start once the key exchange completes */
+	case SC_KEX_HYBRID:
+	case SC_KEX_RFC8731:
+	case SC_KEX_CLIENT_ORDER:
+	case SC_KEX_HYBRID_SHORT:
+	case SC_KEX_HYBRID_BAD_EK:
+	case SC_KEX_NONE:
+		/* these scenarios start with a key exchange */
 		return msg_kexinit();
 
 	case SC_KEXINIT_REPEAT:
@@ -1286,6 +1447,9 @@ cli_closed(void)
 		case SC_PREKEX_USERAUTH:
 		case SC_USERAUTH:
 		case SC_USERAUTH_WRONG_SVC:
+		case SC_KEX_HYBRID_SHORT:
+		case SC_KEX_HYBRID_BAD_EK:
+		case SC_KEX_NONE:
 			if (disc_count) {
 				test_fail("unexpected disconnect_reason");
 				return;
