@@ -23,6 +23,8 @@ api-test-evlib-custom|An app's own event lib (`info->event_lib_custom`) is bound
 api-test-fts|LWS Full-text Search api
 api-test-gunzip|`lws_upng_inflate_data()`: gzips from the system gzip and stored, fixed huffman and empty blocks in any order inflate whole however the input is split; a final stored block ends the stream, every truncation wants more input, a bad trailer CRC32 or ISIZE is fatal (G-504)
 api-test-gencrypto|LWS Generic Crypto apis
+api-test-genkem|`lws_genkem_*` ML-KEM (FIPS 203): known answers from OpenSSL's ML-KEM, keys restored each way, round trips, and bad keys refused
+api-test-genmldsa|`lws_genmldsa_*` ML-DSA (FIPS 204): OpenSSL's keys and signatures, signatures changed anywhere refused, hedged round trips, and bad keys refused
 api-test-srtp|SRTP / SRTCP (`-DLWS_WITH_WEBRTC=1`): session key derivation matches the RFC 3711 B.3 vectors and AES-CM the B.2 keystream on the TLS library in use; RTP and SRTCP round trip for SSRCs with the top bit set, the E bit is set on the SRTCP index, and tampered or replayed packets are refused (G-456)
 api-test-webrtc-session-caps|lws-webrtc session caps (`-DLWS_WITH_WEBRTC=1`): `max-sessions` and `max-sessions-per-host` refuse the ws upgrade past the cap, a closed session stops counting, and idle sessions hold no tx pacer thread (Linux) (G-242)
 api-test-webrtc-stun-smp|lws-webrtc sessions on other service threads than the UDP socket their media comes on (`-DLWS_WITH_WEBRTC=1`, LWS_MAX_SMP > 1): a peer on a thread of its own sends each session STUN Binding Requests, found first by ufrag, then by the address that commits, and each must be answered; then a text sent to each session with send_text() from that thread must reach its ws client

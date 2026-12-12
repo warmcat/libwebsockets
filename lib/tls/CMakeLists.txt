@@ -927,7 +927,9 @@ set(LIBSSL_BIN ${LIBSSL_BIN} PARENT_SCOPE)
 			tls/lws-genaes-common.c
 			tls/keccak.c
 			tls/mlkem.c
-			tls/lws-genkem.c)
+			tls/lws-genkem.c
+			tls/mldsa.c
+			tls/lws-genmldsa.c)
 	endif()
 
 

@@ -109,6 +109,18 @@ enum lws_gencrypto_kem_tok {
 	LWS_GENCRYPTO_KEM_KEYEL_COUNT
 };
 
+/*
+ * ML-DSA key elements, as the FIPS 204 byte strings.  The private key is
+ * kept as its seed.  Not used with JWK.
+ */
+
+enum lws_gencrypto_mldsa_tok {
+	LWS_GENCRYPTO_MLDSA_KEYEL_PK,	/* public key */
+	LWS_GENCRYPTO_MLDSA_KEYEL_SEED,	/* 32-byte xi, the private key */
+
+	LWS_GENCRYPTO_MLDSA_KEYEL_COUNT
+};
+
 /* largest number of key elements for any algorithm */
 #define LWS_GENCRYPTO_MAX_KEYEL_COUNT LWS_GENCRYPTO_RSA_KEYEL_COUNT
 

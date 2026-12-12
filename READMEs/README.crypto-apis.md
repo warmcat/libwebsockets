@@ -79,6 +79,15 @@ Where the tls library has its own ML-KEM (today, OpenSSL 3.5+), it is used;
 otherwise lws uses its own implementation.  Keys and ciphertexts are the
 FIPS 203 byte strings either way, so the two interoperate.
 
+### Generic ML-DSA
+
+ - ML-DSA-44 / ML-DSA-65 / ML-DSA-87 (FIPS 204), on every tls backend
+
+Signatures are the pure form with an empty context, and hedged.  The
+private key is kept as its 32-byte seed.  Where the tls library has its own
+ML-DSA (today, OpenSSL 3.5+) it is used; otherwise lws uses its own
+implementation, and the two interoperate.
+
 ## Using the generic layer
 
 All the necessary includes are part of `libwebsockets.h`.
@@ -92,10 +101,12 @@ Enable `-DLWS_WITH_GENCRYPTO=1` at cmake.
 |genaes|[./include/libwebsockets/lws-genaes.h](https://libwebsockets.org/git/libwebsockets/tree/include/libwebsockets/lws-genaes.h)|Provides AES in all common variants for encryption and decryption|
 |genec|[./include/libwebsockets/lws-genec.h](https://libwebsockets.org/git/libwebsockets/tree/include/libwebsockets/lws-genec.h)|Provides Elliptic Curve for encryption, decryption, signing, verification, key generation and creation|
 |genkem|[./include/libwebsockets/lws-genkem.h](https://libwebsockets.org/git/libwebsockets/tree/include/libwebsockets/lws-genkem.h)|Provides ML-KEM key generation, encapsulation and decapsulation|
+|genmldsa|[./include/libwebsockets/lws-genmldsa.h](https://libwebsockets.org/git/libwebsockets/tree/include/libwebsockets/lws-genmldsa.h)|Provides ML-DSA key generation, signing and verification|
 |x509|[./include/libwebsockets/lws-x509.h](https://libwebsockets.org/git/libwebsockets/tree/include/libwebsockets/lws-x509.h)|Apis for X.509 Certificate loading, parsing, and stack verification, plus JWK key extraction from PEM X.509 certificate / private key|
 
 Unit tests for these apis, which serve as usage examples, can be found in [./minimal-examples/api-tests/api-test-gencrypto](https://libwebsockets.org/git/libwebsockets/tree/minimal-examples/api-tests/api-test-gencrypto),
-and for genkem, [./minimal-examples-lowlevel/api-tests/api-test-genkem](https://libwebsockets.org/git/libwebsockets/tree/minimal-examples-lowlevel/api-tests/api-test-genkem)
+for genkem, [./minimal-examples-lowlevel/api-tests/api-test-genkem](https://libwebsockets.org/git/libwebsockets/tree/minimal-examples-lowlevel/api-tests/api-test-genkem),
+and for genmldsa, [./minimal-examples-lowlevel/api-tests/api-test-genmldsa](https://libwebsockets.org/git/libwebsockets/tree/minimal-examples-lowlevel/api-tests/api-test-genmldsa)
 
 ### Keys in the generic layer
 
