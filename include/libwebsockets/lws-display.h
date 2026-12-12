@@ -118,6 +118,13 @@ LWS_VISIBLE LWS_EXTERN void
 lws_surface_set_px(const lws_surface_info_t *ic, uint8_t *line, int x,
 		   const lws_display_colour_t *c);
 
+/*
+ * These give the palette entry chosen for c and leave in ectx the error to
+ * diffuse to nearby pixels.  For an LWSSURF_565 surface, which has no
+ * palette, what they give is the RGB565 pixel itself: for a grey, with the
+ * same 5-bit level in red, green and blue, white being 0xffff.
+ */
+
 LWS_VISIBLE LWS_EXTERN lws_display_palette_idx_t
 lws_display_palettize_grey(const lws_surface_info_t *ic,
 			   const lws_display_colour_t *palette, size_t pdepth,

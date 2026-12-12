@@ -313,11 +313,17 @@ lws_display_palettize_grey(const lws_surface_info_t *ic,
 		da.rgb[0] = 255;
 
 	if (ic->type == LWSSURF_565) {
-		/* the error is against what the 5-bit pixel shows */
+		/*
+		 * The 565 pixel has the same 5-bit level in all three, so it
+		 * is neutral: green's sixth bit repeats the level's top bit,
+		 * which makes white all of green too.  The error is against
+		 * what the 5-bit level shows.
+		 */
 		y = d.rgb[0] >> 3;
 		ectx->rgb[0] = (int16_t)((int)da.rgb[0] - (y << 3));
 
-		return (lws_display_palette_idx_t)y;
+		return (lws_display_palette_idx_t)((y << 11) |
+					(((y << 1) | (y >> 4)) << 5) | y);
 	}
 
 	/*

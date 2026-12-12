@@ -10,8 +10,9 @@
  * leave to be diffused: it is what was wanted, less what the pixel chosen
  * shows.  It checks
  *
- *  - on an LWSSURF_565 surface, a grey leaves under one step of the 5-bit
- *    pixel as error, the same as the red of that grey as a colour does
+ *  - on an LWSSURF_565 surface, a grey gives an RGB565 pixel with the same
+ *    5-bit level in red, green and blue, and leaves under one step of that
+ *    as error, the same as the red of that grey as a colour does
  *
  *  - error coming in is added to what is left, without changing the pixel
  *
@@ -35,11 +36,11 @@ static const lws_display_colour_t greys[] = {
 static void
 test_565(void)
 {
-	lws_display_palette_idx_t g, g1, col;
+	lws_display_palette_idx_t px = 0, px1, col;
 	lws_greyscale_error_t ge, ge1;
 	lws_surface_info_t ic;
 	lws_colour_error_t ce;
-	int c, last = -1;
+	int c, g, last = -1;
 
 	memset(&ic, 0, sizeof(ic));
 	ic.type = LWSSURF_565;
@@ -50,14 +51,19 @@ test_565(void)
 		int shown;
 
 		ge.rgb[0] = 0;
-		g = lws_display_palettize_grey(&ic, NULL, 0, dc, &ge);
-		check(g < 32, "grey %d: pixel %d\n", c, (int)g);
+		px = lws_display_palettize_grey(&ic, NULL, 0, dc, &ge);
+
+		/* red, green and blue of the pixel are the same level */
+
+		g = px >> 11;
+		check(px == ((g << 11) | (((g << 1) | (g >> 4)) << 5) | g),
+		      "grey %d: pixel 0x%04x\n", c, (unsigned int)px);
 		check(ge.rgb[0] >= 0 && ge.rgb[0] < 8, "grey %d: error %d\n",
 		      c, (int)ge.rgb[0]);
 
 		/* what was wanted gets brighter with the grey */
 
-		shown = ((int)g << 3) + ge.rgb[0];
+		shown = (g << 3) + ge.rgb[0];
 		check(shown >= last, "grey %d: wanted %d after %d\n", c,
 		      shown, last);
 		last = shown;
@@ -66,8 +72,8 @@ test_565(void)
 
 		memset(&ce, 0, sizeof(ce));
 		col = lws_display_palettize_col(&ic, NULL, 0, dc, &ce);
-		check((col >> 11) == g, "grey %d: pixel %d, colour's %d\n",
-		      c, (int)g, (int)(col >> 11));
+		check((col >> 11) == g, "grey %d: red %d, colour's %d\n",
+		      c, g, (int)(col >> 11));
 		check(ce.rgb[0] == ge.rgb[0], "grey %d: error %d, colour's %d\n",
 		      c, (int)ge.rgb[0], (int)ce.rgb[0]);
 
@@ -77,14 +83,16 @@ test_565(void)
 			continue;
 
 		ge1.rgb[0] = 5;
-		g1 = lws_display_palettize_grey(&ic, NULL, 0, dc, &ge1);
-		check(g1 == g, "grey %d: pixel %d with error in, %d without\n",
-		      c, (int)g1, (int)g);
+		px1 = lws_display_palettize_grey(&ic, NULL, 0, dc, &ge1);
+		check(px1 == px, "grey %d: pixel 0x%04x with error in, "
+		      "0x%04x without\n", c, (unsigned int)px1,
+		      (unsigned int)px);
 		check(ge1.rgb[0] == ge.rgb[0] + 5, "grey %d: error %d + 5 "
 		      "gave %d\n", c, (int)ge.rgb[0], (int)ge1.rgb[0]);
 	}
 
 	check(last == 255, "white wanted %d\n", last);
+	check(px == 0xffff, "white is 0x%04x\n", (unsigned int)px);
 }
 
 static void

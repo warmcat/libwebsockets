@@ -6,8 +6,9 @@ was wanted, less what the pixel chosen shows.
 
 It checks
 
- - on an `LWSSURF_565` surface, a grey leaves less than one step of the
-   5-bit pixel as error, the same as the red of that grey as a colour
+ - on an `LWSSURF_565` surface, a grey gives an RGB565 pixel with the same
+   5-bit level in red, green and blue, and leaves less than one step of that
+   as error, the same as the red of that grey as a colour
 
  - error coming in is added to what is left, without changing the pixel
 
