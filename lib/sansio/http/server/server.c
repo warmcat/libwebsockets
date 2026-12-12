@@ -2228,15 +2228,17 @@ lws_http_proxy_start(struct lws *wsi, const struct lws_http_mount *hit,
 
 		/*
 		 * ... we can't do the proxy action, but we can
-		 * cleanly return him a 503 and a description
+		 * cleanly return him a 503 and a description, unless the
+		 * failed onward leg's error callback already answered him
 		 */
 
-		lws_return_http_status(wsi,
-			HTTP_STATUS_SERVICE_UNAVAILABLE,
-			"<h1>Service Temporarily Unavailable</h1>"
-			"The server is temporarily unable to service "
-			"your request due to maintenance downtime or "
-			"capacity problems. Please try again later.");
+		if (!wsi->http.sent_response_headers)
+			lws_return_http_status(wsi,
+				HTTP_STATUS_SERVICE_UNAVAILABLE,
+				"<h1>Service Temporarily Unavailable</h1>"
+				"The server is temporarily unable to service "
+				"your request due to maintenance downtime or "
+				"capacity problems. Please try again later.");
 		lws_free(rpath);
 		return 1;
 	}

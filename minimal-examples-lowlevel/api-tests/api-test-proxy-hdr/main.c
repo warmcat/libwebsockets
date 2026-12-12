@@ -73,11 +73,15 @@
  *    answering.  The upstream failed before any response headers came back,
  *    so again the client must get a 502.
  *
- * With --h2, only http-refused and http-drop run, with the client talking h2
- * (prior knowledge) to the proxy, both streams on one connection.  The 502
- * must come back on each, and the drop's stream must still go on the
- * connection the refused one used: the protocol error the proxy used to
- * cause here took the connection down with it.
+ *  - "ws-refused" and "ws-drop": the same two failures for a ws upgrade
+ *    through the proxy.  The client's upgrade must be answered with a 502,
+ *    where it used to be dropped unanswered.
+ *
+ * With --h2, only the upstream failures run, with the client talking h2
+ * (prior knowledge) to the proxy, all their streams on one connection.  The
+ * 502 must come back on each, and each stream must still go on the
+ * connection the first one used: the protocol error the proxy used to cause
+ * here took the connection down with it.
  *
  * With --ws-delay, only the ws-proxy scenario runs, and the backend is slow
  * to take the onward connection: nothing accepts it for WS_DELAY_MS, longer
@@ -138,8 +142,7 @@ enum test_state {
 	ST_WS_CONN,		/* ws upgrade through the proxy */
 	ST_POST0,		/* empty-body POST through the proxy */
 	ST_LONG,		/* long-lived response through the proxy */
-	ST_REFUSED,		/* proxy mount whose backend is not listening */
-	ST_DROP,		/* backend closes without answering */
+	ST_DOWN,		/* upstream failures through the proxy, downs[] */
 	ST_DONE,
 };
 
@@ -187,7 +190,7 @@ static int
 start_long_connection(void);
 
 static int
-start_down_connection(enum test_state st);
+start_down_connection(int idx);
 
 static void
 sul_watchdog_cb(lws_sorted_usec_list_t *sul)
@@ -485,7 +488,7 @@ callback_hdr_proxy_long(struct lws *wsi, enum lws_callback_reasons reason,
 
 		/* on to the upstream failures */
 
-		if (start_down_connection(ST_REFUSED)) {
+		if (start_down_connection(0)) {
 			test_failures++;
 			state = ST_DONE;
 		}
@@ -506,22 +509,25 @@ callback_hdr_proxy_long(struct lws *wsi, enum lws_callback_reasons reason,
 }
 
 /*
- * "http-refused" and "http-drop": the browser side of a request whose
- * upstream fails before it answered.  Whatever else happens, the proxy must
- * have answered it with a 502.
+ * "http-refused", "http-drop", "ws-refused" and "ws-drop": the browser side
+ * of a request or ws upgrade whose upstream fails before it answered.
+ * Whatever else happens, the proxy must have answered it with a 502.
  */
 
 struct down {
 	const char	*name;
 	const char	*path;
+	char		ws;		/* a ws upgrade, not an http request */
 	int		status;		/* of the response the proxy gave */
 	char		ended;		/* the transaction told us how it ended */
 	char		nwsi_tag[64];	/* the connection it went on */
 };
 
 static struct down downs[] = {
-	{ "http-refused", "/refused/x", 0, 0, "" },	/* ST_REFUSED */
-	{ "http-drop", "/drop", 0, 0, "" },		/* ST_DROP */
+	{ "http-refused",	"/refused/x",	0, 0, 0, "" },
+	{ "http-drop",		"/drop",	0, 0, 0, "" },
+	{ "ws-refused",		"/refused/ws",	1, 0, 0, "" },
+	{ "ws-drop",		"/drop",	1, 0, 0, "" },
 };
 
 static int h2;
@@ -543,6 +549,11 @@ callback_hdr_proxy_down(struct lws *wsi, enum lws_callback_reasons reason,
 			    sizeof(d->nwsi_tag));
 		break;
 
+	case LWS_CALLBACK_CLIENT_ESTABLISHED:
+		/* the ws upgrade can't have gone through */
+		d->status = 101;
+		return -1;
+
 	case LWS_CALLBACK_RECEIVE_CLIENT_HTTP: {
 		static char buffer[1024 + LWS_PRE];
 		char *px = buffer + LWS_PRE;
@@ -554,8 +565,17 @@ callback_hdr_proxy_down(struct lws *wsi, enum lws_callback_reasons reason,
 	}
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+		if (d->ws && !d->status) {
+			/* a ws upgrade answered other than by 101 ends here */
+			d->status = (int)lws_http_client_http_response(wsi);
+			lws_strncpy(d->nwsi_tag,
+				    lws_wsi_tag(lws_get_network_wsi(wsi)),
+				    sizeof(d->nwsi_tag));
+		}
+		/* fallthru */
 	case LWS_CALLBACK_COMPLETED_CLIENT_HTTP:
 	case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
+	case LWS_CALLBACK_CLIENT_CLOSED:
 		/*
 		 * Only the first of these says how the transaction ended: its
 		 * connection can still close afterwards, while the next
@@ -565,6 +585,17 @@ callback_hdr_proxy_down(struct lws *wsi, enum lws_callback_reasons reason,
 			break;
 		d->ended = 1;
 		state = ST_DONE;
+
+		/*
+		 * A refused ws ask ends as a failed connection: completing as
+		 * an http transaction means it never went as a ws upgrade
+		 */
+		if (d->ws && reason == LWS_CALLBACK_COMPLETED_CLIENT_HTTP) {
+			lwsl_err("%s: %s: went as a plain http request\n",
+				 __func__, d->name);
+			test_failures++;
+			break;
+		}
 
 		if (d->status != HTTP_STATUS_BAD_GATEWAY) {
 			lwsl_err("%s: %s: response status %d (%s), "
@@ -576,20 +607,23 @@ callback_hdr_proxy_down(struct lws *wsi, enum lws_callback_reasons reason,
 			break;
 		}
 
-		if (d == &downs[0]) {
-			if (start_down_connection(ST_DROP))
-				test_failures++;
+		/*
+		 * --h2: each 502 left its connection up, for the next stream
+		 * to go on
+		 */
+
+		if (h2 && d != &downs[0] &&
+		    strcmp(d->nwsi_tag, downs[0].nwsi_tag)) {
+			lwsl_err("%s: h2: %s went on %s, %s on %s\n",
+				 __func__, d->name, d->nwsi_tag,
+				 downs[0].name, downs[0].nwsi_tag);
+			test_failures++;
 			break;
 		}
 
-		/* --h2: the refused stream's 502 left its connection up */
-
-		if (h2 && strcmp(downs[0].nwsi_tag, downs[1].nwsi_tag)) {
-			lwsl_err("%s: h2: drop went on %s, refused on %s\n",
-				 __func__, downs[1].nwsi_tag,
-				 downs[0].nwsi_tag);
+		if (d + 1 < downs + LWS_ARRAY_SIZE(downs) &&
+		    start_down_connection((int)(d + 1 - downs)))
 			test_failures++;
-		}
 		break;
 
 	default:
@@ -772,6 +806,11 @@ callback_hdr_echo_backend(struct lws *wsi, enum lws_callback_reasons reason,
 
 		/* the upgrade request headers are in the ah right now */
 
+		if (lws_hdr_copy(wsi, seen, sizeof(seen),
+				 WSI_TOKEN_GET_URI) > 0 && !strcmp(seen, "/drop"))
+			/* ws-drop: hang up on the proxy without answering */
+			return -1;
+
 		backend_ws_seen_len = lws_hdr_copy(wsi, backend_ws_seen,
 						   sizeof(backend_ws_seen),
 						   WSI_TOKEN_HTTP_COOKIE);
@@ -877,30 +916,34 @@ start_long_connection(void)
 }
 
 /*
- * http-refused goes to the mount whose backend is not listening, http-drop to
- * the real backend, which hangs up on it
+ * The refused ones go to the mount whose backend is not listening, the drops
+ * to the real backend, which hangs up on them
  */
 
 static int
-start_down_connection(enum test_state st)
+start_down_connection(int idx)
 {
 	struct lws_client_connect_info i;
+	struct down *d = &downs[idx];
 
 	memset(&i, 0, sizeof(i));
 	i.context		= context;
 	i.vhost			= vh_proxy;
 	i.address		= "127.0.0.1";
 	i.port			= port_proxy;
-	i.path			= downs[st == ST_DROP].path;
+	i.path			= d->path;
 	i.host			= "127.0.0.1";
-	i.method		= "GET";
+	if (d->ws)
+		i.protocol	= "hdr-echo"; /* ws subprotocol, forwarded */
+	else
+		i.method	= "GET";
 	i.local_protocol_name	= "hdr-proxy-down";
-	i.opaque_user_data	= &downs[st == ST_DROP];
+	i.opaque_user_data	= d;
 	if (h2)
-		/* one h2 connection for both */
+		/* one h2 connection for them all */
 		i.ssl_connection = LCCSCF_H2_PRIOR_KNOWLEDGE | LCCSCF_PIPELINE;
 
-	state = st;
+	state = ST_DOWN;
 
 	return lws_client_connect_via_info(&i) ? 0 : -1;
 }
@@ -1142,7 +1185,7 @@ int main(int argc, const char **argv)
 
 	if (h2) {
 		/* only the upstream failures, over one h2 connection */
-		if (start_down_connection(ST_REFUSED)) {
+		if (start_down_connection(0)) {
 			lwsl_err("h2 client connect failed\n");
 			goto bail;
 		}

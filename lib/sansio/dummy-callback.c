@@ -412,8 +412,34 @@ lws_callback_ws_proxy(struct lws *wsi, enum lws_callback_reasons reason,
 	case LWS_CALLBACK_CLIENT_CLOSED:
 		lwsl_wsi_info(wsi, "client closed: parent %s",
 				   lws_wsi_tag(wsi->parent));
-		if (wsi->parent)
-                       lws_set_timeout(wsi->parent, 1, LWS_TO_KILL_ASYNC);
+		if (!wsi->parent)
+			break;
+
+		if (!wsi->parent->ws &&
+		    !wsi->parent->http.sent_response_headers &&
+		    lwsi_close(wsi->parent) == LCS_NONE) {
+			/*
+			 * The onward leg is over before the client's upgrade
+			 * was answered (the parent gets its ws object when it
+			 * is upgraded): it never connected, or the upstream
+			 * refused or dropped the upgrade.  Answer the client's
+			 * upgrade with the failure instead of dropping it.  On
+			 * a stream, the status page body goes on its next
+			 * writeable, which then ends the stream, without
+			 * taking the connection down
+			 */
+			lwsl_wsi_notice(wsi->parent, "ws proxy: no upstream "
+						     "upgrade: 502");
+			if (lws_return_http_status(wsi->parent,
+					HTTP_STATUS_BAD_GATEWAY, NULL) ||
+			    !wsi->parent->mux_substream)
+				/* h1: closing flushes the answer first */
+				lws_set_timeout(wsi->parent, 1,
+						LWS_TO_KILL_ASYNC);
+			break;
+		}
+
+		lws_set_timeout(wsi->parent, 1, LWS_TO_KILL_ASYNC);
 		break;
 
 	case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER:
