@@ -21,53 +21,14 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  *
- * Private apis for lws_genkem: the lws ML-KEM implementation, the FIPS 202
- * Keccak it needs, and the optional TLS backend binding.
+ * Private apis for lws_genkem: the lws ML-KEM implementation and the
+ * optional TLS backend binding.
  */
 
 #if !defined(__LWS_PRIVATE_GENKEM_H__)
 #define __LWS_PRIVATE_GENKEM_H__
 
-/*
- * FIPS 202 Keccak sponge, for SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256
- */
-
-#define LWS_KECCAK_RATE_SHAKE128	168
-#define LWS_KECCAK_RATE_SHAKE256	136
-#define LWS_KECCAK_RATE_SHA3_256	136
-#define LWS_KECCAK_RATE_SHA3_512	72
-
-#define LWS_KECCAK_DSEP_SHA3		0x06
-#define LWS_KECCAK_DSEP_SHAKE		0x1f
-
-struct lws_keccak {
-	uint64_t	s[25];
-	unsigned int	pos;	/* byte offset into the current rate block */
-	unsigned int	rate;	/* bytes */
-	uint8_t		dsep;	/* domain separation / padding byte */
-};
-
-void
-lws_keccak_init(struct lws_keccak *k, unsigned int rate, uint8_t dsep);
-
-void
-lws_keccak_absorb(struct lws_keccak *k, const uint8_t *in, size_t len);
-
-/* pads and moves to squeezing; call once, after the last absorb */
-void
-lws_keccak_finalize(struct lws_keccak *k);
-
-void
-lws_keccak_squeeze(struct lws_keccak *k, uint8_t *out, size_t len);
-
-void
-lws_sha3_256(uint8_t out[32], const uint8_t *in, size_t len);
-
-void
-lws_sha3_512(uint8_t out[64], const uint8_t *in, size_t len);
-
-void
-lws_shake256(uint8_t *out, size_t out_len, const uint8_t *in, size_t len);
+#include "private-keccak.h"
 
 /*
  * The lws ML-KEM (FIPS 203) implementation

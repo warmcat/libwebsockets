@@ -21,15 +21,15 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  *
- * FIPS 202 Keccak-f[1600] sponge, as needed by ML-KEM: SHA3-256, SHA3-512,
- * SHAKE128 and SHAKE256.
+ * FIPS 202 Keccak-f[1600] sponge, as needed by ML-KEM and ML-DSA: SHA3-256,
+ * SHA3-512, SHAKE128 and SHAKE256.
  *
  * Bytes go in and out of the lanes one at a time, little-endian, so this
  * doesn't care about the host byte order or alignment.
  */
 
 #include "private-lib-core.h"
-#include "private-genkem.h"
+#include "private-keccak.h"
 
 static const uint64_t keccak_rc[24] = {
 	0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull,
