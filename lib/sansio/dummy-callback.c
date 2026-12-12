@@ -907,6 +907,37 @@ lws_callback_http_dummy(struct lws *wsi, enum lws_callback_reasons reason,
 
 			wsi->reason_bf &= (char)~LWS_CB_REASON_AUX_BF__PROXY_TRANS_END;
 
+			if (!wsi->http.sent_response_headers) {
+				/*
+				 * The onward leg is over without a response
+				 * for us to relay: it never connected, or the
+				 * upstream went before its headers came.
+				 * Ending our response without headers is a
+				 * protocol error, which on h2 kills the whole
+				 * connection with every other stream on it,
+				 * so answer the failure ourselves.
+				 */
+				lwsl_wsi_notice(wsi, "proxy: no upstream "
+						     "response: 502");
+				wsi->http.proxy_relaying = 0;
+				if (lws_return_http_status(wsi,
+						HTTP_STATUS_BAD_GATEWAY, NULL))
+					return -1;
+				/*
+				 * On a stream the status page body goes on its
+				 * next writeable, which then ends the stream:
+				 * completing it now would abandon it
+				 */
+				if (wsi->mux_substream)
+					return 0;
+#if defined(LWS_WITH_SERVER)
+				if (lws_http_transaction_completed(wsi))
+#endif
+					return -1;
+
+				return 0;
+			}
+
 			if (stream_close(wsi))
 				return -1;
 

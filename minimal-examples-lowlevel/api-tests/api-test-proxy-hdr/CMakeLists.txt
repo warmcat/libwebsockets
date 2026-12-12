@@ -16,12 +16,16 @@ require_lws_config(LWS_WITH_CLIENT 1 requirements)
 require_lws_config(LWS_WITH_SERVER 1 requirements)
 require_lws_config(LWS_WITH_HTTP_PROXY 1 requirements)
 
+set(PROXYHDR_H2 1)
+require_lws_config(LWS_ROLE_H2 1 PROXYHDR_H2)
+
 if (requirements)
 	add_executable(${SAMP} ${SRCS})
 
 	# backend vhost and the proxying vhost in front of it listen on
-	# adjacent ports from the CI port allocator
-	lws_get_free_ports(PORT_PROXYHDR 2)
+	# adjacent ports from the CI port allocator; nothing listens on the
+	# third, the backend of the proxy mount whose upstream is refused
+	lws_get_free_ports(PORT_PROXYHDR 3)
 
 	add_test(NAME api-test-proxy-hdr
 		 COMMAND lws-api-test-proxy-hdr -p ${PORT_PROXYHDR})
@@ -29,10 +33,22 @@ if (requirements)
 			     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 			     TIMEOUT 60)
 
+	if (PROXYHDR_H2)
+		# the upstream failures alone, the client on h2 to the proxy
+		lws_get_free_ports(PORT_PROXYHDR_H2 3)
+
+		add_test(NAME api-test-proxy-hdr-h2
+			 COMMAND lws-api-test-proxy-hdr -p ${PORT_PROXYHDR_H2}
+				 --h2)
+		set_tests_properties(api-test-proxy-hdr-h2 PROPERTIES
+				     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+				     TIMEOUT 60)
+	endif()
+
 	if (NOT WIN32)
 		# the ws upgrade alone, with the backend slow to accept the
 		# onward connection
-		lws_get_free_ports(PORT_PROXYHDR_WSD 2)
+		lws_get_free_ports(PORT_PROXYHDR_WSD 3)
 
 		add_test(NAME api-test-proxy-hdr-ws-delay
 			 COMMAND lws-api-test-proxy-hdr -p ${PORT_PROXYHDR_WSD}
