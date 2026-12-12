@@ -1118,7 +1118,7 @@ dht_seq_data(struct lws_dht_ctx *ctx, const struct lws_dht_mparams *mp,
 	st = lws_transport_sequencer_get_stats(ts);
 	if (mp->offset <= st->rx_offset &&
 	    mp->data_len > st->rx_offset - mp->offset) {
-		dts->rx_progress = lws_now_usecs();
+		dts->rx_progress = dht_now(ctx);
 		lws_dht_ts_touch(dts);
 	}
 
@@ -1135,7 +1135,7 @@ lws_dht_process_packet(struct lws_dht_ctx *ctx, const void *buf, size_t buflen,
 	memset(&mp, 0, sizeof(mp));
 	mp.offset = (uint64_t)-1;
 
-	ctx->now = (time_t)lws_now_secs();
+	ctx->now = dht_now_wall(ctx);
 
 	if (is_martian(ctx, from))
 		return 0;

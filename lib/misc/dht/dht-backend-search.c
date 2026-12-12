@@ -931,7 +931,7 @@ lws_dht_search(struct lws_dht_ctx *ctx, const lws_dht_hash_t *id, int port, int 
 	struct bucket *b = find_bucket(ctx, id, af);
 
 	/* the app may call between our events: the search starts now */
-	ctx->now = (time_t)lws_now_secs();
+	ctx->now = dht_now_wall(ctx);
 
 	if (port) {
 		/* We are announcing.  Store ourselves. */

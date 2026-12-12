@@ -754,7 +754,7 @@ dht_ts_in_use(lws_dht_ts_t *dts)
 
 	return dts->in_cb || st->tx_offset > st->ack_offset ||
 	       (dts->rx_tid_len &&
-		lws_now_usecs() - dts->rx_progress < LWS_DHT_TS_RX_GRACE_US);
+		dht_now(dts->ctx) - dts->rx_progress < LWS_DHT_TS_RX_GRACE_US);
 }
 
 /*
@@ -907,7 +907,7 @@ dht_ts_victim(struct lws_dht_ctx *ctx, int strangers, int sessions,
 	      const lws_dht_ts_t *but)
 {
 	lws_dht_ts_t *oldest = NULL, *oldest_s = NULL;
-	lws_usec_t now = lws_now_usecs();
+	lws_usec_t now = dht_now(ctx);
 	int pass;
 
 	for (pass = 0; pass < 2; pass++)
@@ -973,7 +973,7 @@ lws_dht_ts_session_admit(lws_dht_ts_t *dts, const lws_dht_hash_t *id)
 	if (dts->stranger ||
 	    lws_dht_peer_known(ctx, id, (const struct sockaddr *)&dts->sa)) {
 		if (!dts->born)
-			dts->born = lws_now_usecs();
+			dts->born = dht_now(ctx);
 
 		return 0;
 	}
@@ -1000,7 +1000,7 @@ lws_dht_ts_session_admit(lws_dht_ts_t *dts, const lws_dht_hash_t *id)
 	}
 
 	dts->stranger = 1;
-	dts->born = lws_now_usecs();
+	dts->born = dht_now(ctx);
 
 	return 0;
 }
@@ -1071,7 +1071,7 @@ dht_ts_create(struct lws_dht_ctx *ctx, const struct sockaddr *dest,
 	dts->ctx = ctx;
 	dts->salen = salen;
 	/* a sequencer of ours is only held from when the peer binds a session */
-	dts->born = unproven ? lws_now_usecs() : 0;
+	dts->born = unproven ? dht_now(ctx) : 0;
 	dts->stranger = !!unproven;
 	memcpy(&dts->sa, dest, salen);
 
@@ -1630,7 +1630,7 @@ lws_dht_create(const lws_dht_info_t *info)
 		ctx->have_v = 1;
 	}
 
-	ctx->now			= (time_t)lws_now_secs();
+	ctx->now			= dht_now_wall(ctx);
 
 #if defined(LWS_WITH_DHT_BACKEND)
 	ctx->mybucket_grow_time		= ctx->now;

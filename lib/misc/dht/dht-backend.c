@@ -138,7 +138,7 @@ lws_dht_periodic_cb(lws_sorted_usec_list_t *sul)
 	time_t tosleep = 10;
 	uint32_t r;
 
-	ctx->now = (time_t)lws_now_secs();
+	ctx->now = dht_now_wall(ctx);
 
 	if (ctx->now >= ctx->rotate_secrets_time)
 		rotate_secrets(ctx);
