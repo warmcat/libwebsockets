@@ -524,6 +524,25 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
  - Non-pipelining h1 clients default to keeping the connection warm for 5s
    even after sending `connection: close`.
 
+ - **`lws_tokenize()` tokens live in the tokenizer's own `collect[]`**
+   (255 bytes): `ts.token` is only good until the next call, so copy a
+   value out rather than keep the pointer, and a longer token is
+   `LWS_TOKZE_TOO_LONG` unless `LWS_TOKENIZE_F_CHUNK` is set and the
+   `_CHUNK` pieces are joined (the server digest auth parser kept
+   pointers and every parameter read as the last one).
+ - **The lws http client reports a Digest 401 it has no credentials for
+   as `CLIENT_CONNECTION_ERROR`** ("HS: digest auth wanted but no
+   credentials"), never as a 401 to the user callback.  The response
+   headers are still readable there (`WSI_TOKEN_HTTP` / `:status`,
+   `WWW-Authenticate`), which is how api-test-http-digest-auth sees the
+   challenge.  A Basic 401 arrives as a normal response.
+ - **`lws_add_http_header_content_length()` adds no `Connection:`
+   header**: an h1 response built with it says nothing when the server
+   goes on to close because the client asked `Connection: close`.  The
+   lws client's digest auth retry reuses the connection unless the 401
+   says `close` (a non-pipelined lws client always asks for close), so
+   the auth 401 adds the header itself.
+
 ## Writeable and POLLOUT
 
  - WRITEABLE can arrive unrequested (h3 stream writes re-arm the writer;

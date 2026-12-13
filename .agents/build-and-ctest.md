@@ -610,6 +610,13 @@
    compression with large bodies: the compressor drain under h3 credit
    pressure (G-233) only showed with a 3MB body, not 1MB or less.
 
+ - **A new `lws_get_random()` draw during `lws_create_context()` fails
+   api-test-sansio** in fault injection builds: its recorded QUIC
+   transcripts (`quic-h3-get-*`) depend on how much of the seeded stream
+   context creation consumed.  Make such a secret when it is first
+   needed instead (the digest auth nonce key is made when a vhost asking
+   for digest auth is checked).
+
 ## Debug logging in ctest
 
 The default log spew handling keeps only the last 10 lines, so at
