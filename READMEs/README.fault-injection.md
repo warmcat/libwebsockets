@@ -310,6 +310,7 @@ thing by giving, eg, `"myfault(10%),myfault_delay(123..456)"`
 |vhost|`vh`|`vh_create_oom`|Fail vh creation on vh object alloc OOM|
 |vhost|`vh`|`vh_create_oom`|Fail vh creation on vh object alloc OOM|
 |vhost|`vh`|`vh_create_pcols_oom`|Fail vh creation at protocols alloc OOM|
+|vhost|`vh`|`digest_nonce_old`|Not a failure: the nonces the vhost's digest auth challenges carry are issued as from ten minutes ago, so they are already too old to be answered with (LWS_WITH_HTTP_DIGEST_AUTH)|
 |vhost|`vh`|`vh_create_access_log_open_fail`|Fail vh creation due to unable to open access log (LWS_WITH_ACCESS_LOG)|
 |vhost|`vh`|`vh_create_ssl_srv`|Fail server ssl_ctx init|
 |vhost|`vh`|`vh_create_ssl_cli`|Fail client ssl_ctx init|

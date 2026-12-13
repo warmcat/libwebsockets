@@ -206,6 +206,8 @@ static const char * const paths_vhosts[] = {
 	"vhosts[].mux-reset-limit",
 	"vhosts[].mux-reset-window-secs",
 	"vhosts[].http-response-stall-secs",
+	"vhosts[].mounts[].digest-auth",
+	"vhosts[].mounts[].auth-realm",
 };
 
 enum lejp_vhost_paths {
@@ -316,6 +318,8 @@ enum lejp_vhost_paths {
 	LEJPVP_MUX_RESET_LIMIT,
 	LEJPVP_MUX_RESET_WINDOW_SECS,
 	LEJPVP_HTTP_RESPONSE_STALL_SECS,
+	LEJPVP_MOUNT_DIGEST_AUTH,
+	LEJPVP_MOUNT_AUTH_REALM,
 };
 
 #define MAX_PLUGIN_DIRS 10
@@ -1243,7 +1247,9 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 		a->m.def = a->p;
 		break;
 	case LEJPVP_DEFAULT_AUTH_MASK:
-		a->m.auth_mask = (unsigned int)atoi(ctx->buf);
+		/* whichever order they come in, "digest-auth" keeps its mode */
+		a->m.auth_mask = (a->m.auth_mask & AUTH_MODE_MASK) |
+				 (unsigned int)atoi(ctx->buf);
 		return 0;
 	case LEJPVP_MOUNT_CACHE_MAX_AGE:
 		a->m.cache_max_age = atoi(ctx->buf);
@@ -1271,8 +1277,33 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 		return 0;
 	case LEJPVP_MOUNT_BASIC_AUTH:
 #if defined(LWS_WITH_HTTP_BASIC_AUTH)
+		/* a long value comes here once for each chunk of it */
+		if (a->m.basic_auth_login_file &&
+		    a->m.basic_auth_login_file != a->p) {
+			lwsl_err("mount has more than one of basic-auth / "
+				 "digest-auth\n");
+			return 1;
+		}
 		a->m.basic_auth_login_file = a->p;
 #endif
+		break;
+	case LEJPVP_MOUNT_DIGEST_AUTH:
+		/*
+		 * The htdigest file.  Without the build options for it, the
+		 * vhost is refused for its mode (lws_http_mounts_check()).
+		 * A long value comes here once for each chunk of it.
+		 */
+		if (a->m.basic_auth_login_file &&
+		    a->m.basic_auth_login_file != a->p) {
+			lwsl_err("mount has more than one of basic-auth / "
+				 "digest-auth\n");
+			return 1;
+		}
+		a->m.basic_auth_login_file = a->p;
+		a->m.auth_mask |= LWSAUTHM_DIGEST_AUTH;
+		break;
+	case LEJPVP_MOUNT_AUTH_REALM:
+		a->m.basic_auth_realm = a->p;
 		break;
 	case LEJPVP_CGI_TIMEOUT:
 		a->m.cgi_timeout = atoi(ctx->buf);

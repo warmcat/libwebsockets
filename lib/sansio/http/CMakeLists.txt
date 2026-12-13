@@ -44,6 +44,10 @@ if (NOT LWS_WITHOUT_SERVER)
 		list(APPEND SOURCES
 			sansio/http/server/interceptor.c)
 	endif()
+	if (LWS_WITH_HTTP_BASIC_AUTH AND LWS_WITH_HTTP_DIGEST_AUTH)
+		list(APPEND SOURCES
+			sansio/http/server/digest-auth.c)
+	endif()
 endif()
 
 if (LWS_WITH_CACHE_NSCOOKIEJAR AND LWS_WITH_CLIENT)

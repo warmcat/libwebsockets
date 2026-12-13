@@ -13,13 +13,14 @@
  * "./mount-origin" of the directory it was started in.
  *
  * The /secret mount is protected by Digest Auth using the file
- * ./da-passwords (htdigest format: username:realm:HA1hex per line).
+ * ./da-passwords (htdigest format: user:realm:HA1 per line, see README.md).
  *
  * You can create or manage the password file with the htdigest tool:
  *
  *   htdigest -c ./da-passwords lwsws user
  *
- * The supplied ./da-passwords has credentials user:password for realm lwsws.
+ * The supplied ./da-passwords has the user "user" with the password
+ * "password", for the realm "lwsws".
  */
 
 #include <libwebsockets.h>

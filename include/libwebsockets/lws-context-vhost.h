@@ -2159,7 +2159,12 @@ enum lws_mount_protocols {
 enum lws_authentication_mode {
 	LWSAUTHM_DEFAULT = 0, /**< default authenticate only if basic_auth_login_file is provided */
 	LWSAUTHM_BASIC_AUTH_CALLBACK = 1 << 28, /**< Basic auth with a custom verifier */
-	LWSAUTHM_DIGEST_AUTH = 2 << 28  /**< Digest auth via htdigest-format file (requires LWS_WITH_HTTP_DIGEST_AUTH) */
+	LWSAUTHM_DIGEST_AUTH = 2 << 28
+	/**< Digest auth (RFC 7616) against the htdigest format file named in
+	 * basic_auth_login_file: lines of user:realm:HA1, HA1 being the hex
+	 * MD5 or SHA-256 of "user:realm:password".  Needs both
+	 * LWS_WITH_HTTP_BASIC_AUTH and LWS_WITH_HTTP_DIGEST_AUTH, otherwise
+	 * the vhost is refused. */
 };
 
 /** The authentication mode is stored in the top 4 bits of lws_http_mount.auth_mask */
@@ -2215,13 +2220,9 @@ struct lws_http_mount {
 	unsigned char mountpoint_len; /**< length of mountpoint string */
 
 	const char *basic_auth_login_file;
-	/**<NULL, or filepath to use to check basic auth logins against. (requires LWSAUTHM_DEFAULT) */
-
-	const char *basic_auth_realm;
-	/**< NULL (defaults to "lwsws"), or realm string sent in the WWW-Authenticate challenge
-	 * for both Basic and Digest auth. For Digest auth (LWSAUTHM_DIGEST_AUTH), this must
-	 * match the realm stored in the htdigest file.
-	 */
+	/**<NULL, or filepath to check logins against: user:password lines for
+	 * basic auth (LWSAUTHM_DEFAULT), or the htdigest file for digest auth
+	 * (LWSAUTHM_DIGEST_AUTH) */
 
 	const char *cgi_chroot_path;
 	/**< NULL, or chroot patch for child cgi process */
@@ -2255,6 +2256,12 @@ struct lws_http_mount {
 
 	uint64_t max_http_body_size;
 	/**< 0 for default (100MB), or the desired max HTTP body size */
+
+	const char *basic_auth_realm;
+	/**< NULL for "lwsws", or the realm the mount's Basic or Digest
+	 * challenge names, up to 64 printable characters other than " and \.
+	 * For digest auth it selects the htdigest file's lines, so it must be
+	 * the realm they were made with, and can't have a colon. */
 
 	/* Add new things just above here ---^
 	 * This is part of the ABI, don't needlessly break compatibility

@@ -1211,6 +1211,14 @@ struct lws_context {
 #if defined(LWS_ROLE_QUIC)
 	uint8_t quic_retry_secret[16];
 #endif
+#if defined(LWS_WITH_SERVER) && defined(LWS_WITH_HTTP_BASIC_AUTH) && \
+    defined(LWS_WITH_HTTP_DIGEST_AUTH)
+	uint8_t digest_nonce_key[32];
+	/**< keys the mac in the nonces server digest auth issues, so it
+	 * knows its own without keeping them: see digest-auth.c.  Made when
+	 * the first vhost asking for digest auth is checked. */
+	uint8_t digest_nonce_key_set;
+#endif
 };
 
 #if defined(LWS_WITH_NETWORK)

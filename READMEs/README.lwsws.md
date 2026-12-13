@@ -715,6 +715,54 @@ http request to the mount would be.
 Without `LWS_WITH_HTTP_BASIC_AUTH`, a vhost with a mount that has `basic-auth`,
 or a protocol with a "basic-auth" pvo, is refused rather than served without it.
 
+The realm the challenge names is "lwsws", or what the mount's `auth-realm` says:
+up to 64 printable characters other than `"` and `\`.
+
+A mount can ask for HTTP Digest Auth (RFC 7616) instead, with `digest-auth`
+naming an htdigest file in place of `basic-auth`; a mount has one or the other.
+
+```
+{
+        "mountpoint": "/digest-auth",
+        "origin": "file://_lws_ddir_/libwebsockets-test-server/private",
+        "digest-auth": "/var/www/htdigest-private",
+        "auth-realm": "private"
+}
+```
+
+The file has a line for each user, as apache's `htdigest` writes them
+
+```
+testuser:private:9a53a2d9e2bbad12e9a17fd77e87e04f
+```
+
+The last field is HA1, the hex MD5 of `user:realm:password`, or its SHA-256 for
+clients that can do better than MD5, eg
+
+```
+$ printf '%s' 'testuser:private:testpass' | sha256sum
+```
+
+A user may have a line of each kind.  lws offers the algorithms the file has
+lines for in the mount's realm, preferring SHA-256, so every user of a realm
+should have the same kinds of line: a user with only an MD5 line can't log in
+with a client that picked SHA-256.  The realm is part of what is hashed, so
+`auth-realm` (or the default, "lwsws") must be the realm the lines were made
+with, and for digest auth it can't have a colon in it.
+
+The password itself is not in the file and never crosses the network, but HA1
+is all a client needs to log in, so the file needs the same care as the basic
+auth one.  Nothing is kept per client: a nonce is good for 5 minutes on any
+connection, after which the client is given a fresh one and answers it without
+asking the user again.  Within those 5 minutes somebody who saw a request can
+send the same request again, so like basic auth, it wants https.  Only
+`qop=auth` is spoken, and the client must name the request's own uri.
+
+Everything said about basic auth above applies: `lws_http_basic_auth_user(wsi)`
+gives the user, ws upgrades to the mount are gated, and without both
+`LWS_WITH_HTTP_BASIC_AUTH` and `LWS_WITH_HTTP_DIGEST_AUTH` a vhost that asks for
+digest auth is refused.
+
 8) You can also control the exact path matching and redirect behavior per-mount.
 
 ```json
@@ -735,6 +783,8 @@ a particular vhost by requiring the http part can authenticate using Basic
 Auth before the ws upgrade, this is also possible.  In this case, the
 "basic-auth": and filepath to the credentials file is passed as a pvo in the
 "ws-protocols" section of the vhost definition.
+"digest-auth": with the htdigest file's path does the same for Digest Auth,
+and "auth-realm": gives either its realm.
 
 A ws protocol that a gated mount (one with interceptors, basic auth or access
 rights) is served with is only bound by an upgrade whose path meets gates of its

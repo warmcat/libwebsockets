@@ -306,74 +306,33 @@ lws_process_ws_upgrade2(struct lws *wsi)
 	char ss_upgrade = 0;
 #endif
 #if defined(LWS_WITH_HTTP_BASIC_AUTH)
-	const struct lws_protocol_vhost_options *pvos = NULL;
-	const char *ws_prot_basic_auth = NULL;
-
+	struct lws_http_auth auth;
 
 	/*
-	 * Allow basic auth a look-in now we bound the wsi to the protocol.
+	 * Allow auth a look-in now we bound the wsi to the protocol.
 	 *
-	 * For vhost ws basic auth, it is "basic-auth": "path" as usual but
-	 * applied to the protocol's entry in the vhost's "ws-protocols":
-	 * section, as a pvo.
+	 * For vhost ws auth, it is "basic-auth": "path", or "digest-auth":
+	 * "path" with its optional "auth-realm", as usual but applied to the
+	 * protocol's entry in the vhost's "ws-protocols": section, as a pvo.
 	 */
 
-	pvos = lws_vhost_protocol_options(wsi->a.vhost, wsi->a.protocol->name);
-	if (pvos && pvos->options &&
-	    !lws_pvo_get_str((void *)pvos->options, "basic-auth",
-			     &ws_prot_basic_auth)) {
-		lwsl_info("%s: ws upgrade requires basic auth\n", __func__);
-		switch (lws_check_basic_auth(wsi, ws_prot_basic_auth,
-					     LWSAUTHM_DEFAULT, NULL
-					     /* no callback based auth here */)) {
+	if (lws_http_auth_from_pvos(wsi->a.vhost, wsi->a.protocol->name,
+				    &auth)) {
+		lwsl_info("%s: ws upgrade requires auth\n", __func__);
+		switch (lws_http_auth_check(wsi, &auth)) {
 		case LCBA_CONTINUE:
 		case LCBA_AUTH_RETRY_KEEPALIVE:
 			break;
 		case LCBA_FAILED_AUTH:
-			return lws_unauthorised_basic_auth(wsi);
+			return lws_http_auth_challenge(wsi, &auth);
 		case LCBA_END_TRANSACTION:
 			lws_return_http_status(wsi, HTTP_STATUS_FORBIDDEN, NULL);
 			return lws_http_transaction_completed(wsi);
 		}
 	}
 
-	/* the upgrade has met every basic auth check it is going to */
+	/* the upgrade has met every auth check it is going to */
 	lws_http_basic_auth_rewrite(wsi);
-#endif
-#if defined(LWS_WITH_HTTP_DIGEST_AUTH)
-	{
-		const struct lws_protocol_vhost_options *dpvos =
-			lws_vhost_protocol_options(wsi->a.vhost,
-						   wsi->a.protocol->name);
-		const char *ws_prot_digest_auth = NULL;
-		const char *ws_prot_digest_realm = NULL;
-
-		if (dpvos && dpvos->options &&
-		    lws_pvo_search(dpvos->options, "digest-auth")) {
-			const struct lws_protocol_vhost_options *pvo_realm;
-
-			ws_prot_digest_auth = lws_pvo_search(dpvos->options,
-						     "digest-auth")->value;
-			pvo_realm = lws_pvo_search(dpvos->options,
-						   "digest-auth-realm");
-			if (pvo_realm)
-				ws_prot_digest_realm = pvo_realm->value;
-			switch (lws_check_digest_auth(wsi, ws_prot_digest_auth,
-						      ws_prot_digest_realm)) {
-			case LCBA_CONTINUE:
-			case LCBA_AUTH_RETRY_KEEPALIVE:
-				break;
-			case LCBA_FAILED_AUTH:
-				return lws_unauthorised_digest_auth(wsi,
-						ws_prot_digest_realm);
-			case LCBA_END_TRANSACTION:
-				lws_return_http_status(wsi,
-						HTTP_STATUS_FORBIDDEN, NULL);
-				return lws_http_transaction_completed(wsi);
-			}
-			lws_http_basic_auth_rewrite(wsi);
-		}
-	}
 #endif
 
 	/*

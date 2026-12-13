@@ -524,6 +524,11 @@ struct _lws_http_mode_related {
 	/**< the request asked for a 100 Continue before its body (the only
 	 * expectation lws_http_request_body_framing() lets through).
 	 * Snapshotted there, for the same reason as method_post. */
+	unsigned int digest_auth_stale:1;
+	/**< server: digest auth refused credentials that were right, for a
+	 * nonce that is not good any more.  The challenge that follows says
+	 * so (stale=true), and the client answers it without asking its user
+	 * again.  Decided by each digest auth check, used by its challenge. */
 	unsigned int content_length_explicitly_zero:1;
 	unsigned int content_length_given:1;
 	unsigned int cli_hdrs_release:1;
@@ -576,10 +581,6 @@ struct _lws_http_mode_related {
 	 * rearm. */
 
 	char *digest_auth_hdr;
-#if defined(LWS_WITH_HTTP_DIGEST_AUTH)
-	char *digest_auth_nonce;  /**< nonce sent in last Digest 401 challenge (server-side) */
-	uint32_t digest_auth_nc;  /**< last nc value seen on this connection */
-#endif
 	char *extra_onward_headers;
 
 	/*
@@ -657,9 +658,42 @@ enum lws_check_basic_auth_results {
 	LCBA_AUTH_RETRY_KEEPALIVE, /* digest auth computed, reuse existing TCP/TLS */
 };
 
+/*
+ * One requirement to authenticate, a mount's or a protocol's pvos': Basic or
+ * Digest as mode says.  realm NULL means LWS_HTTP_AUTH_REALM_DEFAULT.
+ */
+struct lws_http_auth {
+	const char			*login_file;
+	const char			*realm;
+	const struct lws_protocols	*verifier; /* LWSAUTHM_BASIC_AUTH_CALLBACK */
+	unsigned int			mode; /* LWSAUTHM_... */
+};
+
+#define LWS_HTTP_AUTH_REALM_DEFAULT	"lwsws"
+#define LWS_HTTP_AUTH_REALM_MAX		64
+
+#define lws_http_auth_realm(_a) \
+		((_a)->realm ? (_a)->realm : LWS_HTTP_AUTH_REALM_DEFAULT)
+
+/* the name of a method lws_http_get_uri_and_method() returned, or NULL */
+const char *
+lws_http_method_name(int meth);
+
+/*
+ * Does the request meet the requirement?  LCBA_FAILED_AUTH is answered with
+ * lws_http_auth_challenge(), LCBA_END_TRANSACTION with a 403.
+ */
 enum lws_check_basic_auth_results
-lws_check_basic_auth(struct lws *wsi, const char *basic_auth_login_file,
-		     unsigned int auth_mode, const struct lws_protocols *verifier);
+lws_http_auth_check(struct lws *wsi, const struct lws_http_auth *a);
+
+/*
+ * The requirement the pvos of the vhost's protocol `name` make of an upgrade
+ * to it: "basic-auth" or "digest-auth" naming the login file, and "auth-realm".
+ * Returns 0 if they make none, leaving *a alone.
+ */
+int
+lws_http_auth_from_pvos(struct lws_vhost *vh, const char *name,
+			struct lws_http_auth *a);
 
 const struct lws_protocols *
 lws_http_mount_app_protocol(struct lws_vhost *vh,
@@ -668,15 +702,25 @@ lws_http_mount_app_protocol(struct lws_vhost *vh,
 void
 lws_http_basic_auth_rewrite(struct lws *wsi);
 
+/* answers 401, with the WWW-Authenticate challenge for the requirement */
 int
-lws_unauthorised_basic_auth(struct lws *wsi);
+lws_http_auth_challenge(struct lws *wsi, const struct lws_http_auth *a);
 
 #if defined(LWS_WITH_HTTP_DIGEST_AUTH)
+/*
+ * digest-auth.c: the Digest (RFC 7616) side of the two above.  A vhost that
+ * asks for digest auth is only usable if lws_http_digest_auth_init() returned
+ * 0 for its context.
+ */
+int
+lws_http_digest_auth_init(struct lws_context *cx);
+
 enum lws_check_basic_auth_results
-lws_check_digest_auth(struct lws *wsi, const char *htdigest_file, const char *realm);
+lws_http_digest_auth_check(struct lws *wsi, const struct lws_http_auth *a);
 
 int
-lws_unauthorised_digest_auth(struct lws *wsi, const char *realm);
+lws_http_digest_auth_challenge(struct lws *wsi, const struct lws_http_auth *a,
+			       unsigned char **p, unsigned char *end);
 #endif
 
 /*

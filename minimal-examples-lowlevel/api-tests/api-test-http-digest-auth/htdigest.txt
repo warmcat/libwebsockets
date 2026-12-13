@@ -1,0 +1,7 @@
+test-user:test realm:f7c6cc269993378215844a447aa75712
+test-user:other realm:653e17e3e4c753e941480dc788f7de5b
+test-user:other realm:261d6986d6a6c52c8a4e65ec552ec3ea25d33943c371857aeea505740b1870b6
+not a line of the file's kind
+nobody:test realm:not-hex-at-all-not-hex-at-all-zz
+test-user:test realm:700048A99ED1DD53A01A9D5C0526D8D31C401A8208F85BCEC00816D2B6D1F246
+test-user:md5only:40e740b188f275c71136a383632f9370

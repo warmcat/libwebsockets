@@ -4158,22 +4158,22 @@ lws_h3_wt_refuse(struct lws *wsi, unsigned int status, const char *why)
  * answered
  */
 static int
-lws_h3_wt_basic_auth(struct lws *wsi, const char *login_file,
-		     unsigned int auth_mode, lws_handling_result_t *r)
+lws_h3_wt_auth(struct lws *wsi, const struct lws_http_auth *a,
+	       lws_handling_result_t *r)
 {
-	switch (lws_check_basic_auth(wsi, login_file, auth_mode, NULL)) {
+	switch (lws_http_auth_check(wsi, a)) {
 	case LCBA_CONTINUE:
 	case LCBA_AUTH_RETRY_KEEPALIVE:
 		return 0;
 	case LCBA_FAILED_AUTH:
-		*r = lws_unauthorised_basic_auth(wsi) ? LWS_UPG_RET_BAIL :
-							LWS_UPG_RET_DONE;
+		*r = lws_http_auth_challenge(wsi, a) ? LWS_UPG_RET_BAIL :
+						      LWS_UPG_RET_DONE;
 		return 1;
 	case LCBA_END_TRANSACTION:
 		break;
 	}
 
-	*r = lws_h3_wt_refuse(wsi, HTTP_STATUS_FORBIDDEN, "basic auth");
+	*r = lws_h3_wt_refuse(wsi, HTTP_STATUS_FORBIDDEN, "auth");
 
 	return 1;
 }
@@ -4224,8 +4224,7 @@ rops_check_upgrades_h3(struct lws *wsi)
 		const struct lws_http_mount *hit = NULL, *gate = NULL;
 		const struct lws_protocols *prot = NULL;
 #if defined(LWS_WITH_HTTP_BASIC_AUTH)
-		const struct lws_protocol_vhost_options *pvos;
-		const char *prot_basic_auth;
+		struct lws_http_auth auth;
 		lws_handling_result_t r;
 #endif
 		char *uri_ptr;
@@ -4343,18 +4342,15 @@ rops_check_upgrades_h3(struct lws *wsi)
 
 #if defined(LWS_WITH_HTTP_BASIC_AUTH)
 		/*
-		 * The protocol's own "basic-auth" pvo, as for a ws upgrade to
-		 * it, before it is bound, so a refused peer never reaches it
+		 * The protocol's own "basic-auth" or "digest-auth" pvo, as for
+		 * a ws upgrade to it, before it is bound, so a refused peer
+		 * never reaches it
 		 */
-		pvos = lws_vhost_protocol_options(vh, prot->name);
-		if (pvos && pvos->options &&
-		    !lws_pvo_get_str((void *)pvos->options, "basic-auth",
-				     &prot_basic_auth) &&
-		    lws_h3_wt_basic_auth(wsi, prot_basic_auth,
-					 LWSAUTHM_DEFAULT, &r))
+		if (lws_http_auth_from_pvos(vh, prot->name, &auth) &&
+		    lws_h3_wt_auth(wsi, &auth, &r))
 			return (int)r;
 
-		/* the CONNECT has met every basic auth check it is going to */
+		/* the CONNECT has met every auth check it is going to */
 		lws_http_basic_auth_rewrite(wsi);
 #endif
 
