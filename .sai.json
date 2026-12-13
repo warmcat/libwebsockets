@@ -447,6 +447,28 @@
 			"platforms":	"none, linux-fedora44/x86_64-amd/gcc"
 		},
 
+		# The debug oracles, on the asan builder: all three abort the
+		# process when what they check goes wrong, so a failure here is
+		# the oracle speaking, and none of them are in any other config.
+		#
+		# The zombie sul check (LWS_WITH_SUL_DEBUGGING) asks, when a wsi
+		# is closed, whether any sul still scheduled lies inside the user
+		# space it is about to free: one left there fires at freed memory.
+		# With ASan, a zombie the check misses is still caught when it
+		# fires, and ASan's regions put objects gigabytes apart, which
+		# exercises the check's pointer distance at full width.
+		#
+		# LWS_WITH_STATE_CHECK aborts on a wsi role / state edge the
+		# tables in lib/sansio/wsi-state.c do not list, and
+		# LWS_WITH_SERVBUF_CHECK on two owners of one range of
+		# pt->serv_buf, or on a claim still held when a service pass
+		# starts.
+
+		"debug-oracles": {
+			"cmake":	"-DLWS_WITH_ASAN=1 -DCMAKE_BUILD_TYPE=DEBUG -DLWS_WITH_MINIMAL_EXAMPLES=1 -DLWS_WITH_SUL_DEBUGGING=1 -DLWS_WITH_STATE_CHECK=1 -DLWS_WITH_SERVBUF_CHECK=1",
+			"platforms":	"none, linux-fedora44/x86_64-amd/gcc"
+		},
+
 		# the sans-IO split's guards (READMEs/README.sans-io-split.md):
 		# every build compiles the sansIO sources blind to IO, so a call
 		# into IO past the interface fails it; here the sansIO half is
