@@ -1018,6 +1018,7 @@ static const char *digest_toks[] = {
 	"nc",		// 1 <<  9
 	"cnonce",	// 1 << 10
 	"domain",	// 1 << 11
+	"stale",	// 1 << 12
 };
 
 #define PEND_NAME_EQ -1
@@ -1025,77 +1026,68 @@ static const char *digest_toks[] = {
 /* the value of a parameter we don't know, which RFC 7235 2.1 says to ignore */
 #define PEND_IGNORE -3
 
-/*
- * Is the server's challenge one we can answer with digest auth?  Only if it
- * leads with the Digest scheme, which is also all lws_http_digest_auth()
- * takes.  Any other one, like Basic, is the user code's to see as the 401
- * it is.
- */
-static int
-lws_http_challenge_is_digest(struct lws *wsi)
-{
-	const char *wa = lws_hdr_simple_ptr(wsi, WSI_TOKEN_HTTP_WWW_AUTHENTICATE);
+/* what we take from a Digest challenge to answer it */
 
-	return wa && !strncasecmp(wa, "Digest", 6) &&
-	       (!wa[6] || wa[6] == ' ' || wa[6] == '\t');
+struct lws_digest_challenge {
+	char			realm[64];
+	uint8_t			nonce[256];
+	uint8_t			qop[32];
+	char			opaque[128];
+	char			algo[16];
+	enum lws_genhash_types	hash_type;
+	int			have;	/* b1 << index in digest_toks[] */
+	char			stale;	/* our last nonce was the only problem */
+};
+
+/*
+ * Does the challenge lead with the Digest scheme?  A repeated h1 header's
+ * value still has the whitespace that followed its colon.
+ */
+
+static int
+lws_http_challenge_leads_digest(const char *wa, size_t len)
+{
+	while (len && (*wa == ' ' || *wa == '\t')) {
+		wa++;
+		len--;
+	}
+
+	return len >= 6 && !strncasecmp(wa, "Digest", 6) &&
+	       (len == 6 || wa[6] == ' ' || wa[6] == '\t');
 }
 
-enum lws_check_basic_auth_results
-lws_http_digest_auth(struct lws* wsi)
+/*
+ * Take one challenge, NUL-terminated at chal, into c.  Returns 0 if it is a
+ * Digest challenge we can answer: well-formed, with a realm and a nonce, an
+ * algorithm we do and, if it lists qops, "auth" among them.
+ */
+static int
+lws_http_digest_challenge_parse(struct lws *wsi, char *chal,
+				struct lws_digest_challenge *c)
 {
-	uint8_t nonce[256], response[LWS_GENHASH_LARGEST * 2 + 1], qop[32];
-	char opaque[128];
-	int seen = 0, have = 0, n, pend = -1;
-	char *tmp_digest = NULL;
-	size_t l = 0;
+	uint8_t response[LWS_GENHASH_LARGEST * 2 + 1];
+	int seen = 0, n, pend = -1;
 	struct lws_tokenize ts;
 	char resp_username[32];
 	lws_tokenize_elem e;
-	char realm[64];
-	char b64[512];
-	int m, ml;
-	char algo[16];
-	enum lws_genhash_types hash_type = LWS_GENHASH_TYPE_MD5;
 
-	qop[0] = '\0';
-	opaque[0] = '\0';
-	lws_strncpy(algo, "MD5", sizeof(algo));
-
-	/* Did he send auth? */
-	ml = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_WWW_AUTHENTICATE);
-	if (!ml)
-		return LCBA_FAILED_AUTH;
-
-	/*
-	 * A server may offer several challenges, each in a header of its own,
-	 * the one it prefers first (RFC 7616 3.7): eg, the same realm and
-	 * nonce for SHA-256 and then for MD5.  We answer the first, which
-	 * lws_http_challenge_is_digest() already found to be a Digest one,
-	 * and take nothing from the others.  A header carrying several
-	 * challenges itself is still refused below.
-	 */
-
-	m = lws_hdr_copy_fragment(wsi, b64, sizeof(b64),
-				  WSI_TOKEN_HTTP_WWW_AUTHENTICATE, 0);
-	if (m < 7) {
-		lwsl_wsi_err(wsi, "HTTP auth length bad\n");
-		return LCBA_END_TRANSACTION;
-	}
+	memset(c, 0, sizeof(*c));
+	c->hash_type = LWS_GENHASH_TYPE_MD5;
+	lws_strncpy(c->algo, "MD5", sizeof(c->algo));
 
 	/*
 	 * We are expecting AUTHORIZATION to have something like this
 	 *
-	 * Authorization: Digest
-	 *   username="Mufasa",
+	 * WWW-Authenticate: Digest
 	 *   realm="testrealm@host.com",
+	 *   qop="auth",
+	 *   algorithm=SHA-256,
 	 *   nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093",
-	 *   uri="/dir/index.html",
-	 *   response="e966c932a9242554e42c8ee200cec7f6",
 	 *   opaque="5ccc069c403ebaf9f0171e9517f40e41"
 	 *
-	 * but the order, whitespace etc is quite open.  uri is optional
+	 * but the order, whitespace etc is quite open
 	 */
-	lws_tokenize_init(&ts,b64, LWS_TOKENIZE_F_MINUS_NONTERM |
+	lws_tokenize_init(&ts,chal, LWS_TOKENIZE_F_MINUS_NONTERM |
 				   LWS_TOKENIZE_F_NO_INTEGERS |
 				   LWS_TOKENIZE_F_RFC7230_DELIMS);
 
@@ -1112,7 +1104,7 @@ lws_http_digest_auth(struct lws* wsi)
 				break;
 			}
 			if (seen) /* we must be first and one time */
-				return LCBA_END_TRANSACTION;
+				return 1;
 
 			seen |= 1 << 15;
 			pend = PEND_NAME_EQ;
@@ -1121,7 +1113,7 @@ lws_http_digest_auth(struct lws* wsi)
 		case LWS_TOKZE_TOKEN_NAME_EQUALS:
 			if ((seen & (1 << 15)) == (1 << 15) || pend != -1)
 				/* no auth type token or disordered */
-				return LCBA_END_TRANSACTION;
+				return 1;
 
 			/* the whole name, not just a prefix of one */
 			for (n = 0; n < (int)LWS_ARRAY_SIZE(digest_toks); n++)
@@ -1143,7 +1135,7 @@ lws_http_digest_auth(struct lws* wsi)
 
 			if (seen & (1 << n) || (seen & (1 << 15)) == (1 << 15))
 				/* dup or no auth type token */
-				return LCBA_END_TRANSACTION;
+				return 1;
 
 			seen |= 1 << n;
 			pend = n;
@@ -1156,40 +1148,40 @@ str_val:
 				break;
 			}
 			if (pend < 0)
-				return LCBA_END_TRANSACTION;
+				return 1;
 
 			switch (pend) {
 			case 1: /* username */
 				if (ts.token_len >= (int)sizeof(resp_username))
-					return LCBA_END_TRANSACTION;
+					return 1;
 
 				strncpy(resp_username, ts.token, ts.token_len);
 				break;
 			case 2: /* realm */
-				if (ts.token_len >= (int)sizeof(realm))
-					return LCBA_END_TRANSACTION;
+				if (ts.token_len >= (int)sizeof(c->realm))
+					return 1;
 
-				strncpy(realm, ts.token, ts.token_len);
-				realm[ts.token_len] = 0;
+				strncpy(c->realm, ts.token, ts.token_len);
+				c->realm[ts.token_len] = 0;
 				break;
 			case 3: /* nonce */
-				if (ts.token_len >= (int)sizeof(nonce))
-					return LCBA_END_TRANSACTION;
+				if (ts.token_len >= (int)sizeof(c->nonce))
+					return 1;
 
-				strncpy((char *)nonce, ts.token, ts.token_len);
-				nonce[ts.token_len] = 0;
+				strncpy((char *)c->nonce, ts.token, ts.token_len);
+				c->nonce[ts.token_len] = 0;
 				break;
 			case 4: /* uri */
 				break;
 			case 5: /* response */
 				if (ts.token_len !=
-					lws_genhash_size(hash_type) * 2)
-					return LCBA_END_TRANSACTION;
+					lws_genhash_size(c->hash_type) * 2)
+					return 1;
 
 				if (lws_hex_len_to_byte_array(ts.token, ts.token_len,
 							  response,
 							  sizeof(response)) < 0)
-					return LCBA_END_TRANSACTION;
+					return 1;
 				break;
 			case 6: /* opaque */
 				/*
@@ -1197,28 +1189,28 @@ str_val:
 				 * in a quoted-string of our own: only what
 				 * needs no escaping there
 				 */
-				if (ts.token_len >= (int)sizeof(opaque))
-					return LCBA_END_TRANSACTION;
+				if (ts.token_len >= (int)sizeof(c->opaque))
+					return 1;
 				for (n = 0; n < (int)ts.token_len; n++)
 					if ((uint8_t)ts.token[n] < 0x20 ||
 					    ts.token[n] == '"' ||
 					    ts.token[n] == '\\' ||
 					    ts.token[n] == 0x7f)
-						return LCBA_END_TRANSACTION;
-				memcpy(opaque, ts.token, ts.token_len);
-				opaque[ts.token_len] = '\0';
+						return 1;
+				memcpy(c->opaque, ts.token, ts.token_len);
+				c->opaque[ts.token_len] = '\0';
 				break;
 			case 7: /* qop */
-				if (ts.token_len >= (int)sizeof(qop))
-					return LCBA_END_TRANSACTION;
+				if (ts.token_len >= (int)sizeof(c->qop))
+					return 1;
 
-				strncpy((char *)qop, ts.token, ts.token_len);
-				qop[ts.token_len] = '\0';
+				strncpy((char *)c->qop, ts.token, ts.token_len);
+				c->qop[ts.token_len] = '\0';
 				{
-					char *p = (char *)qop;
+					char *p = (char *)c->qop;
 					while (p) {
 						if (!strncmp(p, "auth", 4) && (p[4] == '\0' || p[4] == ',' || p[4] == ' ')) {
-							strcpy((char *)qop, "auth");
+							strcpy((char *)c->qop, "auth");
 							break;
 						}
 						p = (char *)strchr(p, ',');
@@ -1228,37 +1220,43 @@ str_val:
 						}
 					}
 					if (!p)
-						return LCBA_END_TRANSACTION;
+						return 1;
 				}
 				break;
 			case 8: /* algorithm */
 				if (ts.token_len == 3 && !strncasecmp(ts.token, "MD5", 3)) {
-					hash_type = LWS_GENHASH_TYPE_MD5;
-					lws_strncpy(algo, "MD5", sizeof(algo));
+					c->hash_type = LWS_GENHASH_TYPE_MD5;
+					lws_strncpy(c->algo, "MD5", sizeof(c->algo));
 				} else if (ts.token_len == 7 && !strncasecmp(ts.token, "SHA-256", 7)) {
-					hash_type = LWS_GENHASH_TYPE_SHA256;
-					lws_strncpy(algo, "SHA-256", sizeof(algo));
+					c->hash_type = LWS_GENHASH_TYPE_SHA256;
+					lws_strncpy(c->algo, "SHA-256", sizeof(c->algo));
 				} else if (ts.token_len == 7 && !strncasecmp(ts.token, "SHA-384", 7)) {
-					hash_type = LWS_GENHASH_TYPE_SHA384;
-					lws_strncpy(algo, "SHA-384", sizeof(algo));
+					c->hash_type = LWS_GENHASH_TYPE_SHA384;
+					lws_strncpy(c->algo, "SHA-384", sizeof(c->algo));
 				} else if (ts.token_len == 7 && !strncasecmp(ts.token, "SHA-512", 7)) {
-					hash_type = LWS_GENHASH_TYPE_SHA512;
-					lws_strncpy(algo, "SHA-512", sizeof(algo));
+					c->hash_type = LWS_GENHASH_TYPE_SHA512;
+					lws_strncpy(c->algo, "SHA-512", sizeof(c->algo));
 				} else {
-					lwsl_wsi_err(wsi, "wrong alg %.*s\n", (int)ts.token_len, ts.token);
-					return LCBA_END_TRANSACTION;
+					/* eg, SHA-512-256, or a -sess one */
+					lwsl_wsi_info(wsi, "alg %.*s not done",
+						      (int)ts.token_len, ts.token);
+					return 1;
 				}
+				break;
+			case 12: /* stale */
+				c->stale = ts.token_len == 4 &&
+					   !strncasecmp(ts.token, "true", 4);
 				break;
 			}
 			/* only now has the parameter got a value */
-			have |= 1 << pend;
+			c->have |= 1 << pend;
 			pend = PEND_DELIM;
 			break;
 
 			case LWS_TOKZE_DELIMITER:
 				if (*ts.token == ',') {
 					if (pend != PEND_DELIM)
-						return LCBA_END_TRANSACTION;
+						return 1;
 
 					pend = PEND_NAME_EQ;
 					break;
@@ -1275,7 +1273,7 @@ str_val:
 
 			default:
 				lwsl_wsi_notice(wsi, "unexpected token %d\n", e);
-				return LCBA_END_TRANSACTION;
+				return 1;
 		}
 
 	} while (e > 0);
@@ -1287,16 +1285,58 @@ str_val:
 	 */
 
 	if (!(seen & 1) || pend >= 0 || pend == PEND_IGNORE ||
-	    (have & 0xc) != 0xc) {
-		lwsl_wsi_err(wsi,
-				"%s: Not all digest auth tokens found! "
-				"m: 0x%x\nServer sent: %s",
-				__func__, seen & 0x81ef, b64);
+	    (c->have & 0xc) != 0xc) {
+		lwsl_wsi_info(wsi, "Not all digest auth tokens found: 0x%x",
+			      (unsigned int)seen & 0x81ef);
 
-		return LCBA_END_TRANSACTION;
+		return 1;
 	}
 
-	lwsl_wsi_info(wsi, "HTTP digest auth realm %s nonce %s\n", realm, nonce);
+	return 0;
+}
+
+/*
+ * Take the challenge to answer from the response into c.  A server may offer
+ * several, each in a WWW-Authenticate of its own, the one it prefers first
+ * (RFC 7616 3.7): ours is the first Digest one we can answer, and nothing is
+ * taken from the rest.  One header carrying several challenges is not taken.
+ *
+ * Returns nonzero if there is none, eg, there is only a Basic one.
+ */
+static int
+lws_http_digest_challenge_pick(struct lws *wsi, struct lws_digest_challenge *c)
+{
+	char chal[512];
+	int n, m;
+
+	for (m = 0; ; m++) {
+		n = lws_hdr_copy_fragment(wsi, chal, sizeof(chal),
+					  WSI_TOKEN_HTTP_WWW_AUTHENTICATE, m);
+		if (n == -1)
+			return 1;
+
+		/* n < 0: this one is longer than we take */
+		if (n > 0 &&
+		    lws_http_challenge_leads_digest(chal, (size_t)n) &&
+		    !lws_http_digest_challenge_parse(wsi, chal, c))
+			return 0;
+	}
+}
+
+/*
+ * Answer the challenge: the request goes again with the credentials, on this
+ * connection (LCBA_AUTH_RETRY_KEEPALIVE) or by restarting the wsi
+ * (LCBA_CONTINUE, the caller's close then leaves it extant).
+ */
+static enum lws_check_basic_auth_results
+lws_http_digest_auth(struct lws *wsi, const struct lws_digest_challenge *ch)
+{
+	uint8_t response[LWS_GENHASH_LARGEST * 2 + 1];
+	char *tmp_digest = NULL;
+	size_t l = 0;
+	int n;
+
+	lwsl_wsi_info(wsi, "HTTP digest auth realm %s nonce %s\n", ch->realm, ch->nonce);
 
 	if (wsi->stash &&
 	    wsi->stash->cis[CIS_PATH]) {
@@ -1309,24 +1349,24 @@ str_val:
 		char nc[sizeof(int) * 2 + 1];
 		struct lws_genhash_ctx hc;
 		int ncount = 1, ssl;
-		const char *a, *p, *h;
+		const char *a, *p, *h, *meth = wsi->stash->cis[CIS_METHOD];
 		struct lws *nwsi;
 		char cnonce[256];
-		l = sizeof(a1) + sizeof(a2) + sizeof(nonce) +
+		l = sizeof(a1) + sizeof(a2) + sizeof(ch->nonce) +
 			(sizeof(ncount) *2) + sizeof(response) +
-			sizeof(cnonce) + sizeof(qop) + sizeof(opaque) +
+			sizeof(cnonce) + sizeof(ch->qop) + sizeof(ch->opaque) +
 			strlen(uri) +
 			strlen(username) + strlen(password) +
-			strlen(realm) + 111;
+			strlen(ch->realm) + 111;
 
 		tmp_digest = lws_malloc(l, __func__);
 		if (!tmp_digest)
 			return LCBA_FAILED_AUTH;
 
 		n = lws_snprintf(tmp_digest, l, "%s:%s:%s",
-				 username, realm, password);
+				 username, ch->realm, password);
 
-		if (lws_genhash_init(&hc, hash_type) ||
+		if (lws_genhash_init(&hc, ch->hash_type) ||
 				lws_genhash_update(&hc,
 						   tmp_digest,
 							(size_t)n) ||
@@ -1337,19 +1377,21 @@ str_val:
 		}
 
 		lws_hex_from_byte_array(digest,
-					lws_genhash_size(hash_type),
+					lws_genhash_size(ch->hash_type),
 					a1, sizeof(a1));
 
 		/*
-		 * In case of Websocket upgrade, method is NULL
-		 * we assume it is a GET
-		*/
+		 * A ws upgrade has no method of its own: it is a GET on h1,
+		 * and a CONNECT (RFC 8441, RFC 9220) on the h2 or h3 stream
+		 * the challenge came on, where the retry goes as well
+		 */
+		if (!meth)
+			meth = wsi->client_mux_substream && wsi->do_ws ?
+							"CONNECT" : "GET";
 
-		n = lws_snprintf(tmp_digest, l, "%s:%s",
-				   wsi->stash->cis[CIS_METHOD] ?
-				   wsi->stash->cis[CIS_METHOD] : "GET", uri);
+		n = lws_snprintf(tmp_digest, l, "%s:%s", meth, uri);
 
-		if (lws_genhash_init(&hc, hash_type) ||
+		if (lws_genhash_init(&hc, ch->hash_type) ||
 				     lws_genhash_update(&hc,
 						    tmp_digest,
 						    (size_t)n) ||
@@ -1360,14 +1402,14 @@ str_val:
 			goto bail;
 		}
 		lws_hex_from_byte_array(digest,
-					lws_genhash_size(hash_type),
+					lws_genhash_size(ch->hash_type),
 					a2, sizeof(a2));
 #if (_LWS_ENABLED_LOGS & LLL_DEBUG)
 		{
 			char lp[128];
 
 			lwsl_debug("A2: %s:%s = %s\n",
-				   wsi->stash->cis[CIS_METHOD],
+				   meth,
 				   lws_http_log_path(lp, sizeof(lp), uri), a2);
 		}
 #endif
@@ -1377,15 +1419,15 @@ str_val:
 		lws_hex_from_byte_array((const uint8_t *)&ncount,
 					sizeof(ncount), nc, sizeof(nc));
 
-		if (qop[0])
+		if (ch->qop[0])
 			n = lws_snprintf(tmp_digest, l, "%s:%s:%08x:%s:%s:%s", a1,
-					nonce, ncount, cnonce, qop, a2);
+					ch->nonce, ncount, cnonce, ch->qop, a2);
 		else
 			n = lws_snprintf(tmp_digest, l, "%s:%s:%s", a1,
-					nonce, a2);
+					ch->nonce, a2);
 
 
-		if (lws_genhash_init(&hc, hash_type) ||
+		if (lws_genhash_init(&hc, ch->hash_type) ||
 				lws_genhash_update(&hc, tmp_digest, (size_t)n) ||
 				lws_genhash_destroy(&hc, digest)) {
 			lws_genhash_destroy(&hc, NULL);
@@ -1394,31 +1436,31 @@ str_val:
 			goto bail;
 		}
 		lws_hex_from_byte_array(digest,
-					lws_genhash_size(hash_type),
+					lws_genhash_size(ch->hash_type),
 					(char *)response,
-					lws_genhash_size(hash_type) * 2 + 1);
+					lws_genhash_size(ch->hash_type) * 2 + 1);
 
-		if (qop[0]) {
+		if (ch->qop[0]) {
 			n = lws_snprintf(tmp_digest, l,
 					 "Digest username=\"%s\", realm=\"%s\", "
 					 "nonce=\"%s\", uri=\"%s\", qop=%s, nc=%08x, "
 					 "cnonce=\"%s\", response=\"%s\", "
 					 "algorithm=\"%s\"",
-					 username, realm, nonce, uri, qop, ncount,
-					 cnonce, response, algo);
+					 username, ch->realm, ch->nonce, uri, ch->qop, ncount,
+					 cnonce, response, ch->algo);
 		} else {
 			n = lws_snprintf(tmp_digest, l,
 					 "Digest username=\"%s\", realm=\"%s\", "
 					 "nonce=\"%s\", uri=\"%s\", "
 					 "response=\"%s\", "
 					 "algorithm=\"%s\"",
-					 username, realm, nonce, uri,
-					 response, algo);
+					 username, ch->realm, ch->nonce, uri,
+					 response, ch->algo);
 		}
 		/* the challenge's opaque, given back as it came (RFC 7616 3.4) */
-		if (n >= 0 && have & (1 << 6))
+		if (n >= 0 && ch->have & (1 << 6))
 			n += lws_snprintf(tmp_digest + n, l - (size_t)n,
-					  ", opaque=\"%s\"", opaque);
+					  ", opaque=\"%s\"", ch->opaque);
 		/*
 		 * The buffer outlives us as the header to send; nothing of
 		 * username:realm:password or HA1 from before may linger past
@@ -1490,6 +1532,7 @@ str_val:
 				}
 				wsi->redirects++;
 				wsi->http.digest_auth_hdr = tmp_digest;
+				wsi->client_digest_answered = 1;
 				return LCBA_AUTH_RETRY_KEEPALIVE;
 			}
 		}
@@ -1516,6 +1559,7 @@ str_val:
 		*/
 
 		wsi->http.digest_auth_hdr = tmp_digest;
+		wsi->client_digest_answered = 1;
 	} else {
 		/*
 		 * We have no stashed path to compute the digest response
@@ -1601,6 +1645,9 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 	int bodyless;
 #if defined(LWS_ROLE_WT)
 	char wt_cce[40];
+#endif
+#if defined(LWS_WITH_HTTP_DIGEST_AUTH) && defined(LWS_WITH_TLS)
+	struct lws_digest_challenge dch;
 #endif
 	lws_client_redir_t *redir = NULL;
 
@@ -1727,24 +1774,19 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 	n = atoi(p);
 
 #if defined(LWS_WITH_HTTP_DIGEST_AUTH) && defined(LWS_WITH_TLS)
-	if (n == 401 && lws_http_challenge_is_digest(wsi)) {
-		if (!(wsi->stash && wsi->stash->cis[CIS_USERNAME] &&
-                		    wsi->stash->cis[CIS_PASSWORD])) {
-			/*
-			 * Our contract with our caller is 0, or
-			 * LWS_HPI_RET_WSI_ALREADY_DIED meaning we closed the
-			 * wsi ourselves... an LCBA_xxx result here would be
-			 * taken as "already died" while leaving the wsi alive
-			 * and still in the fds table
-			 */
-
-			cce = "HS: digest auth wanted but no credentials";
-			lwsl_wsi_err(wsi, "%s", cce);
-
-			goto bail3_l;
-		}
-
-		enum lws_check_basic_auth_results auth_res = lws_http_digest_auth(wsi);
+	/*
+	 * With credentials, a Digest challenge we can answer is ours.  If we
+	 * have none, or there is no such challenge (eg, only a Basic one), or
+	 * the server already had our answer and its new challenge does not
+	 * put that down to the nonce (stale), ie, it refused the credentials,
+	 * the 401 is the user code's to see as it is.
+	 */
+	if (n == 401 && wsi->stash && wsi->stash->cis[CIS_USERNAME] &&
+	    wsi->stash->cis[CIS_PASSWORD] &&
+	    !lws_http_digest_challenge_pick(wsi, &dch) &&
+	    (!wsi->client_digest_answered || dch.stale)) {
+		enum lws_check_basic_auth_results auth_res =
+					lws_http_digest_auth(wsi, &dch);
 
 		if (auth_res == LCBA_AUTH_RETRY_KEEPALIVE) {
 			/*

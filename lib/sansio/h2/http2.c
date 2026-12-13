@@ -2522,10 +2522,15 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			 */
 			h2n->swsi->redirects = wsi->redirects;
 #if defined(LWS_WITH_HTTP_DIGEST_AUTH)
-			/* ... and the answer to a digest challenge, if any */
+			/*
+			 * ... and the answer to a digest challenge, if any,
+			 * and that there has been one
+			 */
 			h2n->swsi->http.digest_auth_hdr =
 						wsi->http.digest_auth_hdr;
 			wsi->http.digest_auth_hdr = NULL;
+			h2n->swsi->client_digest_answered =
+						wsi->client_digest_answered;
 #endif
 #if defined(LWS_WITH_CONMON)
 			/* sid1 needs to represent the connection experience

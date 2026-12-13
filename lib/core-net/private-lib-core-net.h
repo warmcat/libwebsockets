@@ -1497,6 +1497,9 @@ struct lws {
 #endif
 #if defined(LWS_WITH_CLIENT)
 	unsigned int			do_ws:1; /* whether we are doing http or ws flow */
+	unsigned int			client_digest_answered:1; /* our digest
+				* auth credentials went with a request already:
+				* it survives the wsi restarting for the retry */
 	unsigned int			client_http_body_pending:1;
 	unsigned int			transaction_from_pipeline_queue:1;
 	unsigned int			keepalive_rejected:1;
