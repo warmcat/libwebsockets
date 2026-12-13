@@ -293,8 +293,14 @@ lws_service_adjust_timeout(struct lws_context *context, int timeout_ms, int tsi)
  * is scheduled.
  *
  * Time only moves forwards: a now_us earlier than the last is taken as the
- * last.  Don't mix it with lws_service() on the same thread: lws' own loops
- * keep the platform's clock.
+ * last.
+ *
+ * Once given, it is the thread's time for lws' own loops too: lws_service()
+ * and the event libs run the timers due by it, not by the platform's clock.
+ * It does not move by itself, so a thread that goes on serving with
+ * lws_service() after this must keep giving the time, or no more timers
+ * fall due.  A test may serve with lws_service() on the platform's clock,
+ * then stop and give the time itself from there (api-test-dht-clock).
  */
 LWS_VISIBLE LWS_EXTERN lws_usec_t
 lws_service_set_now(struct lws_context *context, int tsi, lws_usec_t now_us,
