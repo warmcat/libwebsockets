@@ -259,8 +259,6 @@ typedef struct myss {
 	/* ... application specific state ... */
 	lws_sorted_usec_list_t		sul;
 	size_t				amt;
-
-	struct lws_genhash_ctx		hash_ctx;
 } myss_t;
 
 #if !defined(LWS_SS_USE_SSPC)

@@ -64,6 +64,11 @@ if (LWS_WITH_HTTP3)
 	set(LWS_ROLE_QUIC 1)
 endif()
 
+# quic's packet protection is built on lws_genhash / lws_genhmac / lws_genaes
+if (LWS_ROLE_QUIC)
+	set(LWS_WITH_GENCRYPTO 1)
+endif()
+
 if (LWS_PLAT_FREERTOS OR (${CMAKE_SYSTEM_NAME} MATCHES "QNX"))
 	message(STATUS "No LWS_WITH_DIR or LWS_WITH_LEJP_CONF")
 	set(LWS_WITH_DIR OFF)

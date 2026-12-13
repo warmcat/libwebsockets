@@ -1342,6 +1342,8 @@ bail:
 	return res;
 }
 
+#if defined(LWS_WITH_GENCRYPTO)
+/* needs lws_genhash, which only LWS_WITH_GENCRYPTO builds have */
 int
 lws_x509_cert_fingerprint(struct lws_x509_cert *x509, int type,
 			  uint8_t *buf, size_t len)
@@ -1388,6 +1390,7 @@ bail:
 	lws_free(der);
 	return ret;
 }
+#endif
 
 /* p is NUL-terminated after its len */
 

@@ -263,10 +263,14 @@ lws_x509_info(struct lws_x509_cert *x509, enum lws_tls_cert_info type,
  * \param len: max length of the buffer
  *
  * Returns the hash length on success, or -1 on failure.
+ *
+ * Only exists in builds with LWS_WITH_GENCRYPTO, since it uses lws_genhash.
  */
+#if defined(LWS_WITH_GENCRYPTO)
 LWS_VISIBLE LWS_EXTERN int
 lws_x509_cert_fingerprint(struct lws_x509_cert *x509, int type,
 			  uint8_t *buf, size_t len);
+#endif
 
 /**
  * lws_tls_peer_cert_info() - get information from the peer's TLS cert

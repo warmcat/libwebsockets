@@ -790,6 +790,10 @@ lws_genhash_render_prefixed(enum lws_genhash_types type, const uint8_t *hash, ch
 	return lws_genhash_render(type, hash, out + n, out_len - (size_t)n);
 }
 
+#if defined(LWS_WITH_GENCRYPTO)
+
+/* HKDF is built on lws_genhmac, which only LWS_WITH_GENCRYPTO builds have */
+
 int
 lws_genhkdf_extract(enum lws_genhmac_types type, const uint8_t *salt,
                     size_t salt_len, const uint8_t *ikm, size_t ikm_len,
@@ -914,3 +918,5 @@ lws_genhkdf_expand_label(enum lws_genhmac_types type, const uint8_t *prk,
 
 	return lws_genhkdf_expand(type, prk, prk_len, info, info_len, okm, okm_len);
 }
+
+#endif
