@@ -2513,6 +2513,14 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			 */
 			h2n->swsi->cli_redir_origin = wsi->cli_redir_origin;
 			wsi->cli_redir_origin = NULL;
+			/*
+			 * ... and how many times it has been sent round
+			 * already, by redirects or auth challenges: each
+			 * round restarts the wsi and migrates to a new
+			 * stream wsi here, and without the count coming
+			 * along lws_client_reset()'s limit is never reached
+			 */
+			h2n->swsi->redirects = wsi->redirects;
 #if defined(LWS_WITH_HTTP_DIGEST_AUTH)
 			/* ... and the answer to a digest challenge, if any */
 			h2n->swsi->http.digest_auth_hdr =
