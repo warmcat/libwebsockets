@@ -274,11 +274,17 @@ lws_sul_debug_zombies(struct lws_context *ctx, void *po, size_t len,
 				/*
 				 * Is the sul resident inside the object that is
 				 * indicated as being deleted?
+				 *
+				 * The distance is taken as a size_t, not through
+				 * lws_ptr_diff()'s int: with the allocator's
+				 * objects far apart, the truncation can leave a
+				 * sul that is nowhere near the object looking as
+				 * if it were inside it.
 				 */
 
 				if (po &&
 				    (void *)sul >= po &&
-				    (size_t)lws_ptr_diff(sul, po) < len) {
+				    lws_ptr_diff_size_t(sul, po) < len) {
 					lwsl_cx_err(ctx, "ERROR: Zombie Sul "
 						 "(on list %d) %s, cb %p\n", m,
 						 destroy_description, sul->cb);
