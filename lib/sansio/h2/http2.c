@@ -2550,6 +2550,14 @@ lws_h2_parse_end_of_frame(struct lws *wsi)
 			h2n->swsi->user_space = wsi->user_space;
 			h2n->swsi->user_space_externally_allocated =
 					wsi->user_space_externally_allocated;
+			/*
+			 * The length travels with the user space: the
+			 * zombie sul check bounds itself by it when the
+			 * stream's wsi is closed, and the stream kept
+			 * whatever length its own user space had, which
+			 * is not the block it is now holding
+			 */
+			h2n->swsi->user_space_len = wsi->user_space_len;
 			h2n->swsi->a.opaque_user_data = wsi->a.opaque_user_data;
 			wsi->a.opaque_user_data = NULL;
 			h2n->swsi->txc.manual_initial_tx_credit =
