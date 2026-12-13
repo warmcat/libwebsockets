@@ -32,6 +32,7 @@ has the htdigest file as its `"digest-auth"` pvo, with `"auth-realm"`.
 |`/who` with right credentials|200, naming the user|
 |`/md5/...`, SHA-256 credentials|401: the realm has no SHA-256 line|
 |`/md5/...`, lws' own client with `auth_username` / `auth_password`|200|
+|`/private/...`, lws' own client|200: it answers the first of the two challenges|
 |ws upgrade to `/private/ws`, no or wrong credentials|401 with the challenge|
 |ws upgrade to `/private/ws`, right credentials (for `GET` on h1, `CONNECT` on h2 / h3)|established, as the user|
 

@@ -16,7 +16,8 @@
  *
  *  - /private serves ./docroot-private for the realm "test realm", which the
  *    htdigest file has both an MD5 and a SHA-256 line for: both are offered,
- *    SHA-256 first, and either is taken
+ *    SHA-256 first, and either is taken; lws' own client digest auth answers
+ *    the first
  *
  *  - /md5 serves the same for the realm "md5only", which the file has only an
  *    MD5 line for: only MD5 is offered, and lws' own client digest auth can
@@ -133,7 +134,9 @@ struct xcase {
 	{ x, DAV_NONE,		EX_CHALLENGE, "/md5/index.html", NULL, NULL }, \
 	{ x, DAV_MD5,		EX_PRIVATE,   "/md5/index.html", NULL, NULL }, \
 	{ x, DAV_SHA256,	EX_CHALLENGE, "/md5/index.html", NULL, NULL }, \
-	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   "/md5/index.html", NULL, NULL }
+	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   "/md5/index.html", NULL, NULL }, \
+	/* and the first of two challenges, the SHA-256 one */ \
+	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   DA_PRIV, NULL, NULL }
 
 #if defined(LWS_ROLE_WS)
 #define WS_CASES(x) \
