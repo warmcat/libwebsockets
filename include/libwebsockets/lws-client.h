@@ -272,6 +272,13 @@ struct lws_client_connect_info {
 	 */
 	const char *auth_username;
 	const char *auth_password;
+	/**< Both NULL, or the user and password lws answers an http Digest
+	 * Auth challenge (RFC 7616) with, for an http request or a ws upgrade
+	 * over h1, h2 or h3: the first Digest challenge the 401 offers that
+	 * lws can answer, ie, MD5 or SHA-256 with no qop or qop "auth".  If the
+	 * server then refuses the credentials, or without these, or if there
+	 * is no such challenge, the 401 comes to the user code as the
+	 * response.  Needs LWS_WITH_HTTP_DIGEST_AUTH and tls built in. */
 
 #if defined(LWS_ROLE_WS)
 	uint8_t		allow_reserved_bits;

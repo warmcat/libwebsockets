@@ -33,6 +33,9 @@ has the htdigest file as its `"digest-auth"` pvo, with `"auth-realm"`.
 |`/md5/...`, SHA-256 credentials|401: the realm has no SHA-256 line|
 |`/md5/...`, lws' own client with `auth_username` / `auth_password`|200|
 |`/private/...`, lws' own client|200: it answers the first of the two challenges|
+|`/private/...`, lws' own client given the wrong password|401 with the challenge, as a response: refused once, it does not answer again|
+|`/pick`, lws' own client|200: a callback mount lists challenges the client can't answer (SHA-512-256, Basic, `qop="auth-int"`) ahead of one it can, and wants that one answered|
+|ws upgrade to `/private/ws`, lws' own client|established, as the user: it signs `GET` on h1 and `CONNECT` on h2 / h3|
 |ws upgrade to `/private/ws`, no or wrong credentials|401 with the challenge|
 |ws upgrade to `/private/ws`, right credentials (for `GET` on h1, `CONNECT` on h2 / h3)|established, as the user|
 

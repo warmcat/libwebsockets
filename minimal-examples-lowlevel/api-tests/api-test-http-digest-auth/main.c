@@ -65,12 +65,14 @@ enum variant {
 	DAV_NO_QOP,		/* the RFC 2069 response, with no qop or cnonce */
 	DAV_BASIC,		/* the right user and password, as Basic */
 	DAV_OWN_CLIENT,		/* lws' own client digest auth */
+	DAV_OWN_CLIENT_WRONG,	/* the same, given the wrong password */
 };
 
 static const char * const variant_names[] = {
 	"no credentials", "sha-256", "md5", "wrong password", "unknown user",
 	"other method", "other realm", "forged nonce",
 	"forged nonce + wrong password", "no qop", "basic", "lws client",
+	"lws client + wrong password",
 };
 
 enum expect {
@@ -136,7 +138,11 @@ struct xcase {
 	{ x, DAV_SHA256,	EX_CHALLENGE, "/md5/index.html", NULL, NULL }, \
 	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   "/md5/index.html", NULL, NULL }, \
 	/* and the first of two challenges, the SHA-256 one */ \
-	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   DA_PRIV, NULL, NULL }
+	{ x, DAV_OWN_CLIENT,	EX_PRIVATE,   DA_PRIV, NULL, NULL }, \
+	/* refused, it hands over the 401 instead of answering again */ \
+	{ x, DAV_OWN_CLIENT_WRONG, EX_CHALLENGE, DA_PRIV, NULL, NULL }, \
+	/* and, of several, the first one it can: see callback_pick() */ \
+	{ x, DAV_OWN_CLIENT,	EX_WHO,       "/pick", NULL, NULL }
 
 #if defined(LWS_ROLE_WS)
 #define WS_CASES(x) \
@@ -144,7 +150,9 @@ struct xcase {
 	{ x, DAV_WRONG_PASS, EX_WS_CHALLENGE, "/private/ws", NULL, "da-ws-open" }, \
 	{ x, DAV_SHA256, EX_WS_FRONT,     "/private/ws", NULL, "da-ws-open" }, \
 	{ x, DAV_NONE,	 EX_WS_CHALLENGE, "/private/ws", NULL, "da-ws" }, \
-	{ x, DAV_SHA256, EX_WS_FRONT,     "/private/ws", NULL, "da-ws" },
+	{ x, DAV_SHA256, EX_WS_FRONT,     "/private/ws", NULL, "da-ws" }, \
+	/* lws' own client signs the upgrade as the transport sends it */ \
+	{ x, DAV_OWN_CLIENT, EX_WS_FRONT, "/private/ws", NULL, "da-ws" },
 #else
 #define WS_CASES(x)
 #endif
@@ -289,7 +297,18 @@ static const char * const test_key =
  * The server: a public file mount at /, and mounts behind the htdigest file
  */
 
+/* callback_pick() does its own challenging */
+
+static const struct lws_http_mount mount_pick = {
+	.mountpoint		= "/pick",
+	.origin			= "pick",
+	.protocol		= "pick",
+	.origin_protocol	= LWSMPRO_CALLBACK,
+	.mountpoint_len		= 5,
+};
+
 static const struct lws_http_mount mount_who = {
+	.mount_next		= &mount_pick,
 	.mountpoint		= "/who",
 	.origin			= "who",
 	.protocol		= "who",
@@ -756,15 +775,16 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		if (cli.done)
 			break;
 		/*
-		 * The lws client reports a Digest challenge it has no
-		 * credentials for this way, and may a refused ws upgrade:
-		 * the response's headers are still there to say what it was
+		 * The lws client may report a refused ws upgrade this way: the
+		 * response's headers are still there to say what it was.  A
+		 * plain request's 401 is a response like any other, also when
+		 * it is a Digest challenge we gave lws no credentials for.
 		 */
 		cli.status = cli_status(wsi);
 		if (lws_hdr_copy(wsi, cli.challenge, sizeof(cli.challenge),
 				 WSI_TOKEN_HTTP_WWW_AUTHENTICATE) < 0)
 			cli.challenge[0] = '\0';
-		if (cli.status) {
+		if (cli.status && is_ws(&cases[cur]) && !cli.asking) {
 			cli_heard();
 			break;
 		}
@@ -807,6 +827,66 @@ callback_who(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	lws_snprintf(body, sizeof(body), "who=%s", u ? u : "(nobody)");
 
 	if (lws_return_http_status(wsi, HTTP_STATUS_OK, body) ||
+	    lws_http_transaction_completed(wsi))
+		return -1;
+
+	return 0;
+}
+
+/*
+ * /pick: a server of our own making, that lists challenges lws' client can't
+ * answer ahead of one it can.  It is only satisfied by an answer to that one.
+ */
+
+static const char * const pick_challenges[] = {
+	"Digest realm=\"pick\", nonce=\"a1\", algorithm=SHA-512-256, qop=\"auth\"",
+	"Basic realm=\"pick\"",
+	"Digest realm=\"pick\", nonce=\"a2\", algorithm=SHA-256, qop=\"auth-int\"",
+	"Digest realm=\"pick\", nonce=\"a3\", algorithm=MD5, qop=\"auth\"",
+	"Digest realm=\"pick\", nonce=\"a4\", algorithm=SHA-256, qop=\"auth\"",
+};
+
+static int
+callback_pick(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+	      void *in, size_t len)
+{
+	uint8_t buf[LWS_PRE + 1024], *start = buf + LWS_PRE, *p = start,
+		*end = buf + sizeof(buf) - 1;
+	char az[512];
+	size_t n;
+
+	if (reason != LWS_CALLBACK_HTTP)
+		return lws_callback_http_dummy(wsi, reason, user, in, len);
+
+	if (lws_hdr_copy(wsi, az, sizeof(az), WSI_TOKEN_HTTP_AUTHORIZATION) > 0 &&
+	    !strncmp(az, "Digest ", 7) && strstr(az, "username=\"test-user\"") &&
+	    strstr(az, " nonce=\"a3\"") && strstr(az, "algorithm=\"MD5\"")) {
+		if (lws_http_headers_detach(wsi) ||
+		    lws_return_http_status(wsi, HTTP_STATUS_OK, WHO_MARK) ||
+		    lws_http_transaction_completed(wsi))
+			return -1;
+
+		return 0;
+	}
+
+	/*
+	 * No body and no length for one: an h1 connection closes after this,
+	 * and the common headers say so
+	 */
+	if (lws_http_headers_detach(wsi) ||
+	    lws_add_http_common_headers(wsi, HTTP_STATUS_UNAUTHORIZED,
+					"text/plain",
+					LWS_ILLEGAL_HTTP_CONTENT_LEN, &p, end))
+		return -1;
+	for (n = 0; n < LWS_ARRAY_SIZE(pick_challenges); n++)
+		if (lws_add_http_header_by_token(wsi,
+				WSI_TOKEN_HTTP_WWW_AUTHENTICATE,
+				(const unsigned char *)pick_challenges[n],
+				(int)strlen(pick_challenges[n]), &p, end))
+			return -1;
+	if (lws_finalize_http_header(wsi, &p, end) ||
+	    lws_write(wsi, start, lws_ptr_diff_size_t(p, start),
+		      LWS_WRITE_HTTP_HEADERS | LWS_WRITE_H2_STREAM_END) < 0 ||
 	    lws_http_transaction_completed(wsi))
 		return -1;
 
@@ -876,6 +956,7 @@ static const struct lws_protocol_vhost_options pvo_da_ws_realm = {
 static const struct lws_protocols protocols_srv[] = {
 	{ "http", lws_callback_http_dummy, 0, 0, 0, NULL, 0 },
 	{ "who", callback_who, 0, 0, 0, NULL, 0 },
+	{ "pick", callback_pick, 0, 0, 0, NULL, 0 },
 	DA_WS_PROTOCOL
 	LWS_PROTOCOL_LIST_TERM
 };
@@ -916,9 +997,11 @@ case_request(lws_sorted_usec_list_t *sul)
 	}
 	i.local_protocol_name	= "cli";
 
-	if (c->variant == DAV_OWN_CLIENT) {
+	if (c->variant == DAV_OWN_CLIENT ||
+	    c->variant == DAV_OWN_CLIENT_WRONG) {
 		i.auth_username	= "test-user";
-		i.auth_password	= "test-password";
+		i.auth_password	= c->variant == DAV_OWN_CLIENT ?
+					"test-password" : "wrong-password";
 	}
 
 	switch (c->xport) {
@@ -983,7 +1066,8 @@ next_case(lws_sorted_usec_list_t *sul)
 	 * ws case asks for it with a plain GET of the same path.
 	 */
 	cli.asking = c->variant != DAV_NONE && c->variant != DAV_BASIC &&
-		     c->variant != DAV_OWN_CLIENT;
+		     c->variant != DAV_OWN_CLIENT &&
+		     c->variant != DAV_OWN_CLIENT_WRONG;
 	if (c->variant == DAV_BASIC && case_authorization(c)) {
 		case_done("could not make the Authorization");
 		return;
