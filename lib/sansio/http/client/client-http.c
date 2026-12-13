@@ -1053,7 +1053,7 @@ lws_http_digest_auth(struct lws* wsi)
 	lws_tokenize_elem e;
 	char realm[64];
 	char b64[512];
-	int m, ml, fi;
+	int m, ml;
 	char algo[16];
 	enum lws_genhash_types hash_type = LWS_GENHASH_TYPE_MD5;
 
@@ -1066,15 +1066,17 @@ lws_http_digest_auth(struct lws* wsi)
 	if (!ml)
 		return LCBA_FAILED_AUTH;
 
-	/* Disallow fragmentation monkey business */
+	/*
+	 * A server may offer several challenges, each in a header of its own,
+	 * the one it prefers first (RFC 7616 3.7): eg, the same realm and
+	 * nonce for SHA-256 and then for MD5.  We answer the first, which
+	 * lws_http_challenge_is_digest() already found to be a Digest one,
+	 * and take nothing from the others.  A header carrying several
+	 * challenges itself is still refused below.
+	 */
 
-	fi = wsi->stream.ah->frag_index[WSI_TOKEN_HTTP_WWW_AUTHENTICATE];
-	if (wsi->stream.ah->frags[fi].nfrag) {
-		lwsl_wsi_err(wsi, "fragmented http auth header not allowed\n");
-		return LCBA_FAILED_AUTH;
-	}
-
-	m = lws_hdr_copy(wsi, b64, sizeof(b64), WSI_TOKEN_HTTP_WWW_AUTHENTICATE);
+	m = lws_hdr_copy_fragment(wsi, b64, sizeof(b64),
+				  WSI_TOKEN_HTTP_WWW_AUTHENTICATE, 0);
 	if (m < 7) {
 		lwsl_wsi_err(wsi, "HTTP auth length bad\n");
 		return LCBA_END_TRANSACTION;
