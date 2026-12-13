@@ -1796,6 +1796,16 @@ cmd_completion:
 				wsi->user_space = NULL;
 				w->user_space_externally_allocated =
 					wsi->user_space_externally_allocated;
+				/*
+				 * As for the h2 migration: the length of the
+				 * user space we just took over, so the
+				 * zombie sul check on the child's close
+				 * bounds itself by the block it holds.
+				 * lws_ensure_user_space() below sets it
+				 * again if the child had no user space
+				 * and has to allocate its own
+				 */
+				w->user_space_len = wsi->user_space_len;
 				if (lws_ensure_user_space(w))
 					/*
 					 * As for the nwsi mqtt alloc above: w
