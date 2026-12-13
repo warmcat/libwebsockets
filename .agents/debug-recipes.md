@@ -118,6 +118,19 @@ thread in one of its own callbacks instead (api-test-async-dns-smp
  - `LWS_WITH_STATE_TRACE` / `LWS_WITH_STATE_CHECK` trace and check wsi
    state transitions; `scripts/state-row-coverage.sh` reports which table
    rows tests fire.  See `READMEs/README.wsi-state-machines.md`.
+ - `LWS_WITH_SERVBUF_CHECK` aborts on two owners of one range of
+   `pt->serv_buf`, or on a claim still held when a service pass starts.
+ - `LWS_WITH_SUL_DEBUGGING` aborts when a wsi is closed with a sul still
+   scheduled inside the user space it is freeing.  It is a range test, so
+   it is only as good as the two things it is given: the sul's distance
+   from the object and the object's length.  Both have been wrong --
+   `lws_ptr_diff()` is an `int`, and `user_space_len` was not carried
+   across the h2 and mqtt wsi-to-wsi user space transfers -- and each
+   time it produced hundreds of reports that were not zombies.  Check
+   the oracle's inputs before believing a report from it.
+ - `LWS_WITH_STATE_CHECK`, `LWS_WITH_SERVBUF_CHECK` and
+   `LWS_WITH_SUL_DEBUGGING` are in the Sai's `debug-oracles` config, with
+   ASan; before that none of them were in any config.
  - `LWS_WITH_GCOV=1` + `make coverage` after ctest
    (`READMEs/README.coverage.md`).  Counters accumulate until the `.gcda`
    files are deleted.
