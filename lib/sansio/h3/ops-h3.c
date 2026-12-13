@@ -4710,6 +4710,16 @@ lws_wsi_h3_adopt(struct lws *parent_wsi, struct lws *wsi)
 	wsi->seen_nonpseudoheader = 0;
 #if defined(LWS_WITH_CLIENT)
 	wsi->client_mux_substream = 1;
+#if defined(LWS_ROLE_WS)
+	/*
+	 * A ws ask has the client ws object (a WebTransport one does not).
+	 * rops_client_bind_quic() marked it, but one coming round again after
+	 * a redirect or an auth challenge was reset since: without this it
+	 * would ask again with a plain GET.
+	 */
+	if (wsi->ws)
+		wsi->do_ws = 1;
+#endif
 	/* the last request to use the connection sets its keep-warm time */
 	parent_wsi->keep_warm_secs = wsi->keep_warm_secs;
 #endif

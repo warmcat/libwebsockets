@@ -9151,9 +9151,18 @@ rops_alpn_negotiated_quic(struct lws *wsi, const char *alpn)
 
 	wsi->mux_substream = 1;
 #if defined(LWS_WITH_CLIENT)
-        if (lwsi_role_client(wsi))
+        if (lwsi_role_client(wsi)) {
                 wsi->client_mux_substream = 1;
-        else
+#if defined(LWS_ROLE_WS)
+		/*
+		 * A ws ask has the client ws object: restarted for a redirect
+		 * or an auth challenge it lost its mark, see
+		 * lws_wsi_h3_adopt()
+		 */
+		if (wsi->ws)
+			wsi->do_ws = 1;
+#endif
+	} else
                 wsi->client_mux_substream = 0;
 #endif
 	nwsi->quic.qn->alpn_migrated = 1;
