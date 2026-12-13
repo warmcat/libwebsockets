@@ -530,12 +530,15 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    `LWS_TOKZE_TOO_LONG` unless `LWS_TOKENIZE_F_CHUNK` is set and the
    `_CHUNK` pieces are joined (the server digest auth parser kept
    pointers and every parameter read as the last one).
- - **The lws http client reports a Digest 401 it has no credentials for
-   as `CLIENT_CONNECTION_ERROR`** ("HS: digest auth wanted but no
-   credentials"), never as a 401 to the user callback.  The response
-   headers are still readable there (`WSI_TOKEN_HTTP` / `:status`,
-   `WWW-Authenticate`), which is how api-test-http-digest-auth sees the
-   challenge.  A Basic 401 arrives as a normal response.
+ - **A client wsi that restarts (redirect, digest auth retry) is reset,
+   and on h2 its request then migrates to a new stream wsi**: anything
+   that must survive the round has to be kept in `lws_client_reset()` /
+   the restart in close.c, and copied at the migration in http2.c (the
+   `redirects` count was not, so an h2 redirect or auth loop had no
+   limit; h3 lost `do_ws` and retried a ws ask as a GET).
+ - **A repeated h1 header's later fragments keep the whitespace after
+   their colon** (`lws_hdr_copy_fragment()` gives `" Digest ..."` for
+   the second `WWW-Authenticate`); h2 / h3 ones do not.
  - **`lws_add_http_header_content_length()` adds no `Connection:`
    header**: an h1 response built with it says nothing when the server
    goes on to close because the client asked `Connection: close`.  The
