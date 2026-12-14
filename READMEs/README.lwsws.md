@@ -766,7 +766,7 @@ send the same request again, so like basic auth, it wants https.  Only
 Everything said about basic auth above applies: `lws_http_basic_auth_user(wsi)`
 gives the user, ws upgrades to the mount are gated, and without both
 `LWS_WITH_HTTP_BASIC_AUTH` and `LWS_WITH_HTTP_DIGEST_AUTH` a vhost that asks for
-digest auth is refused.
+digest auth is refused.  A build without tls has no digest auth.
 
 8) You can also control the exact path matching and redirect behavior per-mount.
 

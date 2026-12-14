@@ -337,6 +337,11 @@ option(LWS_WITH_TCP_TLS "Compile TCP TLS specific files" ${DEFAULT_TCP_TLS})
 if (LWS_WITH_OPENHITLS)
 	set(LWS_WITH_SSL ON)
 endif()
+if (NOT LWS_WITH_SSL AND LWS_WITH_HTTP_DIGEST_AUTH)
+	# its hashes and the server's nonce HMAC come from the tls library
+	message(STATUS "LWS_WITH_HTTP_DIGEST_AUTH requires LWS_WITH_SSL, disabling it")
+	set(LWS_WITH_HTTP_DIGEST_AUTH OFF)
+endif()
 
 
 

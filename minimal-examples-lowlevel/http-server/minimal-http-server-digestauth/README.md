@@ -49,7 +49,8 @@ can send the same request again.  More in the Digest Auth part of
  $ cmake . && make
 ```
 
-Needs `LWS_WITH_HTTP_BASIC_AUTH` and `LWS_WITH_HTTP_DIGEST_AUTH`.
+Needs `LWS_WITH_HTTP_BASIC_AUTH` and `LWS_WITH_HTTP_DIGEST_AUTH`, which
+needs tls (`LWS_WITH_SSL`).
 
 ## usage
 

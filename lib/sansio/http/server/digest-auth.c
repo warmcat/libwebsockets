@@ -206,6 +206,7 @@ struct lws_htdigest_want {
 	int				found;
 };
 
+#if !defined(LWS_PLAT_FREERTOS) && defined(LWS_WITH_FILE_OPS)
 static void
 lws_htdigest_line(struct lws_htdigest_want *w, const char *line, size_t len)
 {
@@ -260,6 +261,7 @@ lws_htdigest_line(struct lws_htdigest_want *w, const char *line, size_t len)
 	w->ha1[hl] = '\0';
 	w->found = 1;
 }
+#endif
 
 /*
  * Walks the file's lines for w->realm.  The lines hold what is as good as
