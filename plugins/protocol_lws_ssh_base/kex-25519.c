@@ -276,6 +276,8 @@ kex_hybrid_k(struct per_session_data__sshd *pss, const uint8_t *k_cl,
 	struct lws_genkem_ctx kctx;
 	int r = 1;
 
+	/* lws_genkem_create() wants a zeroed ctx: it refuses a live one */
+	memset(&kctx, 0, sizeof(kctx));
 	if (lws_genkem_create(&kctx, pss->vhd->context, LWS_GENKEM_ML_KEM_768))
 		return 1;
 
