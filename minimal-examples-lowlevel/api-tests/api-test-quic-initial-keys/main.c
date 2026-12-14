@@ -21,11 +21,17 @@
  *    (RFC 9001 5.8, RFC 9369 3.3.3), over the DCID of the Initial it
  *    answers, and a Retry is in the version of that Initial (RFC 9369 4.1)
  *
+ *  - a client takes only the first Retry (RFC 9000 17.2.5.2).  A ClientHello
+ *    too big for one datagram, as one with a post-quantum key share is, is
+ *    two or more Initials, and a stateless server answers each of them with
+ *    a Retry of its own: the client's Initials after it are keyed from the
+ *    first one's CID, never a later one's
+ *
  *  - each end's Initial packet numbers only go up: a packet number is never
  *    used twice in a space (RFC 9000 12.3), and a client goes on with them
  *    after a Retry, under its new keys (RFC 9000 17.2.5.3)
  *
- * --retry: the server answers the client's first Initial with a Retry (run
+ * --retry: the server answers the client's first Initials with a Retry (run
  *	    with LWS_QUIC_FORCE_RETRY in the environment)
  *
  * Each Initial must open with the keys it should have, and the client must
@@ -97,7 +103,8 @@ static lws_sockaddr46 client_sa, server_sa;
 static struct qik_cid odcid, key_dcid, retry_scid;
 static uint32_t first_version;
 static int port_srv = 7730, do_retry, have_odcid, timed_out, completed, fails,
-	   retries_ok, retries_bad, initials_bad, foreign, pn_reused;
+	   retries_ok, retries_later, retries_bad, initials_bad, foreign,
+	   pn_reused;
 /* the highest Initial packet number each end sent, and if it sent one yet */
 static uint64_t initial_pn_top[2];
 static int initial_pn_any[2];
@@ -343,12 +350,21 @@ relay_inspect(int from_server, const uint8_t *in, size_t len)
 			if (!from_server)
 				return;
 			/*
-			 * It answers the client's first Initial, in that
-			 * Initial's version, and from now on the client's
-			 * Initial keys come from the CID it chose
+			 * It answers the client's first Initials, in their
+			 * version.  The client takes the first one, and from
+			 * then on its Initial keys come from the CID that one
+			 * chose.  A later one answers another of the Initials
+			 * the client sent before it heard, and is dropped.
 			 */
 			if (have_odcid && v->version == first_version &&
 			    retry_tag_ok(v, &odcid, in, len)) {
+				if (retry_scid.len) {
+					lwsl_user("  relay: a later %s Retry, "
+						  "for the client to drop\n",
+						  v->name);
+					retries_later++;
+					return;
+				}
 				lwsl_user("  relay: a %s Retry, its tag is "
 					  "the RFC's\n", v->name);
 				retries_ok++;
@@ -674,14 +690,17 @@ bail:
 	      "Handshake packets went both ways, in v1");
 
 	if (do_retry) {
+		/* any later ones are checked by the client keeping its keys */
 		check(retries_ok == 1 && !retries_bad,
-		      "one Retry came, its tag made as RFC 9001 5.8 has it");
+		      "a Retry came, each with its tag made as RFC 9001 5.8 "
+		      "has it");
 		check(initials_after_retry[0] > 0 &&
 		      initials_after_retry[1] > 0,
 		      "Initials went both ways after it, with keys from the "
 		      "CID it chose");
 	} else
-		check(!retries_ok && !retries_bad, "no Retry came");
+		check(!retries_ok && !retries_later && !retries_bad,
+		      "no Retry came");
 
 	lwsl_user("Completed: %s\n", fails ? "FAIL" : "PASS");
 
