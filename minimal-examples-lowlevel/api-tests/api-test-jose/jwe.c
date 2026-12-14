@@ -2553,6 +2553,165 @@ static const char
 	*akw_key_256 = "{\"k\":\"cSHyZXGEfnlgKud21cM6tAxRyXnK6xbWRTsyLUegTMk\",\"kty\":\"oct\"}"
 ;
 
+/*
+ * The encrypted key an "alg" makes can be much bigger than the CEK it
+ * protects: RSA turns a 16 - 64 byte CEK into one the size of the modulus,
+ * 512 bytes for RSA-4096.  lws_jwe_encrypt() must take the room for what it
+ * writes from temp, write nothing past what it reduced *temp_len by, and when
+ * temp is too small, fail without writing past it.
+ *
+ * temp is filled with a canary byte first: everything past what the encrypt
+ * claimed must still be the canary afterwards.  The encryption is then
+ * repeated with one byte less room than it took, which must fail without
+ * touching anything past that room.  The successful one is rendered and
+ * decrypted, to show the encrypted key in the room it took is complete.
+ */
+
+#define JWE_ROOM_CANARY 0xa5
+
+static int
+jwe_ekey_room_encrypt(struct lws_context *context, struct lws_jwe *jwe,
+		      const char *jwk_txt, const char *jose_hdr,
+		      const char *enc, char *temp, size_t temp_size, int room,
+		      size_t *start, int *used)
+{
+	const struct lws_jose_jwe_alg *enc_alg;
+	int temp_len = (int)temp_size, n;
+
+	memset(temp, JWE_ROOM_CANARY, temp_size);
+
+	if (lws_gencrypto_jwe_enc_to_definition(enc, &enc_alg) ||
+	    lws_jwk_import(&jwe->jwk, NULL, NULL, jwk_txt,
+			   strlen(jwk_txt)) < 0)
+		return -1;
+
+	jwe->jws.map.buf[LJWS_JOSE] = (char *)jose_hdr;
+	jwe->jws.map.len[LJWS_JOSE] = (uint32_t)strlen(jose_hdr);
+
+	/* the plaintext is encrypted in place, room for CBC padding */
+
+	if (lws_jws_dup_element(&jwe->jws.map, LJWE_CTXT, temp, &temp_len,
+				ex_a1_ptext, strlen(ex_a1_ptext),
+				lws_gencrypto_padded_length(LWS_AES_CBC_BLOCKLEN,
+						strlen(ex_a1_ptext))))
+		return -1;
+
+	/* the CEK in EKEY, with no room spare for what it becomes */
+
+	if (lws_jws_randomize_element(context, &jwe->jws.map, LJWE_EKEY,
+			temp + (temp_size - (size_t)temp_len), &temp_len,
+			(size_t)lws_gencrypto_bits_to_bytes(enc_alg->keybits_fixed),
+			0))
+		return -1;
+
+	*start = temp_size - (size_t)temp_len;
+	if (room < 0)
+		room = temp_len;
+	if (room > temp_len)
+		return -1;
+	temp_len = room;
+
+	n = lws_jwe_encrypt(jwe, temp + *start, &temp_len);
+	*used = room - temp_len;
+
+	return n;
+}
+
+static int
+test_jwe_ekey_room(struct lws_context *context, const char *jwk_txt,
+		   const char *alg, const char *enc)
+{
+	char temp[4096], compact[4096], jose_hdr[64];
+	struct lws_jwe jwe;
+	int n, used, used2, ret = -1, temp_len;
+	size_t start, m;
+
+	lws_snprintf(jose_hdr, sizeof(jose_hdr),
+		     "{\"alg\":\"%s\",\"enc\":\"%s\"}", alg, enc);
+
+	/* given all of temp, it takes what it needs and writes only that */
+
+	lws_jwe_init(&jwe, context);
+	n = jwe_ekey_room_encrypt(context, &jwe, jwk_txt, jose_hdr, enc,
+				  temp, sizeof(temp), -1, &start, &used);
+	if (n == -2) {
+		lwsl_notice("%s: %s / %s: skipped (unsupported algorithm)\n",
+			    __func__, alg, enc);
+		ret = 0;
+		goto bail;
+	}
+	if (n < 0) {
+		lwsl_err("%s: %s / %s: encrypt failed\n", __func__, alg, enc);
+		goto bail;
+	}
+
+	/* find the last byte that is no longer the canary */
+
+	for (m = sizeof(temp); m > start + (size_t)used; m--)
+		if ((uint8_t)temp[m - 1] != JWE_ROOM_CANARY)
+			break;
+	if (m > start + (size_t)used) {
+		lwsl_err("%s: %s / %s: wrote %d past the %d it took\n",
+			 __func__, alg, enc, (int)(m - start - (size_t)used),
+			 used);
+		goto bail;
+	}
+
+	n = lws_jwe_render_compact(&jwe, compact, sizeof(compact));
+	if (n < 0) {
+		lwsl_err("%s: %s / %s: render failed\n", __func__, alg, enc);
+		goto bail;
+	}
+
+	lws_jwe_destroy(&jwe);
+	lws_jwe_init(&jwe, context);
+	temp_len = sizeof(temp);
+
+	if (lws_jws_compact_decode(compact, n, &jwe.jws.map, &jwe.jws.map_b64,
+				   temp, &temp_len) != 5 ||
+	    lws_jwk_import(&jwe.jwk, NULL, NULL, jwk_txt, strlen(jwk_txt)) < 0 ||
+	    lws_jwe_auth_and_decrypt(&jwe, lws_concat_temp(temp, temp_len),
+				     &temp_len) < 0 ||
+	    jwe.jws.map.len[LJWE_CTXT] < strlen(ex_a1_ptext) ||
+	    lws_timingsafe_bcmp(jwe.jws.map.buf[LJWE_CTXT], ex_a1_ptext,
+				(uint32_t)strlen(ex_a1_ptext))) {
+		lwsl_err("%s: %s / %s: decrypt of it failed\n", __func__,
+			 alg, enc);
+		goto bail;
+	}
+
+	/* given one byte less than that, it fails and writes nothing past */
+
+	lws_jwe_destroy(&jwe);
+	lws_jwe_init(&jwe, context);
+	n = jwe_ekey_room_encrypt(context, &jwe, jwk_txt, jose_hdr, enc,
+				  temp, sizeof(temp), used - 1, &start, &used2);
+	if (n >= 0) {
+		lwsl_err("%s: %s / %s: encrypt fit in %d, after taking %d\n",
+			 __func__, alg, enc, used - 1, used);
+		goto bail;
+	}
+
+	for (m = start + (size_t)used - 1; m < sizeof(temp); m++)
+		if ((uint8_t)temp[m] != JWE_ROOM_CANARY) {
+			lwsl_err("%s: %s / %s: short temp written past\n",
+				 __func__, alg, enc);
+			goto bail;
+		}
+
+	ret = 0;
+
+bail:
+	lws_jwe_destroy(&jwe);
+	if (ret)
+		lwsl_err("%s: %s / %s: selftest failed ++++++++++++++++\n",
+			 __func__, alg, enc);
+	else
+		lwsl_notice("%s: %s / %s: selftest OK\n", __func__, alg, enc);
+
+	return ret;
+}
+
 static int
 test_akw_decrypt(struct lws_context *context, const char *test_name,
 		 const char *ciphertext, const char *key)
@@ -2867,6 +3026,19 @@ test_jwe(struct lws_context *context)
 	/* F-031: create-side headers missing alg / enc must fail cleanly */
 
 	n |= test_jwe_create_side_guards(context) < 0;
+
+	/* the encrypted key takes its room from temp, and nothing more */
+
+	n |= test_jwe_ekey_room(context, ex_a1_jwk_json,
+				"RSA-OAEP", "A256GCM") < 0;
+	n |= test_jwe_ekey_room(context, rsa_key_4096,
+				"RSA-OAEP", "A128GCM") < 0;
+	n |= test_jwe_ekey_room(context, rsa_key_4096,
+				"RSA-OAEP-256", "A256GCM") < 0;
+	n |= test_jwe_ekey_room(context, ex_a1_jwk_json,
+				"RSA-OAEP", "A128CBC-HS256") < 0;
+	n |= test_jwe_ekey_room(context, rsa_key_4096,
+				"RSA-OAEP-256", "A256CBC-HS512") < 0;
 
 	n |= test_jwe_a1(context) < 0;
 
