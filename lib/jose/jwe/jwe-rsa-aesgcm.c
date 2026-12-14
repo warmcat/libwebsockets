@@ -77,14 +77,23 @@ lws_jwe_encrypt_rsa_aes_gcm(struct lws_jwe *jwe, char *temp, int *temp_len)
 		jwe->cek_valid = 1;
 	}
 
-	if (lws_jws_dup_element(&jwe->jws.map, LJWE_EKEY,
-			        temp + (ot - *temp_len), temp_len,
-			        jwe->cek, (unsigned int)ekbytes, 0))
+	/*
+	 * EKEY will receive the RSA-encrypted CEK, which is the size of the
+	 * key's modulus (eg, 256 bytes for RSA-2048), not the size of the CEK:
+	 * lws_genrsa_public_encrypt() has no output length and relies on the
+	 * caller to provide that much room.  The raw CEK stays in jwe->cek.
+	 */
+
+	if (!jwe->jws.jwk->e[LWS_GENCRYPTO_RSA_KEYEL_N].len ||
+	    lws_jws_alloc_element(&jwe->jws.map, LJWE_EKEY,
+				  temp + (ot - *temp_len), temp_len,
+				  jwe->jws.jwk->e[LWS_GENCRYPTO_RSA_KEYEL_N].len,
+				  0))
 		return -1;
 
 	/* encrypt the payload */
 
-	n = lws_jwe_encrypt_gcm(jwe, (uint8_t *)jwe->jws.map.buf[LJWE_EKEY],
+	n = lws_jwe_encrypt_gcm(jwe, jwe->cek,
 				(uint8_t *)jwe->jws.map_b64.buf[LJWE_JOSE],
 				(int)jwe->jws.map_b64.len[LJWE_JOSE]);
 	if (n < 0) {
