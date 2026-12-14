@@ -1099,8 +1099,14 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 		}
 
 		sa46_sockport(&sa46, htons((uint16_t)port));
-		pss->media->peer_sa46 = sa46;
-		pss->media->has_peer_sa46 = 1;
+
+		/*
+		 * The candidate is only somewhere to send our check to, to
+		 * open the peer's NAT towards us: anyone can write one into
+		 * the SDP, eg, another session's peer address.  The peer
+		 * address is set by the peer's own check, once it passed
+		 * MESSAGE-INTEGRITY (webrtc_handle_stun()).
+		 */
 
 		/* Send STUN Binding Request to punch hole (spec compliant) */
 		uint8_t stun[2048];
@@ -1118,7 +1124,7 @@ handle_candidate(struct pss_webrtc *pss, struct vhd_webrtc *vhd, const char *can
 			int fd = (int)(lws_intptr_t)lws_get_socket_fd(pss->media->wsi_udp);
 			if (fd >= 0) {
 				if (sendto((lws_sockfd_type)(lws_intptr_t)fd, (const char *)stun, (size_t)n, 0,
-						(const struct sockaddr *)&pss->media->peer_sa46, pss->media->peer_sa46.sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(pss->media->peer_sa46.sa6) : (socklen_t)sizeof(pss->media->peer_sa46.sa4)) < 0) {
+						(const struct sockaddr *)&sa46, sa46.sa4.sin_family == AF_INET6 ? (socklen_t)sizeof(sa46.sa6) : (socklen_t)sizeof(sa46.sa4)) < 0) {
 					webrtc_pss_err(pss, "STUN Binding sendto failed: errno %d\n", errno);
 				}
 			}
@@ -2505,6 +2511,19 @@ webrtc_handle_stun(struct lws *wsi, struct vhd_webrtc *vhd, struct pss_webrtc **
 	if (n_stun > 0) {
 		if (udp_desc) {
 			if (pss->media) {
+				struct pss_webrtc *owner = webrtc_find_session(vhd,
+							&udp_desc->sa46);
+
+				/*
+				 * An address is one session's: datagrams from
+				 * it go to the session that has it
+				 */
+				if (owner && owner != pss) {
+					webrtc_pss_err(pss, "STUN check from "
+						"another session's address, "
+						"refused\n");
+					return 0;
+				}
 				pss->media->peer_sa46 = udp_desc->sa46;
 				pss->media->has_peer_sa46 = 1;
 				pss->media->peer_stun_received = 1;

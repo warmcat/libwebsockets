@@ -5,7 +5,7 @@ This plugin implements a shared WebRTC signaling and media transport layer withi
 ## Features
 
 - **Signaling**: Parses and generates SDP (Session Description Protocol) offer/answer exchanges over a secure WebSocket connection.
-- **ICE Handling**: Processes STUN (Session Traversal Utilities for NAT) binding requests to establish connectivity without full ICE-agent complexity (acts as an ICE-lite server).
+- **ICE Handling**: Processes STUN (Session Traversal Utilities for NAT) binding requests to establish connectivity without full ICE-agent complexity (acts as an ICE-lite server). A session's media goes to, and is recognized from, only an address its peer proved with a STUN check passing its MESSAGE-INTEGRITY, and no other session already has.  The candidates in the peer's SDP, which anyone can write, are only where we send a check of our own, to open its NAT.
 - **Security**: Sets up DTLS handshakes and extracts SRTP keys to encrypt outgoing RTP media flows.
 - **Media Delivery**: Provides a C API (`lws_webrtc_send_video`, `lws_webrtc_send_audio`) to inject raw H.264/AV1 NAL units and Opus frames into the WebRTC session.
 - **Packetization**: Automatically fragments H.264/AV1 bitstreams and wraps them in RTP packets suitable for browsers.
