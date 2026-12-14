@@ -10,10 +10,12 @@ set(SRCS main.c)
 
 #
 # lws-oauth-preauth knows waiting devices by an id of its own, not the serial
-# they claim, so an identify reaches the device the admin is looking at
+# they claim, so an identify reaches the device the admin is looking at; and
+# only an admin's live session, from a page that may, listens
 #
 set(requirements 1)
 require_lws_config(LWS_WITH_JOSE 1 requirements)
+require_lws_config(LWS_WITH_STRUCT_JSON 1 requirements)
 require_lws_config(LWS_ROLE_H1 1 requirements)
 require_lws_config(LWS_ROLE_WS 1 requirements)
 require_lws_config(LWS_WITH_CLIENT 1 requirements)
