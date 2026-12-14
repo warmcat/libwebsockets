@@ -443,9 +443,6 @@ lws_jwe_encrypt(struct lws_jwe *jwe, char *temp, int *temp_len)
 		return -1;
 	}
 
-	valid_aesgcm = jwe->jose.enc_alg &&
-		jwe->jose.enc_alg->algtype_crypto == LWS_JOSE_ENCTYPE_AES_GCM;
-
 	if (lws_jwe_parse_jose(&jwe->jose, jwe->jws.map.buf[LJWS_JOSE],
 			       (int)jwe->jws.map.len[LJWS_JOSE], temp, temp_len) < 0) {
 		lwsl_err("%s: JOSE parse failed\n", __func__);
@@ -461,6 +458,11 @@ lws_jwe_encrypt(struct lws_jwe *jwe, char *temp, int *temp_len)
 	}
 
 	temp += ot - *temp_len;
+
+	/* the "enc" is the one in the header we just parsed */
+
+	valid_aesgcm = jwe->jose.enc_alg &&
+		jwe->jose.enc_alg->algtype_crypto == LWS_JOSE_ENCTYPE_AES_GCM;
 
 	valid_aescbc_hmac = jwe->jose.enc_alg &&
 		jwe->jose.enc_alg->algtype_crypto == LWS_JOSE_ENCTYPE_AES_CBC &&
