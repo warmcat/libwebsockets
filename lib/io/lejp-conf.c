@@ -1318,14 +1318,8 @@ lejp_vhosts_cb(struct lejp_ctx *ctx, char reason)
 		a->m.keepalive_timeout = (unsigned int)atoi(ctx->buf);
 		return 0;
 	case LEJPVP_MOUNT_INTERCEPTOR_PATH:
-#if defined(LWS_WITH_JOSE)
 		a->m.interceptor_path = a->p;
 		break;
-#else
-		/* not to be served open, as if the gate had not been asked */
-		lwsl_err("%s: interceptor-path needs LWS_WITH_JOSE\n", __func__);
-		return -1;
-#endif
 #if defined(LWS_WITH_TLS)
 #if defined(LWS_WITH_CLIENT)
 	case LEJPVP_CLIENT_CIPHERS:

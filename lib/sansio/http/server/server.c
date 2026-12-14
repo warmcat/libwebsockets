@@ -1053,10 +1053,9 @@ lws_http_mount_gated(const struct lws_http_mount *m)
 {
 	if (!m)
 		return 0;
-#if defined(LWS_WITH_JOSE)
 	if (m->interceptor_path)
 		return 1;
-#endif
+
 	return m->basic_auth_login_file || m->auth_mask;
 }
 
@@ -1161,11 +1160,8 @@ lws_http_mounts_check(struct lws_vhost *vh, const struct lws_http_mount *mounts)
 	int hops;
 
 	for (m = mounts; m; m = m->mount_next) {
-		int gated = m->basic_auth_login_file || m->auth_mask;
-
-#if defined(LWS_WITH_JOSE)
-		gated |= !!m->interceptor_path;
-#endif
+		int gated = m->basic_auth_login_file || m->auth_mask ||
+			    m->interceptor_path;
 
 		if (m->origin_protocol == LWSMPRO_CONNECT) {
 			if (gated) {
@@ -1216,7 +1212,6 @@ lws_http_mounts_check(struct lws_vhost *vh, const struct lws_http_mount *mounts)
 			why = "basic auth needs LWS_WITH_HTTP_BASIC_AUTH";
 #endif
 
-#if defined(LWS_WITH_JOSE)
 		for (c = m, hops = 0; !why && c->interceptor_path; c = im) {
 			im = lws_mount_list_find(mounts, c->interceptor_path);
 			if (!im)
@@ -1227,11 +1222,6 @@ lws_http_mounts_check(struct lws_vhost *vh, const struct lws_http_mount *mounts)
 			else if (++hops > LWS_HTTP_INTERCEPTOR_MAX_HOPS)
 				why = "interceptor chain loops or is too long";
 		}
-#else
-		(void)c;
-		(void)im;
-		(void)hops;
-#endif
 		if (why)
 			break;
 	}
@@ -2580,7 +2570,6 @@ static int
 lws_http_interceptor_chain(struct lws *wsi, const struct lws_http_mount *m,
 			   const struct lws_http_mount **taken)
 {
-#if defined(LWS_WITH_JOSE)
 	const struct lws_http_mount *gated = m;
 	const struct lws_protocols *p;
 	int hops = 0, r;
@@ -2612,12 +2601,6 @@ lws_http_interceptor_chain(struct lws *wsi, const struct lws_http_mount *m,
 
 		m = im;
 	}
-#else
-	/* lws_http_mount has no interceptor_path: there are no chains */
-	(void)wsi;
-	(void)m;
-	(void)taken;
-#endif
 
 	return 0;
 }

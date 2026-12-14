@@ -828,9 +828,8 @@ The "interceptor-path" must be exactly the mountpoint of another mount on the
 vhost, served by a callback protocol on the vhost.  The interceptor's own mount
 may have an "interceptor-path" too, and then both are met, up to 8 deep.  A
 vhost whose interceptor-path names no such mount, or whose chain loops, is
-refused when it is created, as is one with an interceptor-path when lws is built
-without `LWS_WITH_JOSE`.  If an interceptor cannot be found while serving, the
-request is refused 403, never served past it.
+refused when it is created.  If an interceptor cannot be found while serving,
+the request is refused 403, never served past it.
 
 A request for a path meets the gates of the mount that covers it, even if
 another mount ends up serving it, eg, because of "no-ws-upgrades".  Gates are

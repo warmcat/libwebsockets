@@ -2244,7 +2244,6 @@ struct lws_http_mount {
 		/**< 0 or seconds http stream should stay alive while
 		 * idle.  0 means use the vhost value for keepalive_timeout.
 		 */
-#if defined(LWS_WITH_JOSE)
 	const char *interceptor_path;
 	/**< NULL, or an alternative mount path to divert the connection to
 	 * if the protocol on that mount says we are not authorized.  It must
@@ -2252,7 +2251,6 @@ struct lws_http_mount {
 	 * protocol is on the vhost, and a chain of them must not loop or be
 	 * more than 8 deep, else the vhost is refused.
 	 */
-#endif
 
 	uint64_t max_http_body_size;
 	/**< 0 for default (100MB), or the desired max HTTP body size */
