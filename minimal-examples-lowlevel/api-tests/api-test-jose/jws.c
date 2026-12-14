@@ -1343,10 +1343,79 @@ bail:
 	return 1;
 }
 
+/*
+ * The element helpers place an element in the caller's temp and take its
+ * room.  An element whose content is bigger than the room asked for, or a
+ * temp_len already negative, must be refused without writing anything.
+ */
+
+static int
+test_jws_element_room(struct lws_context *context)
+{
+	static const char content[] = "0123456789abcdef";
+	struct lws_jws_map map;
+	char temp[64];
+	int temp_len;
+	size_t m;
+
+	memset(&map, 0, sizeof(map));
+	memset(temp, 0x5a, sizeof(temp));
+
+	temp_len = sizeof(temp);
+	if (!lws_jws_dup_element(&map, LJWS_PYLD, temp, &temp_len, content,
+				 sizeof(content) - 1, 4) ||
+	    !lws_jws_randomize_element(context, &map, LJWS_PYLD, temp,
+				       &temp_len, 16, 4) ||
+	    !lws_jws_alloc_element(&map, LJWS_PYLD, temp, &temp_len, 16, 4)) {
+		lwsl_err("%s: content bigger than its room accepted\n",
+			 __func__);
+		goto bail;
+	}
+
+	temp_len = -1;
+	if (!lws_jws_dup_element(&map, LJWS_PYLD, temp, &temp_len, content,
+				 sizeof(content) - 1, 0) ||
+	    !lws_jws_randomize_element(context, &map, LJWS_PYLD, temp,
+				       &temp_len, 16, 0) ||
+	    !lws_jws_alloc_element(&map, LJWS_PYLD, temp, &temp_len, 16, 0)) {
+		lwsl_err("%s: negative temp_len accepted\n", __func__);
+		goto bail;
+	}
+
+	for (m = 0; m < sizeof(temp); m++)
+		if (temp[m] != 0x5a) {
+			lwsl_err("%s: refused element written\n", __func__);
+			goto bail;
+		}
+
+	/* content that fits its room is placed, and takes the room */
+
+	temp_len = sizeof(temp);
+	if (lws_jws_dup_element(&map, LJWS_PYLD, temp, &temp_len, content,
+				sizeof(content) - 1, 24) ||
+	    temp_len != (int)sizeof(temp) - 24 ||
+	    map.len[LJWS_PYLD] != sizeof(content) - 1 ||
+	    memcmp(temp, content, sizeof(content) - 1)) {
+		lwsl_err("%s: element that fits not placed\n", __func__);
+		goto bail;
+	}
+
+	lwsl_notice("%s: selftest OK\n", __func__);
+
+	return 0;
+
+bail:
+	lwsl_err("%s: selftest failed ++++++++++++++++++++\n", __func__);
+
+	return 1;
+}
+
 int
 test_jws(struct lws_context *context)
 {
 	int n = 0;
+
+	n |= test_jws_element_room(context);
 
 	n |= test_jws_none(context);
 	n |= test_jws_HS256(context);

@@ -3101,6 +3101,13 @@ test_jwe(struct lws_context *context)
 	n |= test_akw_decrypt(context, "d-a256kw_192", akw_ct_256_192, akw_key_256) < 0;
 	n |= test_akw_decrypt(context, "d-a256kw_256", akw_ct_256_256, akw_key_256) < 0;
 
+	/* the wrapped CEK takes its room from temp, and nothing more */
+
+	n |= test_jwe_ekey_room(context, akw_key_128,
+				"A128KW", "A128CBC-HS256") < 0;
+	n |= test_jwe_ekey_room(context, akw_key_256,
+				"A256KW", "A256CBC-HS512") < 0;
+
 	/* AESKW encrypt then confirm decrypt */
 
 	if (!test_akw_encrypt(context, "ed-128kw_128", "A128KW", "A128CBC-HS256",

@@ -216,14 +216,30 @@ lws_jws_destroy(struct lws_jws *jws)
 	jws->jwk = NULL;
 }
 
+/*
+ * An element takes actual_alloc bytes of temp (len if 0), and its content,
+ * len bytes, must fit in that.  *temp_len is the caller's int: a negative
+ * one has no room at all, rather than a huge amount once it's a size_t
+ */
+
+static int
+lws_jws_element_room(const int *temp_len, size_t len, size_t *actual_alloc)
+{
+	if (!*actual_alloc)
+		*actual_alloc = len;
+
+	if (*temp_len < 0 || *actual_alloc < len ||
+	    *actual_alloc > (size_t)*temp_len)
+		return -1;
+
+	return 0;
+}
+
 int
 lws_jws_dup_element(struct lws_jws_map *map, int idx, char *temp, int *temp_len,
 		    const void *in, size_t in_len, size_t actual_alloc)
 {
-	if (!actual_alloc)
-		actual_alloc = in_len;
-
-	if ((size_t)*temp_len < actual_alloc)
+	if (lws_jws_element_room(temp_len, in_len, &actual_alloc))
 		return -1;
 
 	memcpy(temp, in, in_len);
@@ -263,10 +279,7 @@ lws_jws_randomize_element(struct lws_context *context, struct lws_jws_map *map,
 			  int idx, char *temp, int *temp_len, size_t random_len,
 			  size_t actual_alloc)
 {
-	if (!actual_alloc)
-		actual_alloc = random_len;
-
-	if ((size_t)*temp_len < actual_alloc)
+	if (lws_jws_element_room(temp_len, random_len, &actual_alloc))
 		return -1;
 
 	map->len[idx] = (uint32_t)random_len;
@@ -286,10 +299,7 @@ int
 lws_jws_alloc_element(struct lws_jws_map *map, int idx, char *temp,
 		      int *temp_len, size_t len, size_t actual_alloc)
 {
-	if (!actual_alloc)
-		actual_alloc = len;
-
-	if ((size_t)*temp_len < actual_alloc)
+	if (lws_jws_element_room(temp_len, len, &actual_alloc))
 		return -1;
 
 	map->len[idx] = (uint32_t)len;

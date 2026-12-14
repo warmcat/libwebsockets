@@ -60,6 +60,18 @@ lws_jwe_encrypt_rsa_aes_cbc_hs(struct lws_jwe *jwe,
 	}
 
 	/*
+	 * The caller's CEK in EKEY is MAC_KEY || ENC_KEY, exactly hlen bytes:
+	 * that is what the CBC-HS encryption and the copy below consume
+	 */
+
+	if (jwe->jws.map.len[LJWE_EKEY] != (unsigned int)hlen) {
+		lwsl_err("%s: CEK in EKEY must be %d bytes, not %d\n", __func__,
+			 hlen, (int)jwe->jws.map.len[LJWE_EKEY]);
+
+		return -1;
+	}
+
+	/*
 	 * Notice that the unencrypted EKEY coming in is smaller than the
 	 * RSA-encrypted EKEY going out, which is going to be the RSA key size
 	 *
