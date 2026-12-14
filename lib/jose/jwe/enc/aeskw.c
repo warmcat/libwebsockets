@@ -50,6 +50,19 @@ lws_jwe_encrypt_aeskw_cbc_hs(struct lws_jwe *jwe, char *temp, int *temp_len)
 		return -1;
 	}
 
+	/*
+	 * The caller's CEK in EKEY is MAC_KEY || ENC_KEY, exactly hlen bytes:
+	 * the CBC-HS encryption consumes that much, and wrapped it must fit
+	 * in enc_cek[]
+	 */
+
+	if (jwe->jws.map.len[LJWE_EKEY] != (unsigned int)hlen) {
+		lwsl_err("%s: CEK in EKEY must be %d bytes, not %d\n", __func__,
+			 hlen, (int)jwe->jws.map.len[LJWE_EKEY]);
+
+		return -1;
+	}
+
 	/* create a b64 version of the JOSE header, needed for hashing */
 
 	if (lws_jws_encode_b64_element(&jwe->jws.map_b64, LJWE_JOSE,
@@ -106,9 +119,16 @@ lws_jwe_encrypt_aeskw_cbc_hs(struct lws_jwe *jwe, char *temp, int *temp_len)
 		return -1;
 	}
 
-	jwe->jws.map.len[LJWE_EKEY] += LWS_JWE_RFC3394_OVERHEAD_BYTES;
-	memcpy((uint8_t *)jwe->jws.map.buf[LJWE_EKEY], enc_cek,
-	       jwe->jws.map.len[LJWE_EKEY]);
+	/*
+	 * The wrapped CEK is bigger than the CEK the caller gave us room for
+	 * in EKEY, so it takes its own room in temp
+	 */
+
+	if (lws_jws_dup_element(&jwe->jws.map, LJWE_EKEY,
+				temp + (ot - *temp_len), temp_len, enc_cek,
+				(unsigned int)hlen + LWS_JWE_RFC3394_OVERHEAD_BYTES,
+				0))
+		return -1;
 
 	return (int)jwe->jws.map.len[LJWE_CTXT];
 }

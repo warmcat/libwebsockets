@@ -285,7 +285,8 @@ lws_jws_write_compact(struct lws_jws *jws, char *compact, size_t len);
  *
  * Copies in_len from in to temp, if temp_len is sufficient.
  *
- * Returns 0 or -1 if not enough space in temp / temp_len.
+ * Returns 0 or -1 if not enough space in temp / temp_len, or if a nonzero
+ * actual_alloc is smaller than in_len.
  *
  * Over-allocation can be acheived by setting actual_alloc to the real
  * allocation desired... in_len will be copied into it.
@@ -310,7 +311,8 @@ lws_jws_dup_element(struct lws_jws_map *map, int idx,
  *
  * Randomize random_len bytes at temp, if temp_len is sufficient.
  *
- * Returns 0 or -1 if not enough space in temp / temp_len.
+ * Returns 0 or -1 if not enough space in temp / temp_len, or if a nonzero
+ * actual_alloc is smaller than random_len.
  *
  * Over-allocation can be acheived by setting actual_alloc to the real
  * allocation desired... the first random_len will be filled with random.
@@ -335,7 +337,8 @@ lws_jws_randomize_element(struct lws_context *context,
  *
  * Allocate len bytes at temp, if temp_len is sufficient.
  *
- * Returns 0 or -1 if not enough space in temp / temp_len.
+ * Returns 0 or -1 if not enough space in temp / temp_len, or if a nonzero
+ * actual_alloc is smaller than len.
  *
  * Over-allocation can be acheived by setting actual_alloc to the real
  * allocation desired... the element logical length will be set to len.
