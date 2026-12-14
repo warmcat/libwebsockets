@@ -253,6 +253,14 @@ platforms" of one backend's dimension is usually a version split.
    have 3.8.3.  Check the board's gnutls version first for gnutls-only
    QUIC / 0-RTT failures.  GnuTLS verifies the peer only in
    `lws_tls_client_confirm_peer_cert()`, after the handshake.
+ - **GnuTLS priority strings fail whole**: naming one group the build
+   doesn't have (eg `+GROUP-X25519-MLKEM768` on Debian 13's 3.8.9, built
+   without leancrypto) makes `gnutls_priority_init()` refuse the entire
+   string, and the vhost then fails to create.  `NORMAL` has no ML-KEM
+   groups even where gnutls does; `lws_gnutls_prio_pq_first()` adds them
+   only where `gnutls_group_get_id()` knows them, and falls back.  Only
+   a board with a leancrypto gnutls runs
+   `api-test-tls-conn-info-pq-default` rather than skipping it.
  - **openHiTLS and bearssl** need a non-NULL context for
    `lws_x509_create_cert()` (EAL init / entropy); openssl and mbedtls
    accept NULL.  Only openssl emits SKI/AKI in generated certs.
