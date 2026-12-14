@@ -17,24 +17,32 @@
  * text.  It checks every RR went to the right RRset, and the RRsets are in
  * the order they first appeared.
  *
- * It also loads the same zone for a quarter of the owners: four times the
- * text must take about four times as long, not sixteen.  More than
- * ZL_MAX_GROWTH times as long fails.
+ * It also loads the same zone for a sixteenth of the owners: sixteen times
+ * the text must take about sixteen times as long, not 256.  More than
+ * ZL_MAX_GROWTH times as long, between the two, fails.
  *
- * Wall time on a busy host, or one with fast and slow cores like the M1, can
- * differ by several times from one moment to the next.  So the quarter and
- * the whole zone are loaded back to back, as a pair, ZL_TRIES times, and the
- * pair that grew least is taken: a stall or a move to a slower core spoils
- * only the pair it lands in.
+ * Under ctest -j a load as long as the whole zone's is preempted many times
+ * where the small one is not, and the M1 moves it between fast and slow
+ * cores: on the macOS builder, wall time grew 8 - 16x for four times the
+ * text in every pair of a run, as much as quadratic would at that ratio.
+ * So the loads are timed by the cpu time the process used, which the jobs
+ * around it don't add to, the ratio is wide enough that a slow core costing
+ * up to 4x still passes, and the small and the whole zone are loaded back
+ * to back, as a pair, ZL_TRIES times, the pair that grew least being taken:
+ * a move to a slower core spoils only the pair it lands in.
  */
 
 #include <libwebsockets.h>
 
 #include <string.h>
 #include <stdlib.h>
+#if !defined(WIN32)
+#include <sys/resource.h>
+#endif
 
 #define ZL_OWNERS	20000
-#define ZL_MAX_GROWTH	8
+#define ZL_SMALL	(ZL_OWNERS / 16)
+#define ZL_MAX_GROWTH	64
 #define ZL_TRIES	3
 
 static const char zone_head[] =
@@ -49,7 +57,28 @@ zl_rr_count(const struct auth_dns_rrset *rs)
 	return (int)rs->rr_list.count;
 }
 
-/* load the zone for owners names into z, returning how long it took */
+/*
+ * The cpu time this process has used, user and system.  Windows counts
+ * it in scheduler ticks, coarser than the small load takes, so there it is
+ * wall time.
+ */
+static lws_usec_t
+zl_cpu_usecs(void)
+{
+#if defined(WIN32)
+	return lws_now_usecs();
+#else
+	struct rusage ru;
+
+	if (getrusage(RUSAGE_SELF, &ru))
+		return 0;
+
+	return ((lws_usec_t)ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) *
+			LWS_US_PER_SEC + ru.ru_utime.tv_usec + ru.ru_stime.tv_usec;
+#endif
+}
+
+/* load the zone for owners names into z, returning the cpu time it took */
 
 static lws_usec_t
 zl_load(struct auth_dns_zone *z, int owners)
@@ -79,9 +108,9 @@ zl_load(struct auth_dns_zone *z, int owners)
 				"h%d IN A 192.0.2.%d\n", n, pass ? 2 : 1);
 		}
 
-	t = lws_now_usecs();
+	t = zl_cpu_usecs();
 	n = lws_auth_dns_parse_zone_buf(buf, o, z);
-	t = lws_now_usecs() - t;
+	t = zl_cpu_usecs() - t;
 	free(buf);
 
 	if (n) {
@@ -89,9 +118,8 @@ zl_load(struct auth_dns_zone *z, int owners)
 		return -1;
 	}
 
-	lwsl_user("%u RRsets from %zu bytes in %lldms\n",
-		  (unsigned int)z->rrset_list.count, o,
-		  (long long)(t / LWS_US_PER_MS));
+	lwsl_user("%u RRsets from %zu bytes in %lldus\n",
+		  (unsigned int)z->rrset_list.count, o, (long long)t);
 
 	/* not nothing, so the growth can be taken */
 	return t ? t : 1;
@@ -115,7 +143,7 @@ main(int argc, const char **argv)
 	for (n = 0; n < ZL_TRIES; n++) {
 		if (n)
 			lws_auth_dns_free_zone(&z);
-		tq = zl_load(&z, ZL_OWNERS / 4);
+		tq = zl_load(&z, ZL_SMALL);
 		lws_auth_dns_free_zone(&z);
 		if (tq < 0)
 			return 1;
@@ -133,8 +161,9 @@ main(int argc, const char **argv)
 	}
 
 	if (best_t > best_q * ZL_MAX_GROWTH) {
-		lwsl_err("FAILED: four times the zone took %lld times as "
-			 "long\n", (long long)(best_t / best_q));
+		lwsl_err("FAILED: %d times the zone took %lld times as "
+			 "long\n", ZL_OWNERS / ZL_SMALL,
+			 (long long)(best_t / best_q));
 		fails++;
 	}
 
