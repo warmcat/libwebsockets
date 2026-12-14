@@ -104,13 +104,12 @@
  * CONTINUATION), and with no transfer-encoding; --h3-post is --post over
  * h3.  The h3 cases need --cert and --key for the server.
  *
- * With JOSE in the build, the CGI mount is also gated by a tiny mount
- * interceptor that lets every request through but stamps an onward header
- * on it, the way lws-login stamps its login state; the client sends its
- * own copy of the same header.  The script reports the header as it
- * reached its env, and it must be the interceptor's value: stamped headers
- * go to CGI scripts as they go to a reverse-proxied backend, and the
- * peer's own copy never does.
+ * The CGI mount is also gated by a tiny mount interceptor that lets every
+ * request through but stamps an onward header on it, the way lws-login
+ * stamps its login state; the client sends its own copy of the same header.
+ * The script reports the header as it reached its env, and it must be the
+ * interceptor's value: stamped headers go to CGI scripts as they go to a
+ * reverse-proxied backend, and the peer's own copy never does.
  *
  * The test fails if
  *  - the client connection or transaction errors out (except where it is
@@ -122,7 +121,7 @@
  *    spawned on the connection while its earlier one is still running,
  *  - (--expect-continue) no 100 Continue was sent,
  *  - (--abandon) children are left running or uncollected afterwards,
- *  - (JOSE) the CGI did not see the interceptor's stamped header value,
+ *  - the CGI did not see the interceptor's stamped header value,
  *  - no completion is seen inside the watchdog period,
  *  - the service loop went around more than MAX_PASSES times, ie, it spun,
  *  - any of the server vhost's wsi, the cgi's stdio pipes included, was
@@ -323,14 +322,12 @@ static const char cgi_script_path[] = CGI_SCRIPT_PATH;
 #define STAMP_HDR	"x-test-stamp"
 #define STAMP_VAL	"42"
 
-#if defined(LWS_WITH_JOSE)
 static const struct lws_http_mount mount_stamp = {
 	.mountpoint		= "/stamp",
 	.protocol		= "stamp",
 	.origin_protocol	= LWSMPRO_CALLBACK,
 	.mountpoint_len		= 6,
 };
-#endif
 
 /*
  * --no-headers: the transaction must end inside NO_ANSWER_MAX_S, so well
@@ -340,10 +337,8 @@ static const struct lws_http_mount mount_stamp = {
 #define NO_ANSWER_MAX_S		15
 
 static const struct lws_http_mount mount = {
-#if defined(LWS_WITH_JOSE)
 	.mount_next		= &mount_stamp,
 	.interceptor_path	= "/stamp",
-#endif
 	.mountpoint		= "/",			/* mountpoint URL */
 	.origin			= cgi_script_path,	/* cgi script */
 	.def			= "/",
@@ -456,14 +451,12 @@ check_body_count(void)
 		return 1;
 	}
 
-#if defined(LWS_WITH_JOSE)
 	p = strstr(run.rx, "stamp=");
 	if (!p || strncmp(p + 6, STAMP_VAL "\n", strlen(STAMP_VAL) + 1)) {
 		lwsl_err("--- cgi env lacks the stamped header, rx '%s' ---\n",
 			 run.rx);
 		return 1;
 	}
-#endif
 
 	lwsl_user("--- cgi stdin received all %lu bytes ---\n", seen);
 
@@ -996,7 +989,6 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
-#if defined(LWS_WITH_JOSE)
 /*
  * The interceptor on the CGI mount: passes everything, stamping the
  * header the script reports
@@ -1014,13 +1006,10 @@ callback_stamp(struct lws *wsi, enum lws_callback_reasons reason,
 
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
-#endif
 
 static const struct lws_protocols protocols_srv[] = {
 	{ "http", callback_srv, sizeof(struct pss_srv), 0, 0, NULL, 0 },
-#if defined(LWS_WITH_JOSE)
 	{ "stamp", callback_stamp, 0, 0, 0, NULL, 0 },
-#endif
 	LWS_PROTOCOL_LIST_TERM
 };
 

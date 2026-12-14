@@ -52,9 +52,9 @@
  * unknown length (h1: delimited by the close, h2: by END_STREAM)... each
  * also split across many writes.
  *
- * Mount interceptors (LWS_WITH_JOSE): a mount with an interceptor_path hands
- * every request to the interceptor protocol first, which either lets it
- * through to the mount or takes it over.  That decision must be identical
+ * Mount interceptors: a mount with an interceptor_path hands every request
+ * to the interceptor protocol first, which either lets it through to the
+ * mount or takes it over.  That decision must be identical
  * for every method and every role -- a POST that the interceptor blocks must
  * not reach the app on h2 any more than it does on h1, and a blocked
  * body-bearing request must leave the h1 connection resynchronized (the body
@@ -422,7 +422,6 @@ static const struct xcase cases[] = {
 	{ "h1 POST the mount's CHECK_ACCESS_RIGHTS refuses gets 401",
 	  "POST", "/cb/" XF_REFUSE_ACCESS, XR_CL, 4000, 0, 8192, 0, 0, 401, 0,
 	  XG_REFUSED, 0, 0, 0, 0, 0 },
-#if defined(LWS_WITH_JOSE)
 	/*
 	 * Mount interceptor gating.  "/gated" is guarded by the "/bouncer"
 	 * mount's protocol, which lets a request through only if it carries
@@ -452,7 +451,6 @@ static const struct xcase cases[] = {
 	  "same connection",
 	  "POST", "/gated/echo-cl", XR_CL, 4000, 0, 8192, 0, 1, 403, 0,
 	  XG_BLOCK, 0, 0, 0, 0, 0 },
-#endif
 	/*
 	 * A second request issued only after the first completed, on a
 	 * connection that offered pipelining.  On h1 the first wsi is idle in
@@ -817,7 +815,6 @@ static const struct xcase cases[] = {
 	 * No h2 Transfer-Encoding refusal case: the lws h2 client does not
 	 * forward a Transfer-Encoding header, so it cannot provoke one
 	 */
-#if defined(LWS_WITH_JOSE)
 	/*
 	 * The same gating on h2.  h2 dispatches a POST to a callback mount
 	 * from its own path (it must bind the protocol before the body can
@@ -848,7 +845,6 @@ static const struct xcase cases[] = {
 	{ "h3 POST the interceptor passes reaches the app with its body",
 	  "POST", "/gated/echo-cl?auth=1", XR_CL, 4000, 0, 8192, 2, 0, 200,
 	  4000, XG_PASS, 0, 0, 0, 0, 0 },
-#endif
 #endif
 #endif
 };
@@ -1462,7 +1458,6 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 				srv.not_close++;
 		}
 
-#if defined(LWS_WITH_JOSE)
 		/*
 		 * A request the interceptor let through still has its request
 		 * headers for this callback: its urlargs, and the
@@ -1483,7 +1478,6 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 			      !strcmp(cl, want))))
 				srv.gate_pass_hdrs++;
 		}
-#endif
 
 		/* everything the proxy sends on says who it is for */
 		if (cur >= 0 && cur < (int)LWS_ARRAY_SIZE(cases) &&
@@ -1688,7 +1682,6 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
-#if defined(LWS_WITH_JOSE)
 
 /*
  * The interceptor protocol, mounted at /bouncer, which guards /gated.
@@ -1773,7 +1766,6 @@ callback_gate(struct lws *wsi, enum lws_callback_reasons reason,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
-#endif
 
 /* ---- client side ---- */
 
@@ -2787,9 +2779,7 @@ callback_raw_h2c(struct lws *wsi, enum lws_callback_reasons reason,
 
 static const struct lws_protocols protocols_srv[] = {
 	{ "http-xfer", callback_srv, sizeof(struct pss_srv), 0, 0, NULL, 0 },
-#if defined(LWS_WITH_JOSE)
 	{ "xfer-gate", callback_gate, 0, 0, 0, NULL, 0 },
-#endif
 	LWS_PROTOCOL_LIST_TERM
 };
 
@@ -3258,7 +3248,6 @@ static const struct lws_http_mount mount_small = {
 	.max_http_body_size	= 64,
 };
 
-#if defined(LWS_WITH_JOSE)
 
 /*
  * /gated is an ordinary callback mount served by the same protocol, except
@@ -3284,9 +3273,6 @@ static const struct lws_http_mount mount_gated = {
 };
 
 #define MOUNT_LIST (&mount_gated)
-#else
-#define MOUNT_LIST (&mount_small)
-#endif
 
 #if defined(LWS_WITH_FILE_OPS)
 /*

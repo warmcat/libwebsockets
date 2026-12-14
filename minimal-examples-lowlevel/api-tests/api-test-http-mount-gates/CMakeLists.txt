@@ -18,8 +18,6 @@ require_lws_config(LWS_ROLE_WS 1 requirements)
 require_lws_config(LWS_ROLE_RAW 1 requirements)
 require_lws_config(LWS_WITH_CLIENT 1 requirements)
 require_lws_config(LWS_WITH_SERVER 1 requirements)
-# interceptor_path is only in lws_http_mount with JOSE
-require_lws_config(LWS_WITH_JOSE 1 requirements)
 
 if (requirements)
 	add_executable(${SAMP} ${SRCS})
