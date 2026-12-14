@@ -40,5 +40,5 @@ if (requirements)
 			 --old-port ${PORT_DA_OLD})
 	set_tests_properties(api-test-http-digest-auth PROPERTIES
 			     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-			     TIMEOUT 60)
+			     TIMEOUT 180)
 endif()

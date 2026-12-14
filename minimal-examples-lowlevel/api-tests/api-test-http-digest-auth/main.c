@@ -178,6 +178,14 @@ static const struct xcase cases[] = {
 #endif
 };
 
+/*
+ * Each case, rather than the whole run, has a window: a tls case is a new
+ * connection, and its handshake alone takes a second or more on a slow
+ * builder (riscv64, mbedtls), so the whole run takes as long as the cases
+ * there are times that, but no one case should take long
+ */
+#define DA_CASE_WINDOW_US	(15 * LWS_US_PER_SEC)
+
 static struct lws_context *context;
 static struct lws_vhost *vh_cli;
 static lws_sorted_usec_list_t sul_next, sul_watchdog;
@@ -357,6 +365,8 @@ static const struct lws_http_mount mount = {
 
 static void
 next_case(lws_sorted_usec_list_t *sul);
+static void
+sul_watchdog_cb(lws_sorted_usec_list_t *sul);
 
 static const char *
 case_realm(const struct xcase *c)
@@ -1061,6 +1071,9 @@ next_case(lws_sorted_usec_list_t *sul)
 	memset(&cli, 0, sizeof(cli));
 	cli.serial = serial;
 
+	lws_sul_schedule(context, 0, &sul_watchdog, sul_watchdog_cb,
+			 DA_CASE_WINDOW_US);
+
 	/*
 	 * Credentials of our own making need the server's nonce first.  A
 	 * ws case asks for it with a plain GET of the same path.
@@ -1252,7 +1265,7 @@ main(int argc, const char **argv)
 
 	lws_sul_schedule(context, 0, &sul_next, next_case, 1);
 	lws_sul_schedule(context, 0, &sul_watchdog, sul_watchdog_cb,
-			 50 * LWS_US_PER_SEC);
+			 DA_CASE_WINDOW_US);
 
 	while (n >= 0)
 		n = lws_service(context, 0);
