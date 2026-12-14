@@ -786,7 +786,11 @@ lws_http_digest_auth_check(struct lws *wsi, const struct lws_http_auth *a)
 	w.user = &v[LDP_USERNAME];
 	w.alg = alg;
 	w.ha1 = ha1;
-	memset(ha1, '0', hl);
+	/*
+	 * Stand-in HA1 text of the right length for a user not in the file:
+	 * w.found decides, not what HA1 holds
+	 */
+	memset(ha1, 'x', hl);
 	ha1[hl] = '\0';
 	lws_htdigest_scan(a->login_file, &w);
 
