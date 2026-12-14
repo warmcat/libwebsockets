@@ -72,6 +72,13 @@ int
 lws_gnutls_client_hostname(struct lws *wsi, char *buf, size_t len);
 #endif
 
+/*
+ * The priority string prio with gnutls' post-quantum hybrid key exchanges put
+ * first, for the caller to free, or NULL to use prio as it is
+ */
+char *
+lws_gnutls_prio_pq_first(const char *prio);
+
 /* Connection is just the session pointer itself to match SSL* return of lws_get_ssl */
 typedef SSL lws_tls_conn;
 typedef SSL_CTX lws_tls_ctx;

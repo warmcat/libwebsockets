@@ -49,6 +49,23 @@ if (requirements)
 				     TIMEOUT 60)
 	endif()
 
+	#
+	# On GnuTLS, lws puts the ML-KEM hybrid groups first by default: with
+	# no cipher list, every step must see a post-quantum group.  A GnuTLS
+	# without them (older, or built without leancrypto) skips
+	#
+	if (LWS_WITH_GNUTLS)
+		lws_get_free_ports(PORT_TCI_PQD 4)
+
+		add_test(NAME api-test-tls-conn-info-pq-default
+			 COMMAND lws-api-test-tls-conn-info --port ${PORT_TCI_PQD}
+				 --cert ${TCI_CERTS}/localhost-100y.cert
+				 --key ${TCI_CERTS}/localhost-100y.key
+				 --expect-pq --skip-without-pq)
+		set_tests_properties(api-test-tls-conn-info-pq-default
+				     PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+	endif()
+
 	if (websockets_shared)
 		target_link_libraries(${SAMP} websockets_shared ${LIBWEBSOCKETS_DEP_LIBS})
 		add_dependencies(${SAMP} websockets_shared)

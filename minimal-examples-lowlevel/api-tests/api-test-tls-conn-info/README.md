@@ -25,12 +25,10 @@ list in the tls library's own syntax, eg, a GnuTLS priority string.
 With an OpenSSL that has ML-KEM (3.5+), ctest also runs
 `api-test-tls-conn-info-pq`, restricting both ends to `X25519MLKEM768`.
 
-On GnuTLS 3.8.10+ built with leancrypto, the same check is
-
-```
- $ ./lws-api-test-tls-conn-info --cert <cert> --key <key> \
-	--ciphers 'NORMAL:-GROUP-ALL:+GROUP-X25519-MLKEM768' --expect-pq
-```
+On GnuTLS, lws puts the ML-KEM hybrid groups first by default (where the
+GnuTLS has them: recent, built with leancrypto), so ctest runs
+`api-test-tls-conn-info-pq-default` with `--expect-pq` and no cipher list.
+`--skip-without-pq` makes it exit 77, skipped, on a GnuTLS without them.
 
 ## usage
 
@@ -43,6 +41,7 @@ Commandline option|Meaning
 --groups <list>|Group list for both ends (OpenSSL), eg, `X25519MLKEM768`
 --ciphers <list>|Cipher list for both ends, in the tls library's syntax
 --expect-pq|Every tls step must have used a post-quantum group
+--skip-without-pq|Exit 77 (skipped) if the tls library has no ML-KEM hybrid groups (GnuTLS)
 
 ```
  $ ./lws-api-test-tls-conn-info --cert localhost-100y.cert --key localhost-100y.key

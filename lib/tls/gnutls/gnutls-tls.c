@@ -116,6 +116,97 @@ lws_tls_vhost_backend_free_ctx(lws_tls_ctx *ctx)
  * SSL_OP_NO_RENEGOTIATION buys on openssl.
  */
 
+/*
+ * Post-quantum key exchange by default.  gnutls' "NORMAL" leaves out the
+ * ML-KEM hybrids even on a build that has them (recent, with leancrypto),
+ * so a server on it meets every client with a classical key exchange, whose
+ * session keys a quantum computer could later recover from a recording.  The
+ * certificate's signature is not part of that: it only has to hold at the
+ * time of the handshake.
+ *
+ * A gnutls without ML-KEM refuses the whole priority string if it names a
+ * hybrid group, so they are named only where gnutls knows them, and callers
+ * fall back to prio as given if gnutls still refuses it.
+ *
+ * Only a priority string that says nothing about groups is changed: one that
+ * names groups, or a Suite B profile, chose them, and keeps its choice.  The
+ * groups prio leaves are kept as they are and follow the hybrids, rather than
+ * using "+GROUP-ALL", which would put back groups a profile like SECURE192
+ * left out.
+ */
+
+#if GNUTLS_VERSION_NUMBER >= 0x030809
+static const char * const hybrids[] = {
+	"X25519-MLKEM768",
+	"SECP256R1-MLKEM768",
+};
+#endif
+
+char *
+lws_gnutls_prio_pq_first(const char *prio)
+{
+#if GNUTLS_VERSION_NUMBER >= 0x030809
+	static const char add[] = ":+GROUP-";
+	const unsigned int *groups;
+	gnutls_priority_t pc;
+	size_t len, m, i;
+	const char *name;
+	int n, g, known = 0;
+	char *out;
+
+	if (strstr(prio, "GROUP-") || strstr(prio, "SUITEB"))
+		return NULL;
+
+	len = strlen(prio) + sizeof(":-GROUP-ALL");
+	for (i = 0; i < LWS_ARRAY_SIZE(hybrids); i++)
+		if (gnutls_group_get_id(hybrids[i]) != GNUTLS_GROUP_INVALID) {
+			len += sizeof(add) + strlen(hybrids[i]);
+			known++;
+		}
+	if (!known)
+		return NULL;
+
+	if (gnutls_priority_init(&pc, prio, NULL) < 0)
+		return NULL;
+	n = gnutls_priority_group_list(pc, &groups);
+	for (g = 0; g < n; g++) {
+		name = gnutls_group_get_name((gnutls_group_t)groups[g]);
+		if (name)
+			len += sizeof(add) + strlen(name);
+	}
+
+	out = lws_malloc(len, __func__);
+	if (!out) {
+		gnutls_priority_deinit(pc);
+		return NULL;
+	}
+
+	m = (size_t)lws_snprintf(out, len, "%s:-GROUP-ALL", prio);
+	for (i = 0; i < LWS_ARRAY_SIZE(hybrids); i++)
+		if (gnutls_group_get_id(hybrids[i]) != GNUTLS_GROUP_INVALID)
+			m += (size_t)lws_snprintf(out + m, len - m, "%s%s",
+						  add, hybrids[i]);
+	for (g = 0; g < n; g++) {
+		name = gnutls_group_get_name((gnutls_group_t)groups[g]);
+		if (!name)
+			continue;
+		for (i = 0; i < LWS_ARRAY_SIZE(hybrids); i++)
+			if (!strcmp(name, hybrids[i]))
+				break;
+		if (i == LWS_ARRAY_SIZE(hybrids))
+			m += (size_t)lws_snprintf(out + m, len - m, "%s%s",
+						  add, name);
+	}
+	gnutls_priority_deinit(pc);
+
+	return out;
+#else
+	(void)prio;
+
+	return NULL;
+#endif
+}
+
 static int
 lws_gnutls_priority_init(gnutls_priority_t *pr, const char *cipher_list,
 			 long options_clear, const char *who)
@@ -123,8 +214,8 @@ lws_gnutls_priority_init(gnutls_priority_t *pr, const char *cipher_list,
 	static const char floor[] = ":-VERS-SSL3.0:-VERS-TLS1.0:-VERS-TLS1.1";
 	unsigned long long oc = (unsigned long long)options_clear;
 	const char *err = NULL;
+	char *prio, *pq;
 	size_t len;
-	char *prio;
 	int n;
 
 	/*
@@ -144,6 +235,19 @@ lws_gnutls_priority_init(gnutls_priority_t *pr, const char *cipher_list,
 		     (oc & (unsigned long long)(SSL_OP_NO_TLSv1 |
 						SSL_OP_NO_TLSv1_1)) ? "" :
 						":-VERS-TLS1.1");
+
+	pq = lws_gnutls_prio_pq_first(prio);
+	if (pq) {
+		n = gnutls_priority_init(pr, pq, NULL);
+		if (n < 0)
+			lwsl_info("%s: '%s' refused, without PQ groups first\n",
+				  who, pq);
+		lws_free(pq);
+		if (n >= 0) {
+			lws_free(prio);
+			return 0;
+		}
+	}
 
 	n = gnutls_priority_init(pr, prio, &err);
 	if (n < 0)

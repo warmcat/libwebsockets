@@ -316,7 +316,7 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 	static const char quic_vers[] = ":-VERS-ALL:+VERS-TLS1.3"
 					":%DISABLE_TLS13_COMPAT_MODE";
 	const char *user_ciphers = NULL;
-	char *priority;
+	char *priority, *pq;
 	size_t len;
 
 #if defined(LWS_WITH_CLIENT)
@@ -344,6 +344,18 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 		return -1;
 	lws_snprintf(priority, len, "%s%s", user_ciphers, quic_vers);
 
+	/* post-quantum key exchange first where gnutls has it, see
+	 * lws_gnutls_prio_pq_first() */
+	pq = lws_gnutls_prio_pq_first(priority);
+	if (pq) {
+		ret = gnutls_priority_set_direct(session, pq, NULL);
+		lws_free(pq);
+		if (ret >= 0) {
+			lws_free(priority);
+			goto prio_set;
+		}
+	}
+
 	ret = gnutls_priority_set_direct(session, priority, NULL);
 	if (ret < 0)
 		lwsl_err("%s: gnutls_priority_set_direct '%s' failed: %s\n",
@@ -351,6 +363,8 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 	lws_free(priority);
 	if (ret < 0)
 		return -1;
+
+prio_set:
 
 	if (!wsi->io->tls.quic_tp_send) {
 		/* Construct dynamically to include loc_cid */

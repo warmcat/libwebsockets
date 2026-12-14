@@ -25,12 +25,19 @@
  * (the tls library's own syntax, eg, a GnuTLS priority string), so a run can
  * restrict the handshake to a post-quantum group, and --expect-pq then
  * requires both ends to see that the group is post-quantum.
+ *
+ * On GnuTLS, lws puts the ML-KEM hybrid groups first by default, so
+ * --expect-pq without --ciphers checks that default.  --skip-without-pq
+ * exits 77 (skipped) on a GnuTLS without those groups, which can't pass it.
  */
 
 #include <libwebsockets.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#if defined(LWS_WITH_GNUTLS)
+#include <gnutls/gnutls.h>
+#endif
 
 #define STEP_TIMEOUT_S	10
 
@@ -364,6 +371,16 @@ int main(int argc, const char **argv)
 	groups	= lws_cmdline_option(argc, argv, "--groups");
 	ciphers	= lws_cmdline_option(argc, argv, "--ciphers");
 	expect_pq = !!lws_cmdline_option(argc, argv, "--expect-pq");
+
+	if (lws_cmdline_option(argc, argv, "--skip-without-pq")) {
+#if defined(LWS_WITH_GNUTLS)
+		if (gnutls_group_get_id("X25519-MLKEM768") ==
+						GNUTLS_GROUP_INVALID) {
+			lwsl_user("SKIP: this gnutls has no ML-KEM hybrids\n");
+			return 77;
+		}
+#endif
+	}
 
 	if (!cert || !key) {
 		lwsl_err("--cert and --key are required\n");

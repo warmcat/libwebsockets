@@ -197,9 +197,12 @@ that is 8.
 `client-tls13-ciphers` and `client-ecdh-curve` set the tls policy for the
 whole lwsws instance: every vhost starts from them, in place of the built-in
 defaults, and a vhost that sets one of its own still uses that.  They mean
-the same as the vhost options of the same names, see below.  Eg, with GnuTLS
-3.8.10+ built with leancrypto, to prefer the RFC 10024 post-quantum hybrid
-groups everywhere while still allowing classical clients, for h1, h2 and h3:
+the same as the vhost options of the same names, see below.
+
+With GnuTLS, lws already prefers the RFC 10024 post-quantum hybrid groups,
+where the GnuTLS has them (recent, built with leancrypto), for any priority
+string that names no groups, including the default: see `ciphers` below.  To
+name the groups yourself, eg, to add the ML-KEM-1024 one, for h1, h2 and h3:
 
 ```
    "global": {
@@ -474,11 +477,13 @@ and auth-server plugins do that for their pages.
 
  - "`ciphers`": "<cipher list>"  sets the allowed list of TLS <= 1.2 ciphers and key exchange protocols for the serving SSL_CTX on the vhost.  With OPENSSL, the default list is restricted to only those providing PFS (Perfect Forward Secrecy) on the author's Fedora system.
 
- With GNUTLS, this string is used verbatim as the gnutls priority string for the vhost's server side, and controls the protocol versions as well as the ciphers.  The default is "`NORMAL:-VERS-TLS1.0:-VERS-TLS1.1`", ie, the gnutls NORMAL set with TLS1.0 and TLS1.1 disabled, since offering those caps the server at a "B" on ssllabs.com.  If you need TLS1.2 only, use eg "`NORMAL:-VERS-ALL:+VERS-TLS1.2:+VERS-TLS1.3`".
+ With GNUTLS, this string is the gnutls priority string for the vhost's server side, and controls the protocol versions as well as the ciphers.  The default is "`NORMAL:-VERS-TLS1.0:-VERS-TLS1.1`", ie, the gnutls NORMAL set with TLS1.0 and TLS1.1 disabled, since offering those caps the server at a "B" on ssllabs.com.  If you need TLS1.2 only, use eg "`NORMAL:-VERS-ALL:+VERS-TLS1.2:+VERS-TLS1.3`".
+
+ gnutls' NORMAL leaves out the post-quantum ML-KEM hybrid key exchange groups even where gnutls has them, so if the string names no groups (no "`GROUP-`", and not a SUITEB profile), lws puts `X25519-MLKEM768` and `SECP256R1-MLKEM768` first, ahead of the groups the string gives, where gnutls knows them; a gnutls that refuses them gets the string as it is.  This is for the key exchange, not the certificate: a classical (eg, P-256) certificate is fine.  Naming any group yourself leaves the choice to you.
  
  If you need to allow weaker ciphers, you can provide an alternative list here per-vhost.
 
- - "`client-ssl-ciphers`": "<cipher list>"  sets the allowed list of <= TLS1.2 ciphers and key exchange protocols for the client SSL_CTX on the vhost.  With GNUTLS, this is the gnutls priority string for the vhost's client side, defaulting to "`NORMAL:-VERS-TLS1.0:-VERS-TLS1.1`".
+ - "`client-ssl-ciphers`": "<cipher list>"  sets the allowed list of <= TLS1.2 ciphers and key exchange protocols for the client SSL_CTX on the vhost.  With GNUTLS, this is the gnutls priority string for the vhost's client side, defaulting to "`NORMAL:-VERS-TLS1.0:-VERS-TLS1.1`", with the post-quantum hybrid groups put first as for "`ciphers`".
 
  - "`tls13-ciphers`": "<cipher list>"  OPENSSL 1.1.1+ only: sets allowed list of TLS1.3+ ciphers and key exchange protocols for the client SSL_CTX on the vhost.  The default is to allow all.
 
