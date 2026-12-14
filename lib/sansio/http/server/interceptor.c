@@ -833,6 +833,23 @@ serve_file:
 	return 0;
 }
 
+/*
+ * What a vhd holds, given back by PROTOCOL_DESTROY, and by a PROTOCOL_INIT
+ * that fails, since lws frees the vhd then without a PROTOCOL_DESTROY
+ */
+static void
+lws_interceptor_vhd_cleanup(struct vhd_interceptor *vhd)
+{
+	lws_sul_cancel(&vhd->sul_stats);
+	lws_jwk_destroy(&vhd->jwk);
+	while (vhd->cidr_head) {
+		struct lws_interceptor_cidr *cidr = vhd->cidr_head;
+
+		vhd->cidr_head = cidr->next;
+		free(cidr);
+	}
+}
+
 int
 lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 		     void *user, void *in, size_t len,
@@ -906,9 +923,6 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 		if (!lws_pvo_get_str(in, "stats-logging", &cp))
 			vhd->stats_logging = !!atoi(cp);
 
-		lws_sul_schedule(vhd->context, 0, &vhd->sul_stats,
-				 stats_cb, 60LL * LWS_USEC_PER_SEC);
-
 		if (!lws_pvo_get_str(in, "auth-header-name", &vhd->auth_header_name))
 			lwsl_vhost_info(vhd->vhost, "Auth header injection enabled: %s",
 				  vhd->auth_header_name);
@@ -923,13 +937,19 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 
 			if (!cidr) {
 				lwsl_vhost_err(vhd->vhost, "%s: OOM", __func__);
+				lws_interceptor_vhd_cleanup(vhd);
 				return -1;
 			}
 
-			if (lws_parse_cidr(pvo->value, &cidr->sa46, &cidr->len)) {
-				lwsl_vhost_err(vhd->vhost, "%s: Bad CIDR %s", __func__,
-						pvo->value);
+			if (!pvo->value || lws_parse_cidr(pvo->value,
+						&cidr->sa46, &cidr->len)) {
+				lwsl_vhost_err(vhd->vhost, "%s: Bad CIDR %s%s",
+					__func__, pvo->value ? pvo->value : "(null)",
+					pvo->value && strchr(pvo->value, ':') ?
+					" (an IPv6 net needs its \"::\", eg, "
+					"2001:db8:1:2::/62)" : "");
 				free(cidr);
+				lws_interceptor_vhd_cleanup(vhd);
 				return -1;
 			}
 
@@ -938,19 +958,19 @@ lws_callback_interceptor(struct lws *wsi, enum lws_callback_reasons reason,
 
 			pvo = lws_pvo_search(pvo->next, "cidr-allow");
 		}
+
+		/*
+		 * Last, once nothing can fail: a failed init's vhd is freed
+		 * with no PROTOCOL_DESTROY, which would leave the sul listed
+		 * in freed memory
+		 */
+		lws_sul_schedule(vhd->context, 0, &vhd->sul_stats,
+				 stats_cb, 60LL * LWS_USEC_PER_SEC);
 		break;
 
 	case LWS_CALLBACK_PROTOCOL_DESTROY:
-		if (vhd) {
-			lws_sul_cancel(&vhd->sul_stats);
-			lws_jwk_destroy(&vhd->jwk);
-			while (vhd->cidr_head) {
-				struct lws_interceptor_cidr *cidr = vhd->cidr_head;
-
-				vhd->cidr_head = cidr->next;
-				free(cidr);
-			}
-		}
+		if (vhd)
+			lws_interceptor_vhd_cleanup(vhd);
 		break;
 
 	case LWS_CALLBACK_HTTP_INTERCEPTOR_CHECK:
