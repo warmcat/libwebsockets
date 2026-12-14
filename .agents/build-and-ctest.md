@@ -218,6 +218,14 @@
    with 3 - 5 burners api-test-ws-server-examples ran like the riscv64
    builder carrying five jobs, the fixed-volume phases 5 - 15x slower and
    the fixed waits unchanged, which shows which window gives out next.
+ - **A test that judges scaling by a ratio of two timings** wants cpu
+   time, not wall time, and a size ratio wide enough that linear and
+   quadratic stay apart under noise.  Under `ctest -j` the longer run is
+   preempted many times where the short one is not, and the M1 moves it
+   to slower cores: api-test-auth-dns-zone-load's 4x text took 8 - 16x
+   wall time in every pair of a run, as much as quadratic.  Timing by
+   `getrusage()` and 16x the text (linear 16x, quadratic 256x, limit 64x)
+   fixed it; check the limit still fails a deliberately quadratic build.
  - **Single-stack builds** (`-DLWS_IPV4=OFF` / `-DLWS_IPV6=OFF`) make
    `LWS_CTEST_SERVER_RESOLVE` the literal `::1` / `127.0.0.1` instead of
    `localhost`.  The local test certs therefore carry
