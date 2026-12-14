@@ -22,5 +22,7 @@ This plugin provides a WebSocket-based waiting room for devices that have not ye
 
 - **Devices**: Devices connect to this protocol over WebSocket and send JSON payloads containing their identifying information (`name`, `serial`, `user_code`).
 - **Listeners (Admins)**: Admins connect to the same protocol, providing their JWT cookie. If validation succeeds, they are registered as a listener.
-- **Broadcast**: When a device connects or disconnects, the plugin broadcasts its state to all connected listeners.
-- **Identification**: A listener can send `{"cmd": "identify", "serial": "<device-serial>"}`. The plugin will route this `identify` command down to the target device, allowing it to perform a physical identification action (e.g., blink an LED).
+- **Broadcast**: When a device announces itself or disconnects, the plugin tells all connected listeners, `{"event":"device_joined","id":<id>,"name","serial","user_code","expires"}` and `{"event":"device_left","id":<id>,"serial"}`.  A listener that connects later is told about every device already announced.
+- **Identification**: A listener can send `{"cmd": "identify", "id": <id>}`. The plugin will route this `identify` command down to the device with that id, allowing it to perform a physical identification action (e.g., blink an LED).
+
+The `id` is the plugin's, one per device connection.  The `name` and `serial` are only what the device says about itself: any client can connect and announce any serial, including one a real device already announced.  So listeners must know devices by `id`, not `serial`: then the device that blinks for an identify is the one whose `user_code` the admin is looking at.  A device announces once; later announcements on the same connection are ignored, so it can't change what it showed after it was identified.
