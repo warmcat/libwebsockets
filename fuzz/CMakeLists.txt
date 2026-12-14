@@ -137,8 +137,12 @@ if (UNIX AND LWS_WITH_NETWORK)
 	# the network and the clock (sansio-peer.h), against an application
 	# that answers (sansio-srv-app.h) or a client that reads its answers
 	# at its own pace (sansio-cli-app.h)
+	#
+	# The server app mounts /gated behind an interceptor_path, which only
+	# exists in struct lws_http_mount with JOSE, so without it the srv
+	# targets neither compile nor mean anything (no gate to test).
 
-	if (LWS_WITH_SERVER AND LWS_ROLE_WS AND LWS_WITH_FILE_OPS)
+	if (LWS_WITH_SERVER AND LWS_ROLE_WS AND LWS_WITH_FILE_OPS AND LWS_WITH_JOSE)
 		lws_add_fuzz_target(srv-h1)
 		if (LWS_WITH_HTTP2)
 			lws_add_fuzz_target(srv-h2)
