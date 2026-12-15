@@ -136,7 +136,8 @@
  * of what it is not reading meanwhile, then it reads the answer.
  *
  * And a ws client told "100 Continue" ahead of its 101: it waits on for the
- * 101, and is established by it.  And an h1 client given a response with no
+ * 101, and is established by it.  And one whose 101 accepts an extension it
+ * did not offer: it fails the connection.  And an h1 client given a response with no
  * body (to a HEAD, or a 304) whose headers speak of one: it completes the
  * transaction at the end of the headers.  And one whose app pulls a response
  * delimited by the close only after the peer has finished, which OSX reports
@@ -5320,11 +5321,11 @@ client_connect(struct lws_context *cx, struct lws_vhost *vh,
  * A ws client connection over tp, its upgrade request checked and answered
  * with pre (interim responses ahead of the 101, or ""), then the 101 with the
  * accept value of the key it chose, and resp_hdrs.  Unless quiet, the client
- * sends "Hello" once it is established.  Returns nonzero unless it is
- * established (and, unless quiet, sent it).
+ * sends "Hello" once it is established.  Returns -1 if there was no upgrade
+ * request as it should be, otherwise nonzero if the answer was not all taken.
  */
 static int
-ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
+ws_client_answer(struct lws_context *cx, struct lws_vhost *vh,
 		 struct transport *tp, const char *pre, const char *resp_hdrs,
 		 int quiet)
 {
@@ -5339,7 +5340,7 @@ ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
 
 	if (!client_connect(cx, vh, tp, "/echo", NULL, "echo")) {
 		lwsl_err("ws connect failed\n");
-		return 1;
+		return -1;
 	}
 	cli.quiet = quiet;
 	pump(cx, tp);
@@ -5352,7 +5353,7 @@ ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
 	    memcmp(k + 21 + 24, "\r\n", 2)) {
 		lwsl_err("bad ws upgrade request\n");
 		lwsl_hexdump_err(tp->tx, tp->tx_len);
-		return 1;
+		return -1;
 	}
 	memcpy(key, k + 21, 24);
 	memcpy(key + 24, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 37);
@@ -5361,7 +5362,23 @@ ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
 	n = lws_snprintf(resp, sizeof(resp), "%s%s%s\r\n%s\r\n", pre, resp_ws,
 			 accept, resp_hdrs);
 
-	if (feed(cx, tp, resp, (size_t)n)) {
+	return feed(cx, tp, resp, (size_t)n);
+}
+
+/*
+ * As ws_client_answer(), returning nonzero unless the client is established
+ * (and, unless quiet, sent "Hello").
+ */
+static int
+ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
+		 struct transport *tp, const char *pre, const char *resp_hdrs,
+		 int quiet)
+{
+	int n = ws_client_answer(cx, vh, tp, pre, resp_hdrs, quiet);
+
+	if (n < 0)
+		return 1;
+	if (n) {
 		lwsl_err("ws upgrade response not consumed\n");
 		return 1;
 	}
@@ -5512,6 +5529,38 @@ ws_client_interim_half(struct lws_context *cx, struct lws_vhost *vh)
 		  "for its 101: PASS\n");
 
 	return tr_end();
+}
+
+/*
+ * 62: a ws client whose server accepts an extension in its 101 that the
+ * client did not offer (its vhost has none).  The client must fail the
+ * connection (RFC 6455 4.1, the client's 5th check, and 9.1), whether lws
+ * was built with extensions or without: it writes nothing more, the app is
+ * told of the failure, and the connection is released.
+ */
+static int
+ws_client_ext_unoffered_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+
+	tr_begin("ws-client-ext-unoffered", "client", 1);
+	if (ws_client_answer(cx, vh, &tp, "",
+			     "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+			     1) < 0) {
+		lwsl_err("case 62: failed\n");
+		return 1;
+	}
+	if (!cli.error || !tp.closed || tp.tx_len) {
+		lwsl_err("case 62: err %d closed %d tx %d\n", cli.error,
+			 tp.closed, (int)tp.tx_len);
+		return 1;
+	}
+	if (tr_end())
+		return 1;
+	lwsl_user("case 62: a ws client fails a 101 accepting an extension "
+		  "it did not offer: PASS\n");
+
+	return 0;
 }
 
 static int
@@ -6836,6 +6885,9 @@ main(int argc, const char **argv)
 		goto bail;
 	at(cx, 4190);
 	if (client_bodyless_half(cx, vh))
+		goto bail;
+	at(cx, 4195);
+	if (ws_client_ext_unoffered_half(cx, vh))
 		goto bail;
 #endif
 

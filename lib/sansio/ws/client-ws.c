@@ -616,6 +616,17 @@ check_extensions:
 	}
 
 check_accept:
+#else
+	/*
+	 * Built without extensions, we offered none, so the server must not
+	 * accept any: RFC 6455 4.1 (the client's 5th check) and 9.1 say the
+	 * client must fail the connection if it does
+	 */
+	if (lws_hdr_total_length(wsi, WSI_TOKEN_EXTENSIONS)) {
+		lwsl_wsi_warn(wsi, "server accepted an ext we did not offer");
+		*cce = "HS: EXT: unknown ext";
+		goto bail2;
+	}
 #endif
 
 	/*
