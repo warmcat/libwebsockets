@@ -97,6 +97,23 @@ LWS_VISIBLE LWS_EXTERN int
 lws_jwk_import(struct lws_jwk *jwk, lws_jwk_key_import_callback cb, void *user,
 	       const char *in, size_t len);
 
+/** lws_jwk_import_set() - import every key of a JWK Set into an array
+ *
+ * \param keys: array of \p max JWKs to take the keys
+ * \param max: how many keys \p keys can hold
+ * \param in: a JWK Set, ie, {"keys":[ ... ]}, in utf-8
+ * \param len: the length of \p in in bytes
+ *
+ * Imports each key of the RFC7517 JWK Set into the next entry of \p keys,
+ * in the order they appear.  Returns the number of keys imported, or -1 if
+ * the set doesn't parse, any key in it is bad, it is empty, or it has more
+ * than \p max keys.  On -1, nothing is left allocated in \p keys.
+ *
+ * Call lws_jwk_destroy() on each imported key when done with it.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_jwk_import_set(struct lws_jwk *keys, int max, const char *in, size_t len);
+
 /** lws_jwk_destroy() - Destroy a JSON Web key
  *
  * \param jwk: the JWK object to destroy

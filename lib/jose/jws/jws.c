@@ -991,6 +991,591 @@ lws_jws_sig_confirm_json(const char *in, size_t len,
 	return lws_jws_sig_confirm(&jws->map_b64, &jws->map, jwk, context);
 }
 
+/*
+ * RFC7515 7.2.1 general JWS JSON serialization, where every key of a set must
+ * have signed the payload, each with its own signature over the payload alone.
+ *
+ * Unlike the parsers above, this one accepts only what it needs, so there is
+ * nothing in the JWS that it ignores, and nothing that two parsers could read
+ * differently: the document is exactly
+ *
+ *   {"payload":"<b64u>","signatures":[{"protected":"<b64u>",
+ *					"signature":"<b64u>"}, ...]}
+ *
+ * in any member order, and each protected header is exactly
+ *
+ *   {"alg":"<alg>","kid":"<kid>"}
+ *
+ * The key is never taken from the JWS, and neither is its alg: kid picks one
+ * of the caller's keys, and the header's alg must be the one that key states.
+ */
+
+#define LWS_JWS_ALL_ALG_MAX	24
+#define LWS_JWS_ALL_KID_MAX	128
+
+struct lws_jws_all_sig {
+	struct lws_jws_map		map_b64; /* LJWS_JOSE, LJWS_SIG */
+	struct lws_jws_map		map;	 /* the same, decoded */
+};
+
+struct lws_jws_all_parse {
+	struct lws_jws_all_sig		sig[LWS_JWS_MAX_SIGS];
+	struct lws_jws_map		pyld_b64, pyld; /* LJWS_PYLD only */
+
+	/* where the string being parsed goes */
+	const char			**b64;
+	uint32_t			*b64_len;
+	const char			**dec;
+	uint32_t			*dec_len;
+
+	char				*temp;
+	size_t				temp_left;
+
+	int				max_sigs;
+	int				nsigs;
+	uint8_t				seen_top;
+	uint8_t				seen_sigs;
+	uint8_t				complete;
+};
+
+static int
+lws_jws_all_path_is(struct lejp_ctx *ctx, const char *path)
+{
+	return !strcmp(ctx->path, path);
+}
+
+static signed char
+lws_jws_all_cb(struct lejp_ctx *ctx, char reason)
+{
+	struct lws_jws_all_parse *a = (struct lws_jws_all_parse *)ctx->user;
+	struct lws_jws_all_sig *s;
+	int n;
+
+	switch (reason) {
+	case LEJPCB_CONSTRUCTED:
+	case LEJPCB_DESTRUCTED:
+	case LEJPCB_START:
+	case LEJPCB_FAILED:
+	case LEJPCB_ARRAY_END:
+	case LEJPCB_OBJECT_END:
+		return 0;
+
+	case LEJPCB_COMPLETE:
+		a->complete = 1;
+		return 0;
+
+	case LEJPCB_OBJECT_START:
+		if (lws_jws_all_path_is(ctx, "") && !a->seen_top) {
+			a->seen_top = 1;
+			return 0;
+		}
+		if (lws_jws_all_path_is(ctx, "signatures[]")) {
+			if (a->nsigs == a->max_sigs) {
+				lwsl_notice("%s: more than %d signatures\n",
+					    __func__, a->max_sigs);
+				return -1;
+			}
+			a->nsigs++;
+			return 0;
+		}
+		break;
+
+	case LEJPCB_ARRAY_START:
+		/* lejp has already added the [] when it tells us */
+		if (lws_jws_all_path_is(ctx, "signatures[]") && !a->seen_sigs) {
+			a->seen_sigs = 1;
+			return 0;
+		}
+		break;
+
+	case LEJPCB_PAIR_NAME:
+		if (lws_jws_all_path_is(ctx, "payload") ||
+		    lws_jws_all_path_is(ctx, "signatures") ||
+		    lws_jws_all_path_is(ctx, "signatures[].protected") ||
+		    lws_jws_all_path_is(ctx, "signatures[].signature"))
+			return 0;
+		break;
+
+	case LEJPCB_VAL_STR_START:
+		s = a->nsigs ? &a->sig[a->nsigs - 1] : NULL;
+
+		if (lws_jws_all_path_is(ctx, "payload")) {
+			a->b64		= &a->pyld_b64.buf[LJWS_PYLD];
+			a->b64_len	= &a->pyld_b64.len[LJWS_PYLD];
+			a->dec		= &a->pyld.buf[LJWS_PYLD];
+			a->dec_len	= &a->pyld.len[LJWS_PYLD];
+		} else if (s &&
+			   lws_jws_all_path_is(ctx, "signatures[].protected")) {
+			a->b64		= &s->map_b64.buf[LJWS_JOSE];
+			a->b64_len	= &s->map_b64.len[LJWS_JOSE];
+			a->dec		= &s->map.buf[LJWS_JOSE];
+			a->dec_len	= &s->map.len[LJWS_JOSE];
+		} else if (s &&
+			   lws_jws_all_path_is(ctx, "signatures[].signature")) {
+			a->b64		= &s->map_b64.buf[LJWS_SIG];
+			a->b64_len	= &s->map_b64.len[LJWS_SIG];
+			a->dec		= &s->map.buf[LJWS_SIG];
+			a->dec_len	= &s->map.len[LJWS_SIG];
+		} else
+			break;
+
+		if (*a->b64) {
+			lwsl_notice("%s: duplicate %s\n", __func__, ctx->path);
+			return -1;
+		}
+
+		*a->b64		= a->temp;
+		*a->b64_len	= 0;
+
+		return 0;
+
+	case LEJPCB_VAL_STR_CHUNK:
+	case LEJPCB_VAL_STR_END:
+		if (!a->b64 || ctx->npos > a->temp_left)
+			break;
+
+		memcpy(a->temp, ctx->buf, ctx->npos);
+		a->temp		+= ctx->npos;
+		a->temp_left	-= ctx->npos;
+		*a->b64_len	+= ctx->npos;
+
+		if (reason == LEJPCB_VAL_STR_CHUNK)
+			return 0;
+
+		if (a->temp_left > INT_MAX)
+			break;
+
+		n = lws_b64_decode_string_len(*a->b64, (int)*a->b64_len,
+					      a->temp, (int)a->temp_left);
+		if (n <= 0) {
+			lwsl_notice("%s: bad base64 in %s\n", __func__,
+				    ctx->path);
+			return -1;
+		}
+
+		*a->dec		= a->temp;
+		*a->dec_len	= (uint32_t)n;
+		a->temp		+= n;
+		a->temp_left	-= (size_t)n;
+		a->b64		= NULL;
+
+		return 0;
+
+	default:
+		/* numbers, true, false and null have no place in it */
+		break;
+	}
+
+	lwsl_notice("%s: unexpected %d at '%s'\n", __func__, reason, ctx->path);
+
+	return -1;
+}
+
+/* whatever lejp_parse() didn't consume may only be whitespace */
+
+static int
+lws_jws_all_parsed(int m, const char *in, size_t len, int complete)
+{
+	if (m < 0 || !complete || (size_t)m > len)
+		return 1;
+
+	in += len - (size_t)m;
+	while (m--) {
+		if (*in != ' ' && *in != '\t' && *in != '\r' && *in != '\n')
+			return 1;
+		in++;
+	}
+
+	return 0;
+}
+
+struct lws_jws_all_hdr {
+	char				alg[LWS_JWS_ALL_ALG_MAX];
+	char				kid[LWS_JWS_ALL_KID_MAX];
+	size_t				alg_len, kid_len;
+	char				*cur;
+	size_t				*cur_len, cur_max;
+	uint8_t				seen_top, seen_alg, seen_kid, complete;
+};
+
+static signed char
+lws_jws_all_hdr_cb(struct lejp_ctx *ctx, char reason)
+{
+	struct lws_jws_all_hdr *h = (struct lws_jws_all_hdr *)ctx->user;
+
+	switch (reason) {
+	case LEJPCB_CONSTRUCTED:
+	case LEJPCB_DESTRUCTED:
+	case LEJPCB_START:
+	case LEJPCB_FAILED:
+	case LEJPCB_OBJECT_END:
+		return 0;
+
+	case LEJPCB_COMPLETE:
+		h->complete = 1;
+		return 0;
+
+	case LEJPCB_OBJECT_START:
+		if (lws_jws_all_path_is(ctx, "") && !h->seen_top) {
+			h->seen_top = 1;
+			return 0;
+		}
+		break;
+
+	case LEJPCB_PAIR_NAME:
+		if (lws_jws_all_path_is(ctx, "alg") ||
+		    lws_jws_all_path_is(ctx, "kid"))
+			return 0;
+		break;
+
+	case LEJPCB_VAL_STR_START:
+		if (lws_jws_all_path_is(ctx, "alg") && !h->seen_alg) {
+			h->seen_alg	= 1;
+			h->cur		= h->alg;
+			h->cur_len	= &h->alg_len;
+			h->cur_max	= sizeof(h->alg);
+			return 0;
+		}
+		if (lws_jws_all_path_is(ctx, "kid") && !h->seen_kid) {
+			h->seen_kid	= 1;
+			h->cur		= h->kid;
+			h->cur_len	= &h->kid_len;
+			h->cur_max	= sizeof(h->kid);
+			return 0;
+		}
+		break;
+
+	case LEJPCB_VAL_STR_CHUNK:
+	case LEJPCB_VAL_STR_END:
+		if (!h->cur || *h->cur_len + ctx->npos >= h->cur_max)
+			break;
+		memcpy(h->cur + *h->cur_len, ctx->buf, ctx->npos);
+		*h->cur_len += ctx->npos;
+		if (reason == LEJPCB_VAL_STR_END)
+			h->cur = NULL;
+		return 0;
+
+	default:
+		break;
+	}
+
+	lwsl_notice("%s: unexpected %d at '%s'\n", __func__, reason, ctx->path);
+
+	return -1;
+}
+
+/*
+ * The keys must each say which alg they are for, and be told apart by their
+ * kid, which goes into the header we write as it is
+ */
+
+static int
+lws_jws_all_keys_check(struct lws_jwk *keys, int key_count)
+{
+	const struct lws_jose_jwe_alg *alg;
+	const struct lws_gencrypto_keyelem *k, *a;
+	int n, m;
+	size_t i;
+
+	if (!keys || key_count < 1 || key_count > LWS_JWS_MAX_SIGS)
+		return 1;
+
+	for (n = 0; n < key_count; n++) {
+		k = &keys[n].meta[JWK_META_KID];
+		a = &keys[n].meta[JWK_META_ALG];
+
+		if (!k->buf || !k->len || k->len >= LWS_JWS_ALL_KID_MAX ||
+		    !a->buf || !a->len || a->len >= LWS_JWS_ALL_ALG_MAX ||
+		    strlen((const char *)a->buf) != a->len) {
+			lwsl_notice("%s: key %d needs a kid and an alg\n",
+				    __func__, n);
+			return 1;
+		}
+
+		if (lws_gencrypto_jws_alg_to_definition((const char *)a->buf,
+							&alg) ||
+		    !strcmp(alg->alg, "none")) {
+			lwsl_notice("%s: key %d has unusable alg %s\n",
+				    __func__, n, (const char *)a->buf);
+			return 1;
+		}
+
+		for (i = 0; i < k->len; i++)
+			if (k->buf[i] < 0x20 || k->buf[i] == '\"' ||
+			    k->buf[i] == '\\' || k->buf[i] == 0x7f) {
+				lwsl_notice("%s: key %d kid has 0x%02x\n",
+					    __func__, n, k->buf[i]);
+				return 1;
+			}
+
+		for (m = 0; m < n; m++)
+			if (keys[m].meta[JWK_META_KID].len == k->len &&
+			    !memcmp(keys[m].meta[JWK_META_KID].buf, k->buf,
+				    k->len)) {
+				lwsl_notice("%s: keys %d and %d share a kid\n",
+					    __func__, m, n);
+				return 1;
+			}
+	}
+
+	return 0;
+}
+
+int
+lws_jws_sig_confirm_json_all(struct lws_context *context,
+			     struct lws_jwk *keys, int key_count,
+			     const char *in, size_t len,
+			     char *out, size_t *out_len)
+{
+	struct lws_jws_all_parse *a;
+	struct lws_jws_all_hdr hdr;
+	struct lws_jws_map mb64, m;
+	uint8_t used[LWS_JWS_MAX_SIGS];
+	struct lejp_ctx jctx;
+	int n, k, r = -1;
+	size_t tl;
+	char *temp;
+
+	if (lws_jws_all_keys_check(keys, key_count) || !in || !len ||
+	    len > INT_MAX / 2 || !out || !out_len)
+		return -1;
+
+	/*
+	 * The b64 of each element is copied out of lejp's chunks, then decoded
+	 * after it, so together they need less than twice the input, plus
+	 * the decoder's slack at the end of each
+	 */
+
+	tl = (2 * len) + (4 * (1 + (2 * LWS_JWS_MAX_SIGS)));
+	a = lws_zalloc(sizeof(*a) + tl, __func__);
+	if (!a)
+		return -1;
+
+	temp		= (char *)&a[1];
+	a->temp		= temp;
+	a->temp_left	= tl;
+	a->max_sigs	= key_count;
+
+	lejp_construct(&jctx, lws_jws_all_cb, a, NULL, 0);
+	jctx.flags |= LEJP_FLAG_FEAT_STRICT_KEY_CHARS;
+	n = lejp_parse(&jctx, (const uint8_t *)in, (int)len);
+	lejp_destruct(&jctx);
+
+	if (lws_jws_all_parsed(n, in, len, a->complete)) {
+		lwsl_notice("%s: not a general JSON JWS (%d)\n", __func__, n);
+		goto bail;
+	}
+
+	if (!a->pyld.buf[LJWS_PYLD] || a->nsigs != key_count) {
+		lwsl_notice("%s: %d signatures for %d keys, or no payload\n",
+			    __func__, a->nsigs, key_count);
+		goto bail;
+	}
+
+	memset(used, 0, sizeof(used));
+
+	for (n = 0; n < a->nsigs; n++) {
+		struct lws_jws_all_sig *s = &a->sig[n];
+
+		if (!s->map.buf[LJWS_JOSE] || !s->map.buf[LJWS_SIG]) {
+			lwsl_notice("%s: signature %d incomplete\n",
+				    __func__, n);
+			goto bail;
+		}
+
+		memset(&hdr, 0, sizeof(hdr));
+		lejp_construct(&jctx, lws_jws_all_hdr_cb, &hdr, NULL, 0);
+		jctx.flags |= LEJP_FLAG_FEAT_STRICT_KEY_CHARS;
+		k = lejp_parse(&jctx, (const uint8_t *)s->map.buf[LJWS_JOSE],
+			       (int)s->map.len[LJWS_JOSE]);
+		lejp_destruct(&jctx);
+
+		if (lws_jws_all_parsed(k, s->map.buf[LJWS_JOSE],
+				       s->map.len[LJWS_JOSE], hdr.complete) ||
+		    !hdr.seen_alg || !hdr.seen_kid) {
+			lwsl_notice("%s: signature %d: header must be exactly "
+				    "alg and kid\n", __func__, n);
+			goto bail;
+		}
+
+		for (k = 0; k < key_count; k++)
+			if (keys[k].meta[JWK_META_KID].len == hdr.kid_len &&
+			    !memcmp(keys[k].meta[JWK_META_KID].buf, hdr.kid,
+				    hdr.kid_len))
+				break;
+
+		if (k == key_count || used[k]) {
+			lwsl_notice("%s: signature %d: kid %.*s is not one of "
+				    "ours, or signed twice\n", __func__, n,
+				    (int)hdr.kid_len, hdr.kid);
+			goto bail;
+		}
+		used[k] = 1;
+
+		if (keys[k].meta[JWK_META_ALG].len != hdr.alg_len ||
+		    memcmp(keys[k].meta[JWK_META_ALG].buf, hdr.alg,
+			   hdr.alg_len)) {
+			lwsl_notice("%s: signature %d: alg %.*s, but key %.*s "
+				    "is for %s\n", __func__, n,
+				    (int)hdr.alg_len, hdr.alg,
+				    (int)hdr.kid_len, hdr.kid,
+				    (const char *)keys[k].meta[JWK_META_ALG].buf);
+			goto bail;
+		}
+
+		memset(&mb64, 0, sizeof(mb64));
+		memset(&m, 0, sizeof(m));
+		mb64.buf[LJWS_JOSE]	= s->map_b64.buf[LJWS_JOSE];
+		mb64.len[LJWS_JOSE]	= s->map_b64.len[LJWS_JOSE];
+		mb64.buf[LJWS_PYLD]	= a->pyld_b64.buf[LJWS_PYLD];
+		mb64.len[LJWS_PYLD]	= a->pyld_b64.len[LJWS_PYLD];
+		mb64.buf[LJWS_SIG]	= s->map_b64.buf[LJWS_SIG];
+		mb64.len[LJWS_SIG]	= s->map_b64.len[LJWS_SIG];
+		m.buf[LJWS_JOSE]	= s->map.buf[LJWS_JOSE];
+		m.len[LJWS_JOSE]	= s->map.len[LJWS_JOSE];
+		m.buf[LJWS_PYLD]	= a->pyld.buf[LJWS_PYLD];
+		m.len[LJWS_PYLD]	= a->pyld.len[LJWS_PYLD];
+		m.buf[LJWS_SIG]		= s->map.buf[LJWS_SIG];
+		m.len[LJWS_SIG]		= s->map.len[LJWS_SIG];
+
+		if (lws_jws_sig_confirm(&mb64, &m, &keys[k], context)) {
+			lwsl_notice("%s: signature %d (%s) is bad\n", __func__,
+				    n, (const char *)keys[k].meta[JWK_META_ALG].buf);
+			goto bail;
+		}
+	}
+
+	if (a->pyld.len[LJWS_PYLD] > *out_len) {
+		lwsl_notice("%s: payload too big for out\n", __func__);
+		goto bail;
+	}
+
+	memcpy(out, a->pyld.buf[LJWS_PYLD], a->pyld.len[LJWS_PYLD]);
+	*out_len = a->pyld.len[LJWS_PYLD];
+	r = 0;
+
+bail:
+	lws_free(a);
+
+	return r;
+}
+
+static int LWS_FORMAT(3)
+lws_jws_all_printf(char **p, char *end, const char *format, ...)
+{
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(*p, lws_ptr_diff_size_t(end, *p), format, ap);
+	va_end(ap);
+
+	if (n < 0 || (size_t)n >= lws_ptr_diff_size_t(end, *p))
+		return 1;
+
+	*p += n;
+
+	return 0;
+}
+
+int
+lws_jws_sign_json_all(struct lws_context *context,
+		      struct lws_jwk *keys, int key_count,
+		      const char *payload, size_t payload_len,
+		      char *out, size_t *out_len)
+{
+	char hdr[24 + LWS_JWS_ALL_ALG_MAX + LWS_JWS_ALL_KID_MAX], *p, *end,
+	     *pyld_b64 = NULL, *hdr_b64 = NULL, *sig_b64 = NULL;
+	size_t pyld_b64_size, hdr_b64_size, sig_b64_size;
+	struct lws_jose jose;
+	struct lws_jws jws;
+	int n, h, pl, r = -1;
+
+	if (lws_jws_all_keys_check(keys, key_count) || !payload ||
+	    !payload_len || payload_len > INT_MAX / 2 || !out || !out_len ||
+	    *out_len < 2)
+		return -1;
+
+	pyld_b64_size	= (size_t)lws_base64_size((int)payload_len);
+	sig_b64_size	= (size_t)lws_base64_size(LWS_GENMLDSA_MAX_SIG_LEN >
+						  LWS_JWE_LIMIT_KEY_ELEMENT_BYTES ?
+						  LWS_GENMLDSA_MAX_SIG_LEN :
+						  LWS_JWE_LIMIT_KEY_ELEMENT_BYTES);
+
+	hdr_b64_size	= (size_t)lws_base64_size((int)sizeof(hdr));
+
+	pyld_b64	= lws_malloc(pyld_b64_size, __func__);
+	hdr_b64		= lws_malloc(hdr_b64_size, __func__);
+	sig_b64		= lws_malloc(sig_b64_size, __func__);
+	if (!pyld_b64 || !hdr_b64 || !sig_b64)
+		goto bail;
+
+	pl = lws_jws_base64_enc(payload, payload_len, pyld_b64, pyld_b64_size);
+	if (pl < 0)
+		goto bail;
+
+	p	= out;
+	end	= out + *out_len - 1;
+
+	if (lws_jws_all_printf(&p, end, "{\"payload\":\"%.*s\",\"signatures\":[",
+			       pl, pyld_b64))
+		goto bail_size;
+
+	for (n = 0; n < key_count; n++) {
+		h = lws_snprintf(hdr, sizeof(hdr), "{\"alg\":\"%s\",\"kid\":\"%s\"}",
+				 (const char *)keys[n].meta[JWK_META_ALG].buf,
+				 (const char *)keys[n].meta[JWK_META_KID].buf);
+		h = lws_jws_base64_enc(hdr, (size_t)h, hdr_b64, hdr_b64_size);
+		if (h < 0)
+			goto bail;
+
+		/* the maps point into our own buffers, nothing to free */
+		lws_jws_init(&jws, &keys[n], context);
+		jws.map_b64.buf[LJWS_JOSE]	= hdr_b64;
+		jws.map_b64.len[LJWS_JOSE]	= (uint32_t)h;
+		jws.map_b64.buf[LJWS_PYLD]	= pyld_b64;
+		jws.map_b64.len[LJWS_PYLD]	= (uint32_t)pl;
+
+		lws_jose_init(&jose);
+		h = -1;
+		if (!lws_gencrypto_jws_alg_to_definition(
+				(const char *)keys[n].meta[JWK_META_ALG].buf,
+				&jose.alg))
+			h = lws_jws_sign_from_b64(&jose, &jws, sig_b64,
+						  sig_b64_size);
+		lws_jws_destroy(&jws);
+		lws_jose_destroy(&jose);
+
+		if (h <= 0) {
+			lwsl_notice("%s: signing with key %d failed\n",
+				    __func__, n);
+			goto bail;
+		}
+
+		if (lws_jws_all_printf(&p, end,
+				"%s{\"protected\":\"%s\",\"signature\":\"%.*s\"}",
+				n ? "," : "", hdr_b64, h, sig_b64))
+			goto bail_size;
+	}
+
+	if (lws_jws_all_printf(&p, end, "]}"))
+		goto bail_size;
+
+	*out_len = lws_ptr_diff_size_t(p, out);
+	r = 0;
+	goto bail;
+
+bail_size:
+	lwsl_notice("%s: out too small\n", __func__);
+
+bail:
+	lws_free(pyld_b64);
+	lws_free(hdr_b64);
+	lws_free(sig_b64);
+
+	return r;
+}
+
 
 int
 lws_jws_sign_from_b64(struct lws_jose *jose, struct lws_jws *jws,

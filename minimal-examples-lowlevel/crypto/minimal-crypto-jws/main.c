@@ -10,6 +10,7 @@
 #include <libwebsockets.h>
 
 enum {
+	LWS_SW_A,
 	LWS_SW_D,
 	LWS_SW_F,
 	LWS_SW_K,
@@ -18,6 +19,7 @@ enum {
 };
 
 static const struct lws_switches switches[] = {
+	[LWS_SW_A]	= { "-a",              "-k is a JWK Set: sign with every key in it, or require every key's signature, in general JSON format" },
 	[LWS_SW_D]	= { "-d",              "Debug logs (e.g. -d 15)" },
 	[LWS_SW_F]	= { "-f",              "Output JWS in flattened format" },
 	[LWS_SW_K]	= { "-k",              "Path to the JWK key file" },
@@ -30,6 +32,102 @@ static const struct lws_switches switches[] = {
 
 #define MAX_SIZE (4 * 1024 * 1024)
 static char temp[MAX_SIZE], compact[MAX_SIZE];
+
+/* read fd until EOF, or max bytes */
+
+static int
+read_all(int fd, char *buf, size_t max)
+{
+	size_t used = 0;
+	int n;
+
+	while (used < max) {
+		n = (int)read(fd, buf + used,
+#if defined(WIN32)
+			 (unsigned int)
+#endif
+			 (max - used));
+		if (n < 0)
+			return -1;
+		if (!n)
+			return (int)used;
+		used += (size_t)n;
+	}
+
+	return -1; /* too big */
+}
+
+/*
+ * -a: the JWS is in general JSON format, with one signature for each key of
+ * the JWK Set at -k, eg, one ES512 and one ML-DSA-87 key: each key's own
+ * "alg" and "kid" say how it signs and which signature is its
+ */
+
+static int
+all_keys(struct lws_context *context, const char *keyfile, int sign)
+{
+	struct lws_jwk keys[LWS_JWS_MAX_SIGS];
+	int fd, n, kc, r = 1;
+	size_t ol = sizeof(compact);
+
+	fd = lws_open(keyfile, LWS_O_RDONLY);
+	if (fd < 0) {
+		lwsl_err("%s: can't open %s\n", __func__, keyfile);
+		return 1;
+	}
+	n = read_all(fd, temp, sizeof(temp));
+	close(fd);
+	if (n <= 0) {
+		lwsl_err("%s: can't read %s\n", __func__, keyfile);
+		return 1;
+	}
+
+	kc = lws_jwk_import_set(keys, LWS_ARRAY_SIZE(keys), temp, (size_t)n);
+	lws_explicit_bzero(temp, (size_t)n); /* it may hold private keys */
+	if (kc < 0) {
+		lwsl_err("%s: %s is not a usable JWK Set\n", __func__, keyfile);
+		return 1;
+	}
+
+	n = read_all(0, temp, sizeof(temp));
+	if (n <= 0) {
+		lwsl_err("Problem reading from stdin\n");
+		goto bail;
+	}
+
+	if (sign) {
+		if (lws_jws_sign_json_all(context, keys, kc, temp, (size_t)n,
+					  compact, &ol)) {
+			lwsl_err("%s: signing failed\n", __func__);
+			goto bail;
+		}
+	} else {
+		if (lws_jws_sig_confirm_json_all(context, keys, kc, temp,
+						 (size_t)n, compact, &ol)) {
+			lwsl_notice("%s: not validly signed by every key\n",
+				    __func__);
+			goto bail;
+		}
+		lwsl_notice("VALID\n");
+	}
+
+	if (write(1, compact,
+#if defined(WIN32)
+			(unsigned int)
+#endif
+			ol) < 0) {
+		lwsl_err("Write stdout failed\n");
+		goto bail;
+	}
+
+	r = 0;
+
+bail:
+	while (kc)
+		lws_jwk_destroy(&keys[--kc]);
+
+	return r;
+}
 
 int main(int argc, const char **argv)
 {
@@ -65,6 +163,20 @@ int main(int argc, const char **argv)
 	if (!context) {
 		lwsl_err("lws init failed\n");
 		return 1;
+	}
+
+	if (lws_cmdline_option(argc, argv, switches[LWS_SW_A].sw)) {
+		p = lws_cmdline_option(argc, argv, switches[LWS_SW_K].sw);
+		if (!p) {
+			lwsl_err("-k <jwk set file> is required\n");
+			result = 1;
+		} else
+			result = all_keys(context, p, !!lws_cmdline_option(argc,
+						argv, switches[LWS_SW_S].sw));
+
+		lws_context_destroy(context);
+
+		return result;
 	}
 
 	lws_jose_init(&jose);

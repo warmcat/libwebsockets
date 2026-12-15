@@ -672,6 +672,66 @@ lws_jwk_import(struct lws_jwk *jwk, lws_jwk_key_import_callback cb, void *user,
 	return 0;
 }
 
+struct lws_jwk_set_import {
+	struct lws_jwk		*keys;
+	int			max;
+	int			count;
+};
+
+static int
+lws_jwk_set_import_cb(struct lws_jwk *s, void *user)
+{
+	struct lws_jwk_set_import *si = (struct lws_jwk_set_import *)user;
+
+	if (si->count == si->max) {
+		lwsl_notice("%s: more than %d keys\n", __func__, si->max);
+
+		return 1;
+	}
+
+	/*
+	 * The copy takes over the key's allocations.  The import goes on to
+	 * destroy s, which must not free them under us, and checks s->kty,
+	 * which must stay what it was
+	 */
+
+	si->keys[si->count++] = *s;
+	memset(s->e, 0, sizeof(s->e));
+	memset(s->meta, 0, sizeof(s->meta));
+
+	return 0;
+}
+
+int
+lws_jwk_import_set(struct lws_jwk *keys, int max, const char *in, size_t len)
+{
+	struct lws_jwk_set_import si;
+	struct lws_jwk s;
+	int n;
+
+	if (!keys || max <= 0)
+		return -1;
+
+	memset(keys, 0, sizeof(*keys) * (size_t)max);
+
+	si.keys		= keys;
+	si.max		= max;
+	si.count	= 0;
+
+	n = lws_jwk_import(&s, lws_jwk_set_import_cb, &si, in, len);
+	lws_jwk_destroy(&s);
+
+	if (n || !si.count) {
+		/* an empty set is no use to anyone, refuse it like a bad one */
+		while (si.count)
+			lws_jwk_destroy(&keys[--si.count]);
+
+		return -1;
+	}
+
+	return si.count;
+}
+
 
 /*
  * lws_jwk_export() composition helpers.  These fail with a nonzero return if

@@ -42,6 +42,7 @@ Commandline option|Meaning
 -k <jwk file>|JWK file to sign or verify with... sign requires the key has its private part
 -c|Format the JWE as a linebroken C string
 -f|Output flattened representation (instead of compact by default)
+-a|`-k` is a JWK Set: sign with every key in it (with `-s`, no alg needed), or require every key's signature, in general JSON format (see below)
 
 ```
  $ echo -n "plaintext0123456" | ./lws-crypto-jws -s "ES256" -k ec-p256.private
@@ -58,3 +59,26 @@ When verifying, if the signature is valid the plaintext is output on stdout
 and the tool exits with a 0 exit code.  Otherwise nothing is output on stdout
 and it exits with a nonzero exit code.
 
+
+## Signing with several keys at once
+
+With `-a`, the `-k` file is a JWK Set, `{"keys":[ ... ]}`, and the JWS is in
+RFC7515 7.2.1 general JSON format, with one separate signature per key.  Each
+key must have its own `alg` and `kid`, which say how it signs and which
+signature is its.  To verify, every key in the set must have signed it, and
+nothing else may be in the JWS (see `lws_jws_sig_confirm_json_all()`).
+
+For example, a classical and a post-quantum key, so forging it needs both
+algorithms broken:
+
+```
+ $ lws-crypto-jwk -t EC --curve P-521 --alg ES512 --kid my-ec \
+		  --public ec.pub > ec.private
+ $ lws-crypto-jwk -t AKP -v ML-DSA-87 --alg ML-DSA-87 --kid my-pq \
+		  --public pq.pub > pq.private
+ $ printf '{"keys":[%s,%s]}' "$(cat ec.private)" "$(cat pq.private)" > set.private
+ $ printf '{"keys":[%s,%s]}' "$(cat ec.pub)" "$(cat pq.pub)" > set.pub
+ $ echo -n "hello" | lws-crypto-jws -a -s -k set.private > signed.json
+ $ lws-crypto-jws -a -k set.pub < signed.json
+hello
+```

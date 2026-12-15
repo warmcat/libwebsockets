@@ -243,6 +243,71 @@ lws_jws_sig_confirm_json(const char *in, size_t len,
 			 char *temp, int *temp_len);
 
 /**
+ * lws_jws_sig_confirm_json_all() - check every key of a set signed a JWS
+ *
+ * \param context: lws_context
+ * \param keys: the keys that must all have signed it
+ * \param key_count: how many keys at \p keys, 1 .. LWS_JWS_MAX_SIGS
+ * \param in: the JWS, in RFC7515 7.2.1 general JSON serialization
+ * \param len: length of \p in
+ * \param out: buffer to take the payload, once it is trusted
+ * \param out_len: entry: size of \p out, exit: length of the payload
+ *
+ * For a JWS that several independent signatures must all vouch for, eg, a
+ * classical and a post-quantum one over the same payload, so it can only be
+ * forged by breaking every one of their algs.  The signatures are separate:
+ * each is over its own protected header and the payload, never over another
+ * signature.
+ *
+ * Each key must have a "kid", distinct from the others', and an "alg"
+ * saying the one JWS alg it is for, which may not be "none".
+ *
+ * The JWS must be exactly
+ *
+ *   {"payload":"<b64u>","signatures":[{"protected":"<b64u>",
+ *					"signature":"<b64u>"}, ...]}
+ *
+ * in any member order, with one signature for each key and no other members
+ * anywhere, so no unprotected "header".  Each protected header must be
+ * exactly {"alg":"<alg>","kid":"<kid>"}.  The kid picks the key, which may
+ * sign only once, and the alg must be the key's own: the key and its alg are
+ * never taken from the JWS, so it can't choose them.  Every signature must
+ * verify.
+ *
+ * Returns 0 and the payload in \p out if all is well, else nonzero, with
+ * nothing in \p out to be trusted.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_jws_sig_confirm_json_all(struct lws_context *context,
+			     struct lws_jwk *keys, int key_count,
+			     const char *in, size_t len,
+			     char *out, size_t *out_len);
+
+/**
+ * lws_jws_sign_json_all() - sign a payload with every key of a set
+ *
+ * \param context: lws_context
+ * \param keys: the private keys to sign with, in order
+ * \param key_count: how many keys at \p keys, 1 .. LWS_JWS_MAX_SIGS
+ * \param payload: the payload to sign
+ * \param payload_len: length of \p payload
+ * \param out: buffer to take the JWS
+ * \param out_len: entry: size of \p out, exit: length of the JWS
+ *
+ * Writes the RFC7515 7.2.1 general JSON serialization JWS that
+ * lws_jws_sig_confirm_json_all() checks: one signature per key, by the
+ * key's own "alg", with a protected header of exactly that alg and the
+ * key's "kid".  The keys must meet the same rules as for checking.
+ *
+ * The JWS is NUL-terminated in \p out.  Returns 0 if OK, else nonzero.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_jws_sign_json_all(struct lws_context *context,
+		      struct lws_jwk *keys, int key_count,
+		      const char *payload, size_t payload_len,
+		      char *out, size_t *out_len);
+
+/**
  * lws_jws_write_flattened_json() - create flattened JSON sig
  *
  * \param jws: information to include in the signature

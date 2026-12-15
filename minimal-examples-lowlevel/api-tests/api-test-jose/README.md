@@ -19,6 +19,25 @@ Selftests for the JOSE apis: JWK, JWS and JWE
      import (privately and publicly), sign a JWT that its public part
      verifies, and a changed one must not verify
 
+ - `jws-all.c`: general JSON JWS that every key of a set (here ES512 and
+   ML-DSA-87) must sign, `lws_jws_sign_json_all()` and
+   `lws_jws_sig_confirm_json_all()`
+
+   - what is signed verifies, with the keys in either order, and by the
+     public keys imported from a JWK Set with `lws_jwk_import_set()`; a set
+     with more keys than room is refused
+
+   - each case refused below is otherwise validly signed, so it is the rule
+     that refuses it: trailing garbage, a changed payload, more or fewer
+     signatures than keys, any extra member at the top or in a signature
+     (eg an unprotected `header`), a repeated member, member names spelling
+     a path, a non-string payload, a protected header with anything but
+     `alg` and `kid` or without `kid`, an alg that isn't the key's own
+     (including `none`), one key signing twice, a key not in the set, and
+     another key using one of the set's kids
+
+   - a key without `kid` and `alg` can't be signed with
+
 ## build
 
 ```

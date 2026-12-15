@@ -75,6 +75,15 @@ section 3.2), and JWEs using it are rejected rather than decrypted.  Use
 |EdDSA|Optional|yes (where the tls library has it)|
 |ML-DSA-44, ML-DSA-65, ML-DSA-87|Optional|yes (RFC9964), on every tls library|
 
+JWS are read and written in compact and flattened JSON form, with one
+signature.  For a JWS that several keys must all sign, eg, one ES512 and one
+ML-DSA-87 key so forging it needs both algs broken,
+`lws_jws_sign_json_all()` and `lws_jws_sig_confirm_json_all()` write and
+check the RFC7515 7.2.1 general JSON form: one separate signature per key of
+a set, each by the key's own `alg`.  The check accepts nothing else in the
+JWS, and never takes the key or its alg from it.  `lws_ota` manifests are
+signed this way.
+
 ## Minimal Example tools
 
 [JWK](https://libwebsockets.org/git/libwebsockets/tree/minimal-examples/crypto/minimal-crypto-jwk)
