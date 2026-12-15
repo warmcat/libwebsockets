@@ -314,9 +314,14 @@ cb_jwk(struct lejp_ctx *ctx, char reason)
 	 * completeness / consistency checks... the keys[] case used to get
 	 * none of them, since jps->possible was already zeroed by the time
 	 * LEJPCB_COMPLETE arrived for the document as a whole.
+	 *
+	 * With keys[], the end of the document is not the end of a key: the
+	 * last one was checked, handed over and cleared at its OBJECT_END,
+	 * and checking the empty remains again (with ->kty still the last
+	 * key's) refuses every set whose last key is AKP
 	 */
 
-	if (reason == LEJPCB_COMPLETE ||
+	if ((reason == LEJPCB_COMPLETE && !jps->per_key_cb) ||
 	    (reason == LEJPCB_OBJECT_END && ctx->path_match == 0 + 1)) {
 
 		/*
