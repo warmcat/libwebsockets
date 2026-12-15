@@ -136,7 +136,9 @@
  * of what it is not reading meanwhile, then it reads the answer.
  *
  * And a ws client told "100 Continue" ahead of its 101: it waits on for the
- * 101, and is established by it.  And an h1 client given a response with no
+ * 101, and is established by it.  And one whose 101 accepts an extension it
+ * did not offer, or more often than it offered it: it fails the connection.
+ * And an h1 client given a response with no
  * body (to a HEAD, or a 304) whose headers speak of one: it completes the
  * transaction at the end of the headers.  And one whose app pulls a response
  * delimited by the close only after the peer has finished, which OSX reports
@@ -786,6 +788,11 @@ find_bytes(const uint8_t *hay, size_t hlen, const char *needle)
 
 /* the server half's protocols */
 
+#if defined(LWS_WITH_CLIENT) && !defined(LWS_WITHOUT_EXTENSIONS)
+/* the next ws client declines to offer its vhost's extensions: case 63 */
+static int cli_decline_ext;
+#endif
+
 static int
 callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	      void *in, size_t len)
@@ -810,6 +817,12 @@ callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if (lws_http_transaction_completed(wsi))
 			return -1;
 		return 0;
+
+#if defined(LWS_WITH_CLIENT) && !defined(LWS_WITHOUT_EXTENSIONS)
+	case LWS_CALLBACK_CLIENT_CONFIRM_EXTENSION_SUPPORTED:
+		/* lws asks the vhost's protocols[0] for each ext it may offer */
+		return cli_decline_ext;
+#endif
 
 	default:
 		break;
@@ -1221,6 +1234,7 @@ static struct {
 	char		rx[64];
 	size_t		rx_len;
 	int		established;
+	int		ws_established; /* told the ws, not just its h1, is up */
 	int		completed;
 	int		quiet; /* the ws client sends nothing */
 	int		sent;
@@ -1313,6 +1327,7 @@ callback_client(struct lws *wsi, enum lws_callback_reasons reason,
 
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
 		cli.established = 1;
+		cli.ws_established = 1;
 		lws_callback_on_writable(wsi);
 		break;
 
@@ -5324,26 +5339,28 @@ client_connect(struct lws_context *cx, struct lws_vhost *vh,
  * A ws client connection over tp, its upgrade request checked and answered
  * with pre (interim responses ahead of the 101, or ""), then the 101 with the
  * accept value of the key it chose, and resp_hdrs.  Unless quiet, the client
- * sends "Hello" once it is established.  Returns nonzero unless it is
- * established (and, unless quiet, sent it).
+ * sends "Hello" once it is established.  Unless req_ext is NULL, the request
+ * must carry it as its whole Sec-WebSocket-Extensions offer, or, if it is "",
+ * carry none.  Returns -1 if the request was not as it should be, otherwise
+ * nonzero if the answer was not all taken.
  */
 static int
-ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
-		 struct transport *tp, const char *pre, const char *resp_hdrs,
-		 int quiet)
+ws_client_answer(struct lws_context *cx, struct lws_vhost *vh,
+		 struct transport *tp, const char *pre, const char *req_ext,
+		 const char *resp_hdrs, int quiet)
 {
 	static const char resp_ws[] =
 		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
 		"Connection: Upgrade\r\nSec-WebSocket-Protocol: echo\r\n"
 		"Sec-WebSocket-Accept: ";
-	char key[24 + 36 + 1], accept[32], resp[384];
+	char key[24 + 36 + 1], accept[32], resp[384], want[128];
 	uint8_t sha[20];
 	const uint8_t *k;
 	int n;
 
 	if (!client_connect(cx, vh, tp, "/echo", NULL, "echo")) {
 		lwsl_err("ws connect failed\n");
-		return 1;
+		return -1;
 	}
 	cli.quiet = quiet;
 	pump(cx, tp);
@@ -5356,7 +5373,18 @@ ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
 	    memcmp(k + 21 + 24, "\r\n", 2)) {
 		lwsl_err("bad ws upgrade request\n");
 		lwsl_hexdump_err(tp->tx, tp->tx_len);
-		return 1;
+		return -1;
+	}
+	if (req_ext) {
+		lws_snprintf(want, sizeof(want),
+			     "\r\nSec-WebSocket-Extensions: %s\r\n", req_ext);
+		if (*req_ext ? !find_bytes(tp->tx, tp->tx_len, want) :
+			       !!find_bytes(tp->tx, tp->tx_len,
+					    "\r\nSec-WebSocket-Extensions:")) {
+			lwsl_err("ws upgrade request offers the wrong exts\n");
+			lwsl_hexdump_err(tp->tx, tp->tx_len);
+			return -1;
+		}
 	}
 	memcpy(key, k + 21, 24);
 	memcpy(key + 24, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 37);
@@ -5365,7 +5393,23 @@ ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
 	n = lws_snprintf(resp, sizeof(resp), "%s%s%s\r\n%s\r\n", pre, resp_ws,
 			 accept, resp_hdrs);
 
-	if (feed(cx, tp, resp, (size_t)n)) {
+	return feed(cx, tp, resp, (size_t)n);
+}
+
+/*
+ * As ws_client_answer(), not checking the extensions offered, and returning
+ * nonzero unless the client is established (and, unless quiet, sent "Hello")
+ */
+static int
+ws_client_up_pre(struct lws_context *cx, struct lws_vhost *vh,
+		 struct transport *tp, const char *pre, const char *resp_hdrs,
+		 int quiet)
+{
+	int n = ws_client_answer(cx, vh, tp, pre, NULL, resp_hdrs, quiet);
+
+	if (n < 0)
+		return 1;
+	if (n) {
 		lwsl_err("ws upgrade response not consumed\n");
 		return 1;
 	}
@@ -5516,6 +5560,53 @@ ws_client_interim_half(struct lws_context *cx, struct lws_vhost *vh)
 		  "for its 101: PASS\n");
 
 	return tr_end();
+}
+
+/*
+ * A ws client offering req_ext (as ws_client_answer()) whose server's 101
+ * has resp_hdrs, accepting extensions the client did not offer, or more
+ * often than it offered them.  RFC 6455 4.1 (the client's 5th check of the
+ * server's handshake) and 9.1: the client must fail the connection.  It
+ * writes nothing more, the app is told of the failure and never that it was
+ * established, and the connection is released.
+ */
+static int
+ws_client_ext_refused(struct lws_context *cx, struct lws_vhost *vh, int cn,
+		      const char *name, const char *req_ext,
+		      const char *resp_hdrs)
+{
+	static struct transport tp;
+
+	tr_begin(name, "client", 1);
+	if (ws_client_answer(cx, vh, &tp, "", req_ext, resp_hdrs, 1) < 0) {
+		lwsl_err("case %d: %s: failed\n", cn, name);
+		return 1;
+	}
+	if (cli.ws_established || !cli.error || !tp.closed || tp.tx_len) {
+		lwsl_err("case %d: %s: est %d err %d closed %d tx %d\n", cn,
+			 name, cli.ws_established, cli.error, tp.closed,
+			 (int)tp.tx_len);
+		return 1;
+	}
+
+	return tr_end();
+}
+
+/*
+ * 62: a ws client on a vhost with no extensions, so offering none, as in
+ * every build without extension support, whose server's 101 accepts
+ * permessage-deflate: it fails the connection
+ */
+static int
+ws_client_ext_unoffered_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	if (ws_client_ext_refused(cx, vh, 62, "ws-client-ext-unoffered", "",
+			"Sec-WebSocket-Extensions: permessage-deflate\r\n"))
+		return 1;
+	lwsl_user("case 62: a ws client fails a 101 accepting an extension "
+		  "it did not offer: PASS\n");
+
+	return 0;
 }
 
 static int
@@ -6457,6 +6548,32 @@ client_pmd_refused_frames_half(struct lws_context *cx, struct lws_vhost *vh)
 
 	return 0;
 }
+
+/*
+ * 63: as 62, on a vhost that has permessage-deflate.  The vhost's
+ * protocols[0] declines it for the client, which so offers nothing, and
+ * the 101 accepts it anyway; or the client offers it, once, and the 101
+ * accepts it twice.  Each time the client fails the connection.
+ */
+static int
+client_pmd_unoffered_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	int n;
+
+	cli_decline_ext = 1;
+	n = ws_client_ext_refused(cx, vh, 63, "ws-client-pmd-declined", "",
+			"Sec-WebSocket-Extensions: permessage-deflate\r\n");
+	cli_decline_ext = 0;
+	if (n || ws_client_ext_refused(cx, vh, 63, "ws-client-pmd-twice",
+			"permessage-deflate",
+			"Sec-WebSocket-Extensions: permessage-deflate, "
+			"permessage-deflate\r\n"))
+		return 1;
+	lwsl_user("case 63: a ws client with pmd fails a 101 accepting it "
+		  "unoffered, or twice: PASS\n");
+
+	return 0;
+}
 #endif
 #endif
 
@@ -6747,6 +6864,9 @@ main(int argc, const char **argv)
 	at(cx, 3400);
 	if (client_pmd_refused_frames_half(cx, vh_pmd))
 		goto bail;
+	at(cx, 3450);
+	if (client_pmd_unoffered_half(cx, vh_pmd))
+		goto bail;
 #endif
 #endif
 
@@ -6840,6 +6960,9 @@ main(int argc, const char **argv)
 		goto bail;
 	at(cx, 4190);
 	if (client_bodyless_half(cx, vh))
+		goto bail;
+	at(cx, 4195);
+	if (ws_client_ext_unoffered_half(cx, vh))
 		goto bail;
 #endif
 

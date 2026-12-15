@@ -4484,28 +4484,14 @@ lws_h2_client_handshake_composed(struct lws *wsi)
 			 * headers unchanged): without this the client can
 			 * never negotiate eg, permessage-deflate over h2.
 			 */
-			const struct lws_extension *ext =
-						wsi->a.vhost->ws.extensions;
-			char eb[256];
-			int el = 0;
+			char eb[LWS_WS_CLIENT_EXT_OFFERS_MAX];
+			size_t el = lws_client_ws_ext_offers(wsi, eb,
+							     sizeof(eb));
 
-			while (ext && ext->callback) {
-				if (wsi->a.vhost->protocols[0].callback(wsi,
-				    LWS_CALLBACK_CLIENT_CONFIRM_EXTENSION_SUPPORTED,
-				    wsi->user_space, (char *)ext->name, 0)) {
-					ext++;
-					continue;
-				}
-				el += lws_snprintf(eb + (size_t)el,
-						   sizeof(eb) - (size_t)el,
-						   "%s%s", el ? "," : "",
-						   ext->client_offer);
-				ext++;
-			}
 			if (el &&
 			    lws_add_http_header_by_token(wsi,
 					WSI_TOKEN_EXTENSIONS,
-					(unsigned char *)eb, el, &p, end))
+					(unsigned char *)eb, (int)el, &p, end))
 				goto fail_length;
 		}
 #endif
