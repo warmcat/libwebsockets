@@ -18,13 +18,14 @@ require_lws_config(LWS_WITH_CLIENT 1 requirements)
 require_lws_config(LWS_WITH_SERVER 1 requirements)
 
 #
-# The test signs its manifests with ota-test.private.jwk, so lws_ota can only
-# accept them if lws was built to trust its public half.  Any other
-# LWS_OTA_PUBLIC_JWK_FILE (eg, a real signing key) can't be tested this way.
+# The test signs its manifests with the keys in ota-test.private.jwks, so
+# lws_ota can only accept them if lws was built to trust their public halves.
+# Any other LWS_OTA_PUBLIC_JWKS_FILE (eg, real signing keys) can't be tested
+# this way.
 #
-get_filename_component(_ota_jwk_built "${LWS_OTA_PUBLIC_JWK_FILE}" REALPATH)
+get_filename_component(_ota_jwk_built "${LWS_OTA_PUBLIC_JWKS_FILE}" REALPATH)
 get_filename_component(_ota_jwk_test
-		       "${CMAKE_CURRENT_SOURCE_DIR}/ota-test.public.jwk" REALPATH)
+		       "${CMAKE_CURRENT_SOURCE_DIR}/ota-test.public.jwks" REALPATH)
 if (NOT _ota_jwk_built STREQUAL _ota_jwk_test OR
     NOT (TARGET websockets_shared OR TARGET websockets))
 	# (and it can only be built inside the lws build, see below)

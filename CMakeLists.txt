@@ -588,9 +588,16 @@ option(LWS_WITH_CRASH_BACKTRACE "lws_cmdline_option_handle_builtin() prints a ba
 #
 option(LWS_WITH_OTA "Build with support for Over The Air update download and validation" OFF)
 set(LWS_OTA_VARIANT "set-LWS_OTA_VARIANT" CACHE STRING "Build Variant ID for OTA filtering")
-set(LWS_OTA_PUBLIC_JWK_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v1.public.jwk" CACHE STRING "Filepath of public JWK used to validate packages")
+set(LWS_OTA_PUBLIC_JWKS_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v2.public.jwks" CACHE STRING "Filepath of the public JWK Set whose every key must have signed an update manifest")
 if (LWS_WITH_OTA)
-	file(READ ${LWS_OTA_PUBLIC_JWK_FILE} LWS_OTA_PUBLIC_JWK)
+	if (NOT EXISTS "${LWS_OTA_PUBLIC_JWKS_FILE}")
+		message(FATAL_ERROR "LWS_WITH_OTA needs LWS_OTA_PUBLIC_JWKS_FILE, the public JWK Set update manifests are checked against: ${LWS_OTA_PUBLIC_JWKS_FILE} isn't there (see READMEs/README.lws_ota.md)")
+	endif()
+	# the file is plain JSON, it goes in a C string literal
+	file(READ "${LWS_OTA_PUBLIC_JWKS_FILE}" LWS_OTA_PUBLIC_JWKS)
+	string(REPLACE "\\" "\\\\" LWS_OTA_PUBLIC_JWKS "${LWS_OTA_PUBLIC_JWKS}")
+	string(REPLACE "\"" "\\\"" LWS_OTA_PUBLIC_JWKS "${LWS_OTA_PUBLIC_JWKS}")
+	string(REGEX REPLACE "[\r\n]+" " " LWS_OTA_PUBLIC_JWKS "${LWS_OTA_PUBLIC_JWKS}")
 endif()
 
 

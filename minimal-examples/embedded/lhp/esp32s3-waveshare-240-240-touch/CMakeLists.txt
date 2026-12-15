@@ -54,13 +54,13 @@ if (ESP_PLATFORM)
 	# validate what it downloads.  A build box without it (CI) still builds
 	# the example, with OTA left out.
 	#
-	set(LWS_OTA_PUBLIC_JWK_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v1.public.jwk" CACHE STRING "JWK path" FORCE)
-	if (EXISTS "${LWS_OTA_PUBLIC_JWK_FILE}")
+	set(LWS_OTA_PUBLIC_JWKS_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v2.public.jwks" CACHE STRING "JWK Set path" FORCE)
+	if (EXISTS "${LWS_OTA_PUBLIC_JWKS_FILE}")
 		option(LWS_WITH_OTA "Build with support for Over The Air update download and validation" ON)
 		set(LWS_WITH_OTA ON)
 		set(LWS_OTA_VARIANT "esp32s3-waveshare-240-240-touch" CACHE STRING "Build variant for OTA filtering" FORCE)
 	else()
-		message(STATUS "No OTA public key at ${LWS_OTA_PUBLIC_JWK_FILE}: building without OTA")
+		message(STATUS "No OTA public JWK Set at ${LWS_OTA_PUBLIC_JWKS_FILE}: building without OTA")
 		set(LWS_WITH_OTA OFF)
 	endif()
 

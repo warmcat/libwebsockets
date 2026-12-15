@@ -356,10 +356,11 @@
    assets, build `lws-api-test-lhp-dlo`'s main.c against the static lib and
    run it on `file://` pages (grep its output with `grep -a`: it writes a
    bmp to stdout).
- - **`-DLWS_WITH_OTA=1` trees:** the `LWS_OTA_PUBLIC_JWK_FILE` content is
-   pasted raw into a C string (quotes must be escaped), and every context
-   reaching OPERATIONAL tries to create an "ota" stream.  Run the full
-   suite in a non-OTA tree, and only api-test-ota in an OTA tree.
+ - **`-DLWS_WITH_OTA=1` trees:** configure fails unless
+   `LWS_OTA_PUBLIC_JWKS_FILE` names a plain JSON JWK Set (api-test-ota's
+   `ota-test.public.jwks` for testing), and every context reaching
+   OPERATIONAL tries to create an "ota" stream.  Run the full suite in a
+   non-OTA tree, and only api-test-ota in an OTA tree.
  - **`-DLWS_WITH_WEBRTC=1` trees fail `make` on rtc_camera** here (no
    opus headers): use `make -k`.  api-test-srtp only builds with WEBRTC.
  - To check a zone-parser change for regressions, sign zones with the

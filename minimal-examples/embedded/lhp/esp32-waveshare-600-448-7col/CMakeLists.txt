@@ -72,7 +72,7 @@ if (ESP_PLATFORM)
 	set(LWS_WITH_OTA ON)
 
 	set(LWS_OTA_VARIANT "esp32-waveshare-600-448-7col" CACHE STRING "Build variant for OTA filtering" FORCE)
-	set(LWS_OTA_PUBLIC_JWK_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v1.public.jwk" CACHE STRING "JWK path" FORCE)
+	set(LWS_OTA_PUBLIC_JWKS_FILE "$ENV{HOME}/.lws_ota/libwebsockets.org-ota-v2.public.jwks" CACHE STRING "JWK Set path" FORCE)
 
 	set(CMAKE_BUILD_TYPE RELEASE)
 

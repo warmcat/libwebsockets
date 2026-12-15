@@ -20,9 +20,11 @@ while another is in flight, or after `ABORT` or `FINALIZE`.
 |noslot|the platform's START says it has nowhere to put an update (`LWSOTARET_NOSLOT`), eg, only one OTA partition|the platform op is aborted without any writes, and no more periodic update checks are scheduled|
 |up-to-date|the manifest is for a firmware no newer than the one running|the platform is never started, and `LWSOTARET_UP_TO_DATE` is the only report|
 |no-manifest|the server answers the manifest request with 404, but with a good, newer manifest as the body|nothing is taken from the NACKed transaction's body: the platform is never started, and `LWSOTARET_FAILED` is the only report|
+|expired|the manifest is properly signed by both keys, but its `expires` has passed|the platform is never started, and `LWSOTARET_FAILED` is the only report, not up to date|
+|one-sig|the manifest is signed by the ES512 key alone, not the ML-DSA-87 one as well|the platform is never started, and `LWSOTARET_FAILED` is the only report|
 |context-destroy|the context is destroyed while a flash write is in flight|`ota_detach()` makes the platform let go before the `lws_ota_t` is freed|
 
-After each of the first seven, the system state must be back at
+After each of the first nine, the system state must be back at
 `LWS_SYSTATE_OPERATIONAL`, the periodic update check scheduled (except after
 noslot), and the platform holding nothing.  How each check and update ended
 must have been reported to the platform's `ota_progress()` once:
@@ -31,20 +33,25 @@ must have been reported to the platform's `ota_progress()` once:
 the cases that give up, and for complete too, since the fake `reboot()`
 returns and `lws_ota` gives up waiting for it.
 
+Except where the case says otherwise, each manifest is general JSON JWS signed
+by both keys of `ota-test.private.jwks`, one ES512 and one ML-DSA-87, and
+expires in an hour.  How the signatures themselves are checked is tested more
+closely, case by case, by api-test-jose.
+
 ## Building
 
-The test signs its update manifest at runtime with `ota-test.private.jwk`, so
-`lws_ota` can only accept it if lws was built to trust the public half.  It is
-only built when lws is configured with
+The test signs its update manifests at runtime with the keys in
+`ota-test.private.jwks`, so `lws_ota` can only accept them if lws was built
+to trust the public halves.  It is only built when lws is configured with
 
 ```
 -DLWS_WITH_OTA=1 -DLWS_OTA_VARIANT=lws-api-test-ota \
--DLWS_OTA_PUBLIC_JWK_FILE=<lws>/minimal-examples-lowlevel/api-tests/api-test-ota/ota-test.public.jwk
+-DLWS_OTA_PUBLIC_JWKS_FILE=<lws>/minimal-examples-lowlevel/api-tests/api-test-ota/ota-test.public.jwks
 ```
 
-(any variant name works).  `LWS_OTA_PUBLIC_JWK_FILE` is pasted into a C string,
-so the public key file holds the JWK with its quotes escaped.  The key pair is
-for this test only and is not secret.
+(any variant name works).  The keys are for this test only and are not
+secret.  The test reads `ota-test.private.jwks` from the directory it runs in,
+which ctest sets to this one.
 
 The fake platform needs the layout of the private `struct lws_ota`, as the
 platform implementations inside lws do, so the test only builds inside the lws

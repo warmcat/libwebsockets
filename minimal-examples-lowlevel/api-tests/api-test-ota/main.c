@@ -24,6 +24,9 @@
  *  - no-manifest: the server says 404 for the manifest, with a body that is
  *    a good, newer manifest: it must not be acted on, since the transaction
  *    was NACKed
+ *  - expired: the manifest is properly signed, but its expiry has passed
+ *  - one-sig: the manifest is signed by the ES512 key, not the ML-DSA-87 one
+ *    as well
  *  - context-destroy: the context is destroyed while a flash write is in
  *    flight; the platform must be told to let go synchronously (ota_detach)
  *
@@ -33,9 +36,10 @@
  * FINALIZE.  How each check and update ended must have been reported to the
  * platform's ota_progress() once.
  *
- * The OTA manifest is signed at runtime with ota-test.private.jwk, so the test
- * is only built when lws was configured with LWS_OTA_PUBLIC_JWK_FILE pointing
- * at ota-test.public.jwk in this directory (see README.md).
+ * The OTA manifests are signed at runtime with both keys of
+ * ota-test.private.jwks, so the test is only built when lws was configured
+ * with LWS_OTA_PUBLIC_JWKS_FILE pointing at ota-test.public.jwks in this
+ * directory (see README.md).
  *
  * The fake platform needs the layout of struct lws_ota, which is private,
  * as the platform implementations inside lws do.
@@ -68,14 +72,16 @@ typedef enum {
 	OTC_NOSLOT,
 	OTC_UP_TO_DATE,
 	OTC_NO_MANIFEST,
-	OTC_CONTEXT_DESTROY,
+	OTC_EXPIRED,
+	OTC_ONE_SIG,
+	OTC_CONTEXT_DESTROY,	/* it must be last, it ends the test */
 
 	OTC_COUNT
 } ota_case_t;
 
 static const char * const case_names[] = {
 	"complete", "cut", "stall-timeout", "refuse-modal", "noslot",
-	"up-to-date", "no-manifest", "context-destroy"
+	"up-to-date", "no-manifest", "expired", "one-sig", "context-destroy"
 };
 
 #define IMG_LEN		20000
@@ -85,8 +91,9 @@ static const char * const case_names[] = {
 static uint8_t img[IMG_LEN], img_hash[64];
 static uint8_t gz[IMG_LEN + 5 * (IMG_LEN / GZ_STORED_BLOCK + 1) + 18];
 static size_t gz_len;
-static char manifest[2048];
-static size_t manifest_len;
+/* the good manifest, then one that expired, then one with one signature */
+static char manifest[3][12288];
+static size_t manifest_len[3];
 static uint64_t manifest_unixtime;
 
 static struct lws_context *context;
@@ -383,8 +390,10 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
 		if (strstr(pss->req, " /ota/") &&
 		    strstr(pss->req, "/manifest.jws ")) {
-			body = (const uint8_t *)manifest;
-			body_len = manifest_len;
+			n = cur_case == OTC_EXPIRED ? 1 :
+				(cur_case == OTC_ONE_SIG ? 2 : 0);
+			body = (const uint8_t *)manifest[n];
+			body_len = manifest_len[n];
 		} else if (strstr(pss->req, " /ota/") &&
 			   strstr(pss->req, "/image.gz ")) {
 			body = gz;
@@ -414,8 +423,7 @@ callback_srv(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 				  "Content-Type: application/octet-stream\r\n"
 				  "Content-Length: %u\r\n"
 				  "Connection: close\r\n\r\n",
-				  cur_case == OTC_NO_MANIFEST &&
-				  body == (const uint8_t *)manifest ?
+				  cur_case == OTC_NO_MANIFEST && body != gz ?
 						"404 Not Found" : "200 OK",
 				  (unsigned int)(body == gz ? gz_len : body_len));
 		memcpy(p, body, body_len);
@@ -501,7 +509,8 @@ case_ended(void)
 		  case_names[cur_case], fp.rep_available, fp.rep_up_to_date,
 		  fp.rep_progress, fp.rep_completed, fp.rep_failed);
 
-	if (cur_case != OTC_UP_TO_DATE && cur_case != OTC_NO_MANIFEST)
+	if (cur_case != OTC_UP_TO_DATE && cur_case != OTC_NO_MANIFEST &&
+	    cur_case != OTC_EXPIRED && cur_case != OTC_ONE_SIG)
 		check(fp.rep_available == 1 && !fp.rep_up_to_date,
 		      "update available not reported once");
 
@@ -545,8 +554,11 @@ case_ended(void)
 		      !fp.rep_progress, "up to date not reported alone");
 		break;
 	case OTC_NO_MANIFEST:
-		check(!fp.starts, "platform ota started from a 404's body");
-		check(!refusals, "modal asked for from a 404's body");
+	case OTC_EXPIRED:
+	case OTC_ONE_SIG:
+		/* nothing in the manifest can be trusted, nor acted on */
+		check(!fp.starts, "platform ota started from a bad manifest");
+		check(!refusals, "modal asked for from a bad manifest");
 		check(fp.rep_failed == 1 && !fp.rep_available &&
 		      !fp.rep_up_to_date && !fp.rep_completed &&
 		      !fp.rep_progress, "failure not reported alone");
@@ -603,7 +615,8 @@ poll_cb(lws_sorted_usec_list_t *sul)
 		case_seen_ss = 1;
 	else
 		if (case_seen_ss || fp.rep_up_to_date ||
-		    (cur_case == OTC_NO_MANIFEST && fp.rep_failed)) {
+		    ((cur_case == OTC_NO_MANIFEST || cur_case == OTC_EXPIRED ||
+		      cur_case == OTC_ONE_SIG) && fp.rep_failed)) {
 			case_ended();
 			if (failed)
 				return;
@@ -683,8 +696,8 @@ static lws_state_notify_link_t * const app_notifier_list[] = {
 };
 
 /*
- * The update image: IMG_LEN bytes of noise, and a manifest describing it,
- * signed by the test key.  Noise does not compress, so the gzip of it is what
+ * The update image: IMG_LEN bytes of noise, and manifests describing it,
+ * signed by the test keys.  Noise does not compress, so the gzip of it is what
  * gzip itself makes of an already-compressed image: stored deflate blocks, the
  * last with BFINAL set, then the CRC32 / ISIZE trailer.
  */
@@ -692,10 +705,11 @@ static lws_state_notify_link_t * const app_notifier_list[] = {
 static int
 make_update(void)
 {
-	char hex[129], temp[4096];
+	char hex[129], set[8192], pl[512];
+	struct lws_jwk keys[LWS_JWS_MAX_SIGS];
 	struct lws_genhash_ctx hc;
-	struct lws_jwk jwk;
 	uint32_t crc, x = 0x12345678;
+	int fd, r, kc;
 	size_t n, b;
 	uint8_t *p = gz;
 
@@ -738,25 +752,58 @@ make_update(void)
 
 	gz_len = lws_ptr_diff_size_t(p, gz);
 
-	if (lws_jwk_load(&jwk, "ota-test.private.jwk", NULL, NULL)) {
-		lwsl_err("%s: unable to load ota-test.private.jwk\n", __func__);
+	/*
+	 * The manifests are general JSON JWS, signed by each key of the set:
+	 * one ES512 and one ML-DSA-87 key
+	 */
+
+	fd = lws_open("ota-test.private.jwks", LWS_O_RDONLY);
+	if (fd < 0) {
+		lwsl_err("%s: unable to open ota-test.private.jwks\n", __func__);
+		return 1;
+	}
+	r = (int)read(fd, set, sizeof(set) - 1);
+	close(fd);
+	if (r <= 0) {
+		lwsl_err("%s: unable to read ota-test.private.jwks\n", __func__);
 		return 1;
 	}
 
-	manifest_len = sizeof(manifest);
-	manifest_unixtime = (uint64_t)lws_now_secs();
-	n = (size_t)lws_jwt_sign_compact(context, &jwk, "ES512", manifest,
-				&manifest_len, temp, sizeof(temp),
-				"{\"variant\":\"%s\",\"path\":\"image.gz\","
-				"\"size\":%u,\"unixtime\":%llu,"
-				"\"sha512\":\"%s\"}", lws_ota_variant_name(),
-				IMG_LEN, (unsigned long long)manifest_unixtime,
-				hex);
-	lws_jwk_destroy(&jwk);
-	if (n) {
-		lwsl_err("%s: unable to sign manifest\n", __func__);
+	kc = lws_jwk_import_set(keys, LWS_ARRAY_SIZE(keys), set, (size_t)r);
+	if (kc != 2) {
+		lwsl_err("%s: ota-test.private.jwks isn't two keys\n", __func__);
 		return 1;
 	}
+
+	manifest_unixtime = (uint64_t)lws_now_secs();
+
+	for (n = 0; n < LWS_ARRAY_SIZE(manifest); n++) {
+		/* the second one expired a minute ago */
+		r = lws_snprintf(pl, sizeof(pl),
+				 "{\"variant\":\"%s\",\"path\":\"image.gz\","
+				 "\"size\":%u,\"unixtime\":%llu,"
+				 "\"expires\":%llu,\"sha512\":\"%s\"}",
+				 lws_ota_variant_name(), IMG_LEN,
+				 (unsigned long long)manifest_unixtime,
+				 (unsigned long long)(n == 1 ?
+					manifest_unixtime - 60 :
+					manifest_unixtime + 3600), hex);
+
+		/* ... and the third is signed by the first key alone */
+		manifest_len[n] = sizeof(manifest[n]);
+		if (lws_jws_sign_json_all(context, keys, n == 2 ? 1 : kc,
+					  pl, (size_t)r, manifest[n],
+					  &manifest_len[n])) {
+			lwsl_err("%s: unable to sign manifest\n", __func__);
+			break;
+		}
+	}
+
+	lws_jwk_destroy(&keys[0]);
+	lws_jwk_destroy(&keys[1]);
+
+	if (n != LWS_ARRAY_SIZE(manifest))
+		return 1;
 
 	return 0;
 }

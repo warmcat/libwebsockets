@@ -1699,6 +1699,11 @@ typedef enum {
 
 typedef struct lws_ota {
 	char				buf[2048];
+	/**< the platform's staging buffer for each write of the image */
+	char				*manifest;
+	/**< the manifest as it comes, on the heap while it's fetched and
+	 * checked; pos is how much of it there is */
+	size_t				manifest_alloc;
 	struct lws_ss_handle 		*ss;
 	void				*opaque_data;
 	char				file[128];
@@ -1753,8 +1758,8 @@ typedef struct lws_ota {
 
 	uint8_t				async_completed;
 	uint8_t				manifest_rxed;
-	/**< the manifest fetch's body is all in buf, it's checked if the
-	 * server ACKs the transaction */
+	/**< the manifest fetch's body is all in manifest, it's checked if
+	 * the server ACKs the transaction */
 } lws_ota_t;
 #endif
 

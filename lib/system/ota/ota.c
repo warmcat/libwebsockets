@@ -31,7 +31,17 @@
 
 #include "private-lib-core.h"
 
-static const char * const ota_pub_jwk = LWS_OTA_PUBLIC_JWK;
+/*
+ * The JWK Set of public keys that must every one have signed a manifest, eg,
+ * one ES512 and one ML-DSA-87 key, from LWS_OTA_PUBLIC_JWKS_FILE
+ */
+static const char * const ota_pub_jwks = LWS_OTA_PUBLIC_JWKS;
+
+/*
+ * A manifest signed by an ES512 and an ML-DSA-87 key is ~7KB, almost all of
+ * it the ML-DSA-87 signature.  It's only held while it's checked.
+ */
+#define LWS_OTA_MANIFEST_MAX	16384
 /* This is a string that is unique to the build type / application... we use
  * it to make sure that we are updating to the same kind of build... */
 const char *lws_ota_variant = LWS_OTA_VARIANT;
@@ -640,11 +650,34 @@ fetch_fail:
 
 	/* we are collecting the manifest... */
 
-	if (g->pos + len > sizeof(g->buf))
+	if (flags & LWSSS_FLAG_SOM)
+		/* a retried transaction starts the manifest again */
+		g->pos = 0;
+
+	if (len > LWS_OTA_MANIFEST_MAX - g->pos) {
+		lwsl_ss_err(g->ss, "manifest larger than %d",
+			    LWS_OTA_MANIFEST_MAX);
+
 		return LWSSSSRET_DISCONNECT_ME;
+	}
+
+	if (g->pos + len > g->manifest_alloc) {
+		size_t na = (g->pos + len + 1023) & ~(size_t)1023;
+		char *nm;
+
+		if (na > LWS_OTA_MANIFEST_MAX)
+			na = LWS_OTA_MANIFEST_MAX;
+
+		nm = lws_realloc(g->manifest, na, __func__);
+		if (!nm)
+			return LWSSSSRET_DISCONNECT_ME;
+
+		g->manifest = nm;
+		g->manifest_alloc = na;
+	}
 
 	if (len) /* the EOM may come alone, with in NULL */
-		memcpy(g->buf + g->pos, in, len);
+		memcpy(g->manifest + g->pos, in, len);
 	g->pos += len;
 
 	if ((flags & LWSSS_FLAG_EOM) != LWSSS_FLAG_EOM)
@@ -661,100 +694,85 @@ fetch_fail:
 	return LWSSSSRET_OK;
 }
 
+static void
+ota_manifest_free(lws_ota_t *g)
+{
+	lws_free_set_NULL(g->manifest);
+	g->manifest_alloc = 0;
+	g->pos = 0;
+}
+
 static lws_ss_state_return_t
 ota_manifest_check(lws_ota_t *g)
 {
 	lws_ss_state_return_t r = LWSSSSRET_DISCONNECT_ME;
 	const lws_ota_ops_t *ota_ops = &lws_ss_cx_from_user(g)->system_ops->ota_ops;
-	struct lws_jws_map map;
-	struct lws_jwk jwk;
-	uint64_t fw_last;
-	char *temp = NULL;
-	int temp_len;
+	struct lws_jwk keys[LWS_JWS_MAX_SIGS];
+	uint64_t fw_last, expires;
+	size_t alen, pl_len;
+	char *pl = NULL;
 	const char *p;
-	size_t alen;
-	int n;
+	int n = -1, kc;
 
 	g->manifest_rxed = 0;
 
+	if (!g->pos)
+		goto bail;
+
 	/*
-	 * We want to validate the JWS manifest against our public JWK.
-	 *
-	 * The decoded manifest blocks go in temp, which map points into until
-	 * we are done with the manifest.  The b64 decoder emits 3 bytes per 4
-	 * chars, but wants 3 bytes free before the last, possibly partial,
-	 * group of at least 2 chars, and a byte spare at the end.  It's sized
-	 * for this manifest on the heap, since small targets' stacks are
-	 * already busy with the signature check.
+	 * Step 1... did every one of our keys sign it?  The manifest is
+	 * general JSON JWS with one separate signature per key, eg, ES512 and
+	 * ML-DSA-87, so it can only be forged by breaking every alg.  Which
+	 * keys, and which alg each signs with, are ours, from the JWK Set we
+	 * were built with: nothing in the manifest chooses them, and nothing
+	 * else may be in it.
 	 */
 
-	temp_len = (int)((3 * (g->pos + 2)) / 4) + 1;
-	temp = lws_malloc((size_t)temp_len, __func__);
-	if (!temp)
-		return LWSSSSRET_DISCONNECT_ME;
-
-	if (lws_jwk_import(&jwk, NULL, NULL, ota_pub_jwk, strlen(ota_pub_jwk))) {
-		lwsl_err("%s: unable to import jwk\n", __func__);
-		goto bail1;
-	}
-
-	/* Step 1... is the JWS signed by the required key? */
-
-	if (lws_jws_sig_confirm_compact_b64(g->buf, g->pos, &map, &jwk,
-					    lws_ss_cx_from_user(g), temp,
-					    &temp_len)) {
-		lwsl_err("%s: manifest failed sig check\n", __func__);
-		lws_boot_note(g->cx, "ota: the manifest isn't signed by our "
-			      "key, ignoring it");
+	kc = lws_jwk_import_set(keys, LWS_ARRAY_SIZE(keys), ota_pub_jwks,
+				strlen(ota_pub_jwks));
+	if (kc < 0) {
+		lwsl_err("%s: unable to import our JWK Set\n", __func__);
 		goto bail;
 	}
 
-	/* finished with the jwk */
-	lws_jwk_destroy(&jwk);
+	/* the payload is shorter than the JWS, +1 to NUL-terminate it */
 
-	/* Step 2... the JOSE and payload sections are there, right? */
+	pl_len = g->pos;
+	pl = lws_malloc(pl_len + 1, __func__);
+	if (pl)
+		n = lws_jws_sig_confirm_json_all(lws_ss_cx_from_user(g), keys,
+						 kc, g->manifest, g->pos,
+						 pl, &pl_len);
+	while (kc)
+		lws_jwk_destroy(&keys[--kc]);
+	if (!pl)
+		goto bail;
 
-	if (!map.buf[LJWS_JOSE] || !map.buf[LJWS_PYLD]) {
-		lwsl_err("%s: no JOSE block\n", __func__);
-		goto bail1;
+	if (n) {
+		lwsl_err("%s: manifest failed sig check\n", __func__);
+		lws_boot_note(g->cx, "ota: the manifest isn't signed by all "
+			      "our keys, ignoring it");
+		goto bail;
 	}
-
-	/* Step 3... do we agree the signing alg is secure enough? */
-
-	p = lws_json_simple_find(map.buf[LJWS_JOSE], map.len[LJWS_JOSE],
-				 "\"alg\":", &alen);
-	if (!p) {
-		lwsl_err("%s: no alg\n", __func__);
-		goto bail1;
-	}
+	pl[pl_len] = '\0';
 
 	/*
-	 * Compare the whole value, not just the manifest's alen bytes of it:
-	 * a length-blind strncmp() accepts any strict prefix of the string we
-	 * are checking against.
-	 */
-	if (alen != strlen("ES512") || memcmp("ES512", p, alen)) {
-		lwsl_err("%s: bad alg %.*s %d\n", __func__, (int)alen, p, (int)alen);
-		goto bail1;
-	}
-
-	/*
-	 * We trust that the manifest was robustly signed by the key we like,
+	 * We trust that the manifest was robustly signed by all our keys,
 	 * let's parse out the pieces we care about and validate the firmware is
 	 * the same variant build as we're currently running, and, eg, we're not
 	 * being given a validly-signed real firmware from the wrong variant,
 	 * that will brick us.
 	 */
 
-	lwsl_hexdump_notice(map.buf[LJWS_PYLD], map.len[LJWS_PYLD]);
+	lwsl_hexdump_notice(pl, pl_len);
 
 	lwsl_notice("%s: JWS validated okay\n", __func__);
 
-	p = lws_json_simple_find(map.buf[LJWS_PYLD], map.len[LJWS_PYLD],
+	p = lws_json_simple_find(pl, pl_len,
 					 "\"variant\":", &alen);
 	if (!p) {
 		lwsl_err("%s: no variant\n", __func__);
-		goto bail1;
+		goto bail;
 	}
 
 	/*
@@ -769,7 +787,7 @@ ota_manifest_check(lws_ota_t *g)
 		lwsl_err("%s: wrong variant %.*s\n", __func__, (int)alen, p);
 		lws_boot_note(g->cx, "ota: the manifest is for variant %.*s, "
 			      "not us, ignoring it", (int)alen, p);
-		goto bail1;
+		goto bail;
 	}
 
 	/*
@@ -777,11 +795,11 @@ ota_manifest_check(lws_ota_t *g)
 	 * that the manifest described to us.
 	 */
 
-	p = lws_json_simple_find(map.buf[LJWS_PYLD], map.len[LJWS_PYLD],
+	p = lws_json_simple_find(pl, pl_len,
 					 "\"path\":", &alen);
 	if (!p) {
 		lwsl_err("%s: no path\n", __func__);
-		goto bail1;
+		goto bail;
 	}
 
 	/*
@@ -792,42 +810,64 @@ ota_manifest_check(lws_ota_t *g)
 	if (alen >= sizeof(g->file)) {
 		lwsl_err("%s: path too long (%u)\n", __func__,
 			 (unsigned int)alen);
-		goto bail1;
+		goto bail;
 	}
 
 	lws_strnncpy(g->file, p, alen, sizeof(g->file));
 	if (lws_ss_set_metadata(lws_ss_from_user(g), "file", g->file, alen)) {
 		lwsl_err("%s: failed to set firmware file %s\n", __func__,
 				LWS_OTA_VARIANT);
-		goto bail1;
+		goto bail;
 	}
 
-	p = lws_json_simple_find(map.buf[LJWS_PYLD], map.len[LJWS_PYLD],
+	p = lws_json_simple_find(pl, pl_len,
 					 "\"size\":", &alen);
 	if (!p) {
 		lwsl_err("%s: no size\n", __func__);
-		goto bail1;
+		goto bail;
 	}
 	g->expected_size = (size_t)atoll(p);
 
-	p = lws_json_simple_find(map.buf[LJWS_PYLD], map.len[LJWS_PYLD],
+	p = lws_json_simple_find(pl, pl_len,
 					 "\"unixtime\":", &alen);
 	if (!p) {
 		lwsl_err("%s: no unxitime\n", __func__);
-		goto bail1;
+		goto bail;
 	}
 	g->unixtime = (uint64_t)atoll(p);
 
-	p = lws_json_simple_find(map.buf[LJWS_PYLD], map.len[LJWS_PYLD],
+	/*
+	 * A manifest can't be unsigned, so an old one could be served forever
+	 * to stop us hearing about anything newer.  It's only good until it
+	 * expires: then the signer must have signed it again, and while they
+	 * haven't, checks fail rather than saying we are up to date.  This
+	 * needs a valid clock, which OPERATIONAL normally implies.
+	 */
+
+	p = lws_json_simple_find(pl, pl_len, "\"expires\":", &alen);
+	if (!p) {
+		lwsl_err("%s: no expires\n", __func__);
+		goto bail;
+	}
+	expires = (uint64_t)atoll(p);
+	if (expires <= g->unixtime || expires <= (uint64_t)lws_now_secs()) {
+		lwsl_err("%s: manifest expired at %llu\n", __func__,
+			 (unsigned long long)expires);
+		lws_boot_note(g->cx, "ota: the manifest expired at %llu, "
+			      "ignoring it", (unsigned long long)expires);
+		goto bail;
+	}
+
+	p = lws_json_simple_find(pl, pl_len,
 					 "\"sha512\":", &alen);
 	if (!p) {
 		lwsl_err("%s: no hash\n", __func__);
-		goto bail1;
+		goto bail;
 	}
 	n = lws_hex_len_to_byte_array(p, alen, g->sha512, sizeof(g->sha512));
 	if (n != sizeof(g->sha512)) {
 		lwsl_err("%s: bad hash %d %u %s\n", __func__, n, (unsigned int)alen, p);
-		goto bail1;
+		goto bail;
 	}
 
 	/*
@@ -849,7 +889,7 @@ ota_manifest_check(lws_ota_t *g)
 		g->state = LWSOS_IDLE;
 		ota_report(g, LWSOTARET_UP_TO_DATE, 0);
 
-		goto bail1;
+		goto bail;
 	}
 
 	/* ... this is something that we like the look of... schedule trying
@@ -873,13 +913,12 @@ ota_manifest_check(lws_ota_t *g)
 	 */
 
 	r = LWSSSSRET_OK;
-	goto bail1;
+	goto bail;
 
 bail:
-	lws_jwk_destroy(&jwk);
-
-bail1:
-	lws_free(temp);
+	lws_free(pl);
+	/* checked or not, we are done with it */
+	ota_manifest_free(g);
 
 	return r;
 }
@@ -1006,6 +1045,8 @@ ota_state(void *userobj, void *h_src, lws_ss_constate_t state,
 
 		ota_release_system(g);
 		lws_buflist_destroy_all_segments(&g->flow.bl);
+		/* eg, the server refused the manifest fetch, so it wasn't checked */
+		ota_manifest_free(g);
 
 		/*
 		 * Free whatever we still own, judged by ownership rather than
