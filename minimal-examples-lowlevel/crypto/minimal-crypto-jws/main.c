@@ -250,12 +250,15 @@ int main(int argc, const char **argv)
 					       jws.map.len[LJWS_JOSE]))
 			goto bail1;
 
-		/* prepare the space for the b64 signature in the map */
+		/*
+		 * prepare the space for the b64 signature in the map: the
+		 * longest is ML-DSA-87's, much longer than an RSA key's
+		 */
 
 		if (lws_jws_alloc_element(&jws.map_b64, LJWS_SIG,
 				      lws_concat_temp(temp, temp_len),
 				      &temp_len, (unsigned int)lws_base64_size(
-					 LWS_JWE_LIMIT_KEY_ELEMENT_BYTES), 0)) {
+					 LWS_GENMLDSA_MAX_SIG_LEN), 0)) {
 			lwsl_err("%s: temp space too small\n", __func__);
 			goto bail1;
 		}
