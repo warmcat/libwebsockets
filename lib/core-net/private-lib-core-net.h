@@ -2260,6 +2260,11 @@ char *
 lws_generate_client_ws_handshake(struct lws *wsi, char *p, const char *conn1, size_t p_len);
 int
 lws_client_ws_upgrade(struct lws *wsi, const char **cce);
+#if !defined(LWS_WITHOUT_EXTENSIONS)
+#define LWS_WS_CLIENT_EXT_OFFERS_MAX 256
+size_t
+lws_client_ws_ext_offers(struct lws *wsi, char *buf, size_t len);
+#endif
 int
 lws_create_client_ws_object(const struct lws_client_connect_info *i,
 			    struct lws *wsi);

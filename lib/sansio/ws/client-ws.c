@@ -126,14 +126,76 @@ lws_ws_handshake_client(struct lws *wsi, unsigned char **buf, size_t len)
 }
 #endif
 
+#if !defined(LWS_WITHOUT_EXTENSIONS)
+/*
+ * Compose in buf the comma-separated offers of the vhost's extensions that
+ * the protocols[0] callback does not decline with
+ * LWS_CALLBACK_CLIENT_CONFIRM_EXTENSION_SUPPORTED, for the client's
+ * Sec-WebSocket-Extensions request header, on h1 or in an extended CONNECT.
+ *
+ * Each one offered is marked in wsi->ws->ext_offered, so the server's answer
+ * can be held to accepting only those, once each (RFC 6455 4.1, 9.1).  An
+ * offer that does not fit whole in buf is not made, rather than sent cut
+ * short.
+ *
+ * Returns the length of the list in buf, 0 if nothing is offered.
+ */
+size_t
+lws_client_ws_ext_offers(struct lws *wsi, char *buf, size_t len)
+{
+	const struct lws_extension *ext;
+	size_t used = 0, ol;
+	unsigned int idx = 0;
+
+	if (!len || !wsi->ws)
+		return 0;
+
+	*buf = '\0';
+	wsi->ws->ext_offered = 0;
+
+	for (ext = wsi->a.vhost->ws.extensions; ext && ext->callback;
+	     ext++, idx++) {
+
+		if (idx >= 8 * sizeof(wsi->ws->ext_offered)) {
+			lwsl_wsi_warn(wsi, "only the first %d vhost exts offered",
+				      (int)(8 * sizeof(wsi->ws->ext_offered)));
+			break;
+		}
+
+		/*
+		 * zero return from the callback means go ahead and offer the
+		 * extension, it's what we get if the callback is unhandled
+		 */
+		if (wsi->a.vhost->protocols[0].callback(wsi,
+				LWS_CALLBACK_CLIENT_CONFIRM_EXTENSION_SUPPORTED,
+				wsi->user_space, (char *)ext->name, 0))
+			continue;
+
+		ol = strlen(ext->client_offer);
+		if (used + (used ? 1 : 0) + ol + 1 > len) {
+			lwsl_wsi_warn(wsi, "no room to offer ext %s", ext->name);
+			continue;
+		}
+
+		if (used)
+			buf[used++] = ',';
+		memcpy(buf + used, ext->client_offer, ol + 1);
+		used += ol;
+
+		wsi->ws->ext_offered |= 1u << idx;
+	}
+
+	return used;
+}
+#endif
+
 char *
 lws_generate_client_ws_handshake(struct lws *wsi, char *p, const char *conn1, size_t p_len)
 {
 	char buf[128], hash[20], key_b64[40], *end = p + p_len;
 	size_t s;
 #if !defined(LWS_WITHOUT_EXTENSIONS)
-	const struct lws_extension *ext;
-	int ext_count = 0;
+	char eb[LWS_WS_CLIENT_EXT_OFFERS_MAX];
 #endif
 
 	/*
@@ -171,39 +233,9 @@ lws_generate_client_ws_handshake(struct lws *wsi, char *p, const char *conn1, si
 	/* tell the server what extensions we could support */
 
 #if !defined(LWS_WITHOUT_EXTENSIONS)
-	ext = wsi->a.vhost->ws.extensions;
-	while (ext && ext->callback) {
-
-		int n = wsi->a.vhost->protocols[0].callback(wsi,
-			LWS_CALLBACK_CLIENT_CONFIRM_EXTENSION_SUPPORTED,
-				wsi->user_space, (char *)ext->name, 0);
-
-		/*
-		 * zero return from callback means go ahead and allow
-		 * the extension, it's what we get if the callback is
-		 * unhandled
-		 */
-
-		if (n) {
-			ext++;
-			continue;
-		}
-
-		/* apply it */
-
-		if (ext_count)
-			*p++ = ',';
-		else
-			p += lws_snprintf(p, lws_ptr_diff_size_t(end, p),
-					  "Sec-WebSocket-Extensions: ");
+	if (lws_client_ws_ext_offers(wsi, eb, sizeof(eb)))
 		p += lws_snprintf(p, lws_ptr_diff_size_t(end, p),
-					"%s", ext->client_offer);
-		ext_count++;
-
-		ext++;
-	}
-	if (ext_count)
-		p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "\x0d\x0a");
+				  "Sec-WebSocket-Extensions: %s\x0d\x0a", eb);
 #endif
 
 	if (wsi->ws->ietf_spec_revision)
@@ -229,6 +261,180 @@ lws_generate_client_ws_handshake(struct lws *wsi, char *p, const char *conn1, si
 	return p;
 }
 
+#if !defined(LWS_WITHOUT_EXTENSIONS)
+/*
+ * Instantiate the extensions the server's handshake response accepts.  Each
+ * must be one we offered and not already accepted (RFC 6455 4.1, 9.1), and
+ * must come up with the server's options, or we must fail the connection,
+ * since the server goes on as if it was in use.
+ *
+ * Returns 0 if all are instantiated, else nonzero with *cce set.  Extensions
+ * already instantiated are destroyed by the close.
+ */
+static int
+lws_client_ws_ext_accept(struct lws *wsi, const char **cce)
+{
+	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
+	char *sb = (char *)pt->compose_buf;
+	const struct lws_ext_options *opts;
+	const struct lws_extension *ext;
+	char ext_name[128], ignore;
+	const char *c, *a;
+	unsigned int idx;
+	int n, more = 1;
+	void *eu;
+
+	/*
+	 * break down the list of server accepted extensions
+	 * and go through matching them or identifying bogons
+	 */
+
+	if (lws_hdr_copy(wsi, sb, (int)wsi->a.context->pt_serv_buf_size,
+			 WSI_TOKEN_EXTENSIONS) < 0) {
+		lwsl_wsi_warn(wsi, "ext list from server failed to copy");
+		*cce = "HS: EXT: list too big";
+		return 1;
+	}
+	n = lws_servbuf_claim(pt, sb, strlen(sb) + 1, "ws client ext list");
+	lws_servbuf_release(pt, n);
+
+	c = sb;
+	n = 0;
+	ignore = 0;
+	a = NULL;
+	while (more) {
+
+		if (*c && (*c != ',' && *c != '\t')) {
+			if (*c == ';') {
+				ignore = 1;
+				if (!a)
+					a = c + 1;
+			}
+			if (ignore || *c == ' ') {
+				c++;
+				continue;
+			}
+
+			ext_name[n] = *c++;
+			if (n < (int)sizeof(ext_name) - 1)
+				n++;
+			continue;
+		}
+		ext_name[n] = '\0';
+		ignore = 0;
+		if (!*c)
+			more = 0;
+		else {
+			c++;
+			if (!n)
+				continue;
+		}
+
+		lwsl_wsi_notice(wsi, "checking client ext %s", ext_name);
+
+		/*
+		 * it must be one of the vhost's extensions that we offered,
+		 * and that the server did not already accept
+		 */
+
+		ext = wsi->a.vhost->ws.extensions;
+		for (idx = 0; ext && ext->callback; ext++, idx++)
+			if (!strcmp(ext_name, ext->name))
+				break;
+
+		if (!ext || !ext->callback ||
+		    idx >= 8 * sizeof(wsi->ws->ext_offered) ||
+		    !(wsi->ws->ext_offered & (1u << idx))) {
+			lwsl_wsi_warn(wsi, "server accepted ext '%s' we did "
+					   "not offer", ext_name);
+			*cce = "HS: EXT: not offered";
+			return 1;
+		}
+		wsi->ws->ext_offered &= ~(1u << idx);
+
+		lwsl_wsi_notice(wsi, "instantiating client ext %s", ext_name);
+
+		if (wsi->ws->count_act_ext >= LWS_MAX_EXTENSIONS_ACTIVE) {
+			lwsl_wsi_notice(wsi, "too many extensions");
+			*cce = "HS: EXT: too many extensions";
+			return 1;
+		}
+
+		/* instantiate the extension on this conn */
+
+		wsi->ws->active_extensions[wsi->ws->count_act_ext] = ext;
+
+		/* allow him to construct his ext instance */
+
+		if (ext->callback(lws_get_context(wsi), ext, wsi,
+			   LWS_EXT_CB_CLIENT_CONSTRUCT,
+			   (void *)&wsi->ws->act_ext_user[
+						wsi->ws->count_act_ext],
+			   (void *)&opts, 0)) {
+			/*
+			 * the server is using it now, we can't go on
+			 * without it
+			 */
+			lwsl_wsi_warn(wsi, "ext %s failed construction",
+				      ext_name);
+			*cce = "HS: EXT: failed construction";
+			return 1;
+		}
+
+		/*
+		 * It is active from here: if the handshake fails from
+		 * now on, the close destroys it with any others
+		 */
+		eu = wsi->ws->act_ext_user[wsi->ws->count_act_ext++];
+
+		/*
+		 * allow the user code to override ext defaults if it
+		 * wants to
+		 */
+		ext_name[0] = '\0';
+		if (user_callback_handle_rxflow(wsi->a.protocol->callback,
+				wsi, LWS_CALLBACK_WS_EXT_DEFAULTS,
+				(char *)ext->name, ext_name,
+				sizeof(ext_name))) {
+			*cce = "HS: EXT: failed setting defaults";
+			return 1;
+		}
+
+		if (ext_name[0] &&
+		    lws_ext_parse_options(ext, wsi, eu, opts, ext_name,
+					  (int)strlen(ext_name))) {
+			lwsl_wsi_err(wsi, "unable to parse user defaults '%s'",
+				     ext_name);
+			*cce = "HS: EXT: failed parsing defaults";
+			return 1;
+		}
+
+		/*
+		 * give the extension the server options
+		 */
+		if (a && lws_ext_parse_options(ext, wsi, eu, opts, a,
+					       lws_ptr_diff(c, a))) {
+			lwsl_wsi_err(wsi, "unable to parse remote def '%s'", a);
+			*cce = "HS: EXT: failed parsing options";
+			return 1;
+		}
+
+		if (ext->callback(lws_get_context(wsi), ext, wsi,
+				LWS_EXT_CB_OPTION_CONFIRM, eu, NULL, 0)) {
+			lwsl_wsi_err(wsi, "ext %s rejects server options %s",
+				     ext->name, a);
+			*cce = "HS: EXT: Rejects server options";
+			return 1;
+		}
+
+		a = NULL;
+		n = 0;
+	}
+
+	return 0;
+}
+#endif
+
 int
 lws_client_ws_upgrade(struct lws *wsi, const char **cce)
 {
@@ -238,17 +444,6 @@ lws_client_ws_upgrade(struct lws *wsi, const char **cce)
 	lws_tokenize_elem e;
 	char *p, buf[64];
 	const char *pc;
-#if !defined(LWS_WITHOUT_EXTENSIONS)
-	struct lws_context_per_thread *pt = &wsi->a.context->pt[(int)wsi->tsi];
-	char *sb = (char *)pt->compose_buf;
-	const struct lws_ext_options *opts;
-	const struct lws_extension *ext;
-	char ext_name[128];
-	const char *c, *a;
-	int more = 1;
-	char ignore;
-	void *eu;
-#endif
 
 	if (wsi->client_mux_substream) {
 		if (wsi->stream.ah->http_response != 200) {
@@ -464,159 +659,22 @@ check_extensions:
 
 	lws_same_vh_protocol_insert(wsi, n);
 
-#if !defined(LWS_WITHOUT_EXTENSIONS)
-	/* instantiate the accepted extensions */
-
-	if (!lws_hdr_total_length(wsi, WSI_TOKEN_EXTENSIONS)) {
-		lwsl_wsi_ext(wsi, "no client extensions allowed by server");
-		goto check_accept;
-	}
-
 	/*
-	 * break down the list of server accepted extensions
-	 * and go through matching them or identifying bogons
+	 * RFC 6455 4.1 (the client's 5th check of the server's handshake) and
+	 * 9.1: the server may accept only extensions we offered, or we must
+	 * fail the connection
 	 */
-
-	if (lws_hdr_copy(wsi, sb, (int)context->pt_serv_buf_size,
-			 WSI_TOKEN_EXTENSIONS) < 0) {
-		lwsl_wsi_warn(wsi, "ext list from server failed to copy");
-		*cce = "HS: EXT: list too big";
+	if (lws_hdr_total_length(wsi, WSI_TOKEN_EXTENSIONS)) {
+#if defined(LWS_WITHOUT_EXTENSIONS)
+		/* built without extension support, we offered none */
+		lwsl_wsi_warn(wsi, "server accepted ext we did not offer");
+		*cce = "HS: EXT: not offered";
 		goto bail2;
-	}
-	n = lws_servbuf_claim(pt, sb, strlen(sb) + 1, "ws client ext list");
-	lws_servbuf_release(pt, n);
-
-	c = sb;
-	n = 0;
-	ignore = 0;
-	a = NULL;
-	while (more) {
-
-		if (*c && (*c != ',' && *c != '\t')) {
-			if (*c == ';') {
-				ignore = 1;
-				if (!a)
-					a = c + 1;
-			}
-			if (ignore || *c == ' ') {
-				c++;
-				continue;
-			}
-
-			ext_name[n] = *c++;
-			if (n < (int)sizeof(ext_name) - 1)
-				n++;
-			continue;
-		}
-		ext_name[n] = '\0';
-		ignore = 0;
-		if (!*c)
-			more = 0;
-		else {
-			c++;
-			if (!n)
-				continue;
-		}
-
-		/* check we actually support it */
-
-		lwsl_wsi_notice(wsi, "checking client ext %s", ext_name);
-
-		n = 0;
-		ext = wsi->a.vhost->ws.extensions;
-		while (ext && ext->callback) {
-			if (strcmp(ext_name, ext->name)) {
-				ext++;
-				continue;
-			}
-
-			n = 1;
-			lwsl_wsi_notice(wsi, "instantiating client ext %s", ext_name);
-
-			if (wsi->ws->count_act_ext >= LWS_MAX_EXTENSIONS_ACTIVE) {
-				lwsl_wsi_notice(wsi, "too many extensions");
-				*cce = "HS: EXT: too many extensions";
-				goto bail2;
-			}
-
-			/* instantiate the extension on this conn */
-
-			wsi->ws->active_extensions[wsi->ws->count_act_ext] = ext;
-
-			/* allow him to construct his ext instance */
-
-			if (ext->callback(lws_get_context(wsi), ext, wsi,
-				   LWS_EXT_CB_CLIENT_CONSTRUCT,
-				   (void *)&wsi->ws->act_ext_user[
-				                        wsi->ws->count_act_ext],
-				   (void *)&opts, 0)) {
-				lwsl_wsi_info(wsi, " ext %s failed construction",
-					  ext_name);
-				ext++;
-				continue;
-			}
-
-			/*
-			 * It is active from here: if the handshake fails from
-			 * now on, the close destroys it with any others
-			 */
-			eu = wsi->ws->act_ext_user[wsi->ws->count_act_ext++];
-
-			/*
-			 * allow the user code to override ext defaults if it
-			 * wants to
-			 */
-			ext_name[0] = '\0';
-			if (user_callback_handle_rxflow(wsi->a.protocol->callback,
-					wsi, LWS_CALLBACK_WS_EXT_DEFAULTS,
-					(char *)ext->name, ext_name,
-					sizeof(ext_name))) {
-				*cce = "HS: EXT: failed setting defaults";
-				goto bail2;
-			}
-
-			if (ext_name[0] &&
-			    lws_ext_parse_options(ext, wsi, eu, opts, ext_name,
-						  (int)strlen(ext_name))) {
-				lwsl_wsi_err(wsi, "unable to parse user defaults '%s'",
-					     ext_name);
-				*cce = "HS: EXT: failed parsing defaults";
-				goto bail2;
-			}
-
-			/*
-			 * give the extension the server options
-			 */
-			if (a && lws_ext_parse_options(ext, wsi, eu, opts, a,
-						       lws_ptr_diff(c, a))) {
-				lwsl_wsi_err(wsi, "unable to parse remote def '%s'", a);
-				*cce = "HS: EXT: failed parsing options";
-				goto bail2;
-			}
-
-			if (ext->callback(lws_get_context(wsi), ext, wsi,
-					LWS_EXT_CB_OPTION_CONFIRM, eu, NULL, 0)) {
-				lwsl_wsi_err(wsi, "ext %s rejects server options %s",
-					     ext->name, a);
-				*cce = "HS: EXT: Rejects server options";
-				goto bail2;
-			}
-
-			ext++;
-		}
-
-		if (n == 0) {
-			lwsl_wsi_warn(wsi, "Unknown ext '%s'!", ext_name);
-			*cce = "HS: EXT: unknown ext";
+#else
+		if (lws_client_ws_ext_accept(wsi, cce))
 			goto bail2;
-		}
-
-		a = NULL;
-		n = 0;
-	}
-
-check_accept:
 #endif
+	}
 
 	/*
 	 * Confirm his accept token is the one we precomputed.  An extended

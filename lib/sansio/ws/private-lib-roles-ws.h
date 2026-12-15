@@ -109,6 +109,11 @@ struct _lws_websocket_related {
 #if !defined(LWS_WITHOUT_EXTENSIONS)
 	const struct lws_extension *active_extensions[LWS_MAX_EXTENSIONS_ACTIVE];
 	void *act_ext_user[LWS_MAX_EXTENSIONS_ACTIVE];
+	/*
+	 * client: bit n set while the vhost's nth extension has been offered
+	 * and not yet accepted by the server
+	 */
+	uint32_t ext_offered;
 	struct lws *rx_draining_ext_list;
 	struct lws *tx_draining_ext_list;
 #endif
