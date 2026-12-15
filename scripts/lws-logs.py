@@ -70,8 +70,8 @@ def totp(secret):
     k = base64.b32decode(secret.upper().replace(" ", "") +
                          "=" * (-len(secret) % 8))
     # TOTP (RFC 6238) is HMAC-SHA1: it's the authenticator's choice, not ours
-    mac = hashlib.sha1  # NOSONAR
-    h = hmac.new(k, struct.pack(">Q", int(time.time()) // 30), mac).digest()
+    t = struct.pack(">Q", int(time.time()) // 30)
+    h = hmac.new(k, t, hashlib.sha1).digest()  # NOSONAR
     o = h[-1] & 15
     return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7fffffff) %
                      1000000)
