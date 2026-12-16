@@ -130,7 +130,8 @@ lws_smd_msg_free(void **payload);
  *
  * Queues an allocated, prepared message for delivery to smd clients
  *
- * This is threadsafe to call from a non-service thread.
+ * This is threadsafe to call from a non-service thread while the context
+ * exists, see lws_context_destroy().
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_smd_msg_send(struct lws_context *ctx, void *payload);
@@ -154,7 +155,8 @@ lws_smd_msg_send(struct lws_context *ctx, void *payload);
  * messages of \p _class, this function returns immediately without doing any
  * allocation or anything else.
  *
- * This is threadsafe to call from a non-service thread.
+ * This is threadsafe to call from a non-service thread while the context
+ * exists, see lws_context_destroy().
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_smd_msg_printf(struct lws_context *ctx, lws_smd_class_t _class,
@@ -226,7 +228,8 @@ typedef int (*lws_smd_notification_cb_t)(void *opaque, lws_smd_class_t _class,
  * Returns NULL on failure, or an opaque handle which may be given to
  * lws_smd_unregister() to stop participating in the shared message queue.
  *
- * This is threadsafe to call from a non-service thread.
+ * This is threadsafe to call from a non-service thread while the context
+ * exists, see lws_context_destroy().
  */
 
 LWS_VISIBLE LWS_EXTERN struct lws_smd_peer *

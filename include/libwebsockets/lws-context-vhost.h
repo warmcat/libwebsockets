@@ -1634,6 +1634,10 @@ lws_create_context(const struct lws_context_creation_info *info);
  *	This function closes any active connections and then frees the
  *	context.  After calling this, any further use of the context is
  *	undefined.
+ *
+ *	That includes apis documented as threadsafe from other threads, eg,
+ *	lws_cancel_service() or lws_smd_msg_send(): those threads must have
+ *	stopped using the context, eg, been joined, before this is called.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_context_destroy(struct lws_context *context);
