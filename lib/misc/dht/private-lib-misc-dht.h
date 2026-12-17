@@ -120,6 +120,17 @@
 #define LWS_DHT_IP_PROBE_NONCE_LEN	8
 #define LWS_DHT_IP_PROBE_TID_LEN	(2 + LWS_DHT_IP_PROBE_NONCE_LEN)
 /*
+ * Every family is probed again each LWS_DHT_IP_PROBE_SECS, to notice the
+ * address changing.  But a family with no agreed address yet can't wait that
+ * long: we may be unreachable on it meanwhile, and at startup the first round
+ * usually finds no good nodes to ask, or too few answer.  It is probed again
+ * on its own after LWS_DHT_IP_PROBE_RETRY_MIN_SECS, doubling up to
+ * LWS_DHT_IP_PROBE_RETRY_MAX_SECS, for as long as it stays undecided.
+ */
+#define LWS_DHT_IP_PROBE_SECS		600
+#define LWS_DHT_IP_PROBE_RETRY_MIN_SECS	5
+#define LWS_DHT_IP_PROBE_RETRY_MAX_SECS	60
+/*
  * A reliable-transport sequencer's data chunks carry the tid "sq" followed by
  * a random nonce the sequencer chose when it was made, and the receiver's acks
  * echo the tid of the chunk they answer.  Acks are replies, and replies can be
@@ -390,6 +401,8 @@ struct lws_dht_ctx {
 		uint8_t			answered;
 	} ip_probes[16];
 	int			ip_probe_count;
+	lws_usec_t		ip_probe_all_us; /* last round of every family */
+	unsigned int		ip_probe_retry_secs; /* 0: none underway */
 
 	/*
 	 * The subscribes we sent and have had no reply to: a reply surfaces

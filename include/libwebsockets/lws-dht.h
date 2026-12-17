@@ -566,6 +566,11 @@ lws_dht_ping_node(struct lws_dht_ctx *ctx, struct sockaddr *sa, size_t salen);
  * lws_dht_test_external_ips() - actively trigger IP verification probes to routing table
  *
  * \param ctx: the dht context
+ *
+ * The dht does this by itself every ten minutes, and for an address family
+ * that has no agreed external address yet, after 5s, doubling to every 60s,
+ * until it has one.  Call this when you know something that makes now a good
+ * time to ask, eg, that a search just completed.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_dht_test_external_ips(struct lws_dht_ctx *ctx);
