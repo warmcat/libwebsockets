@@ -17,7 +17,24 @@ This plugin implements a very lightweight UDP-based IP detection mechanism that'
 5. **Server** validates the cookie against the incoming IP address. If it matches, the Server replies with an `O` (OK heartbeat).
 6. If the NAT drops and the Client changes IPs, the ping arrives from a new IP. The HMAC fails to validate against the new IP. The Server instantly replies with `I` and the new IP, denoting an IP change.
 7. The Client clears its cookie, reports the newly verified IP with `lws_extip_report()` and `LWS_EXTIP_STATUS_CHANGED`, and loops back to step 1.
-8. If the Client does not receive an `O` or `I` for 3 consecutive pings (90 seconds) on a specific family socket, it declares that IP route offline and reports it with `LWS_EXTIP_STATUS_OFFLINE`.
+8. If the Client hears nothing from the server for 90 seconds on a specific family socket, it declares that IP route offline and reports it with `LWS_EXTIP_STATUS_OFFLINE`.
+
+### The client keeps trying
+
+Being without an address for a family may mean nobody can reach the node on
+it, and the cause is usually a passing one: the node started before its
+network or resolver was ready, or the server is being restarted or has moved.
+So the client never gives up on a family:
+
+|What's wrong|What the client does|
+|---|---|
+|The server's name didn't resolve for the family|Looks it up again after 5s, doubling to every 5 minutes|
+|The server has been silent for 90s|The same lookup, in case it moved, while still asking the address it has; a new address is taken only if the one in use is no longer listed|
+|A request went unanswered|Sends it again after 3s, doubling to every 30s|
+|Its udp socket was closed, or couldn't be made|Makes another, and asks for a cookie again|
+
+A server that restarts has a new secret, so it answers the client's next ping
+with `I`, and the client carries on from step 7.
 
 Every request carries a fresh random 16-byte nonce from the client, and every
 reply echoes it:
