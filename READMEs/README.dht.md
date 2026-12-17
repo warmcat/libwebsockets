@@ -46,6 +46,20 @@ presents.
 `lws_dht_bep42_id()` and `lws_dht_bep42_check()` are available to applications
 that supply their own ids.
 
+## External address
+
+The node asks up to 8 of its good nodes of each address family what its
+address looks like from where they are, every ten minutes.  An address is
+agreed, and reported with `LWS_DHT_EVENT_EXTERNAL_ADDR` / `..._ADDR6`, when
+three hosts say the same (or every host asked, in a smaller network), and
+more of them than say anything else.
+
+A family with no agreed address yet doesn't wait ten minutes: the node may be
+unreachable on it meanwhile, and at startup it usually has nobody to ask yet,
+or too few answer.  That family alone is asked about again after 5s, doubling
+to every 60s, for as long as it stays that way.  Answers stay good for 25
+minutes, so hosts that answered an earlier round still count.
+
 ## Replies and the routing table
 
 A reply is only taken if it answers a request this node sent, from the

@@ -1383,10 +1383,26 @@ lws_dht_ip_probe_family(struct lws_dht_ctx *ctx, lws_dll2_owner_t *buckets)
 	} lws_end_foreach_dll(db);
 }
 
+/*
+ * A round probes every family each LWS_DHT_IP_PROBE_SECS.  In between, a
+ * family that still has no agreed address is probed on its own, with a
+ * backoff: see LWS_DHT_IP_PROBE_RETRY_MIN_SECS.  Votes are kept for
+ * LWS_DHT_EXTVOTE_WINDOW_SECS, so the witnesses that answered an earlier
+ * round still count towards the quorum of a later one.
+ */
+
 static void
 lws_dht_sul_ip_monitor_cb(lws_sorted_usec_list_t *sul)
 {
 	struct lws_dht_ctx *ctx = lws_container_of(sul, struct lws_dht_ctx, sul_ip_monitor);
+	lws_usec_t now = lws_now_usecs(), next;
+	int all = !ctx->ip_probe_all_us ||
+		  now - ctx->ip_probe_all_us >=
+				LWS_DHT_IP_PROBE_SECS * LWS_US_PER_SEC,
+	    undecided4 = !ctx->extvote[0].decided.sa4.sin_family,
+	    /* without IPv6 there are no IPv6 buckets, and nothing to decide */
+	    undecided6 = lws_dll2_get_head(&ctx->buckets6) &&
+			 !ctx->extvote[1].decided.sa4.sin_family;
 
 	/*
 	 * A new round forgets who we asked last time: replies to the old
@@ -1394,16 +1410,47 @@ lws_dht_sul_ip_monitor_cb(lws_sorted_usec_list_t *sul)
 	 */
 	ctx->ip_probe_count = 0;
 
-	lws_dht_ip_probe_family(ctx, &ctx->buckets);
-	lws_dht_ip_probe_family(ctx, &ctx->buckets6);
+	if (all || undecided4)
+		lws_dht_ip_probe_family(ctx, &ctx->buckets);
+	if (all || undecided6)
+		lws_dht_ip_probe_family(ctx, &ctx->buckets6);
+
+	if (all)
+		ctx->ip_probe_all_us = now;
+
+	next = ctx->ip_probe_all_us +
+	       (LWS_DHT_IP_PROBE_SECS * LWS_US_PER_SEC) - now;
+
+	if (undecided4 || undecided6) {
+		lws_usec_t retry;
+
+		if (!ctx->ip_probe_retry_secs)
+			ctx->ip_probe_retry_secs =
+					LWS_DHT_IP_PROBE_RETRY_MIN_SECS;
+		else if (ctx->ip_probe_retry_secs <
+					LWS_DHT_IP_PROBE_RETRY_MAX_SECS / 2)
+			ctx->ip_probe_retry_secs *= 2;
+		else
+			ctx->ip_probe_retry_secs =
+					LWS_DHT_IP_PROBE_RETRY_MAX_SECS;
+
+		retry = (lws_usec_t)ctx->ip_probe_retry_secs * LWS_US_PER_SEC;
+		if (retry < next)
+			next = retry;
+	} else
+		ctx->ip_probe_retry_secs = 0;
 
 	lws_sul_schedule(ctx->vhost->context, 0, &ctx->sul_ip_monitor,
-			 lws_dht_sul_ip_monitor_cb, 600 * LWS_US_PER_SEC);
+			 lws_dht_sul_ip_monitor_cb, next);
 }
 
 LWS_VISIBLE LWS_EXTERN void
 lws_dht_test_external_ips(struct lws_dht_ctx *ctx)
 {
+	/* every family, now, and an undecided one starts its backoff again */
+	ctx->ip_probe_all_us = 0;
+	ctx->ip_probe_retry_secs = 0;
+
 	lws_sul_schedule(ctx->vhost->context, 0, &ctx->sul_ip_monitor,
 			 lws_dht_sul_ip_monitor_cb, 1);
 }
