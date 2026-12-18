@@ -910,12 +910,14 @@ boot_finish(void)
 	ui_kick();
 }
 
+#if defined(LWS_WITH_OTA)
 static void
 boot_timeout_cb(lws_sorted_usec_list_t *sul)
 {
 	lwsl_warn("%s: no update check result, carrying on\n", __func__);
 	boot_finish();
 }
+#endif
 
 /*
  * Whether any wifi credentials are stored, which is the first boot stage, and
@@ -1292,6 +1294,7 @@ ui_kick(void)
 	lws_sul_schedule(cx, 0, &sul_ui, ui_kick_cb, 1);
 }
 
+#if defined(LWS_WITH_OTA)
 static int
 ota_progress(lws_ota_ret_t state, int percent)
 {
@@ -1328,6 +1331,7 @@ ota_progress(lws_ota_ret_t state, int percent)
 
 	return 0;
 }
+#endif
 
 /*
  * The time was set, from the rtc at boot or from ntp: lws already stepped the
