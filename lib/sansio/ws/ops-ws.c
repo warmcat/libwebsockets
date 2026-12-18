@@ -110,25 +110,51 @@ lws_ws_rx_validates_utf8(struct lws *wsi)
 }
 
 /*
- * The reason after the status in the peer's CLOSE, len bytes at pp in all,
- * is text too (RFC 6455 5.5.1).  One that is not whole, valid UTF-8 is not
- * given to the app, nor echoed in our answer: the peer's close becomes
- * status 1007 alone, as one with a status it may not send becomes 1002.
+ * Whether a Close frame may say this status, either role, sending or
+ * receiving (RFC 6455 7.4, and its IANA registry).  1004 is reserved; 1005,
+ * 1006 and 1015 are for an endpoint to tell its own app why there was no
+ * close frame, or no connection, and must not be set in one; and nothing
+ * else under 3000 is assigned.
+ */
+int
+lws_ws_close_status_sendable(unsigned int status)
+{
+	return (status >= 1000 && status <= 1003) ||
+	       (status >= 1007 && status <= 1014) || status >= 3000;
+}
+
+/*
+ * The payload of the peer's CLOSE, len bytes at pp, is what the app is told
+ * of and what our answer echoes (RFC 6455 5.5.1), so it has to be something
+ * that may be said.  If it has anything, it starts with a status a Close
+ * frame may carry, or the peer's close becomes status 1002 alone.  And the
+ * reason after the status is text: if it is not whole, valid UTF-8, the
+ * close becomes status 1007 alone.
  *
- * Returns the length of the close payload to go on with.
+ * Returns the length of the close payload to go on with; pp has room for
+ * the two bytes of a status.
  */
 size_t
-lws_ws_peer_close_reason_check(struct lws *wsi, uint8_t *pp, size_t len)
+lws_ws_peer_close_check(struct lws *wsi, uint8_t *pp, size_t len)
 {
+	unsigned int status = LWS_CLOSE_STATUS_PROTOCOL_ERR;
 	unsigned char state = 0;
 
-	if (len <= 2 || !lws_ws_rx_validates_utf8(wsi) ||
-	    (!lws_check_utf8(&state, pp + 2, len - 2) && !state))
-		return len;
+	if (!len)
+		return 0;
 
-	lwsl_wsi_info(wsi, "peer's close reason is not utf-8");
-	pp[0] = (LWS_CLOSE_STATUS_INVALID_PAYLOAD >> 8) & 0xff;
-	pp[1] = LWS_CLOSE_STATUS_INVALID_PAYLOAD & 0xff;
+	if (len >= 2 &&
+	    lws_ws_close_status_sendable((unsigned int)((pp[0] << 8) | pp[1]))) {
+		if (len == 2 || !lws_ws_rx_validates_utf8(wsi) ||
+		    (!lws_check_utf8(&state, pp + 2, len - 2) && !state))
+			return len;
+
+		status = LWS_CLOSE_STATUS_INVALID_PAYLOAD;
+	}
+
+	lwsl_wsi_info(wsi, "peer's close is not valid: taken as %u", status);
+	pp[0] = (uint8_t)(status >> 8);
+	pp[1] = (uint8_t)(status & 0xff);
 
 	return 2;
 }
@@ -288,7 +314,6 @@ lws_ws_rx_sm(struct lws *wsi, char already_processed, unsigned char c)
 	lws_handling_result_t ret = LWS_HPI_RET_HANDLED;
 	int callback_action = LWS_CALLBACK_RECEIVE;
 	struct lws_ext_pm_deflate_rx_ebufs pmdrx;
-	unsigned short close_code;
 	unsigned char *pp;
 	int n = 0;
 #if !defined(LWS_WITHOUT_EXTENSIONS)
@@ -762,24 +787,8 @@ spill:
 			else
 				lws_wsi_close_cause_set(wsi,
 					"peer sent ws close", 0);
-			if (wsi->ws->rx_ubuf_head >= 2) {
-				close_code = (unsigned short)((pp[0] << 8) | pp[1]);
-				if (close_code < 1000 ||
-				    close_code == 1004 ||
-				    close_code == 1005 ||
-				    close_code == 1006 ||
-				    close_code == 1012 ||
-				    close_code == 1013 ||
-				    close_code == 1014 ||
-				    close_code == 1015 ||
-				    (close_code >= 1016 && close_code < 3000)
-				) {
-					pp[0] = (LWS_CLOSE_STATUS_PROTOCOL_ERR >> 8) & 0xff;
-					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
-				}
-			}
 			wsi->ws->rx_ubuf_head = (uint32_t)
-				lws_ws_peer_close_reason_check(wsi, pp,
+				lws_ws_peer_close_check(wsi, pp,
 						wsi->ws->rx_ubuf_head);
 
 			if (user_callback_handle_rxflow(
@@ -1311,6 +1320,13 @@ lws_close_reason(struct lws *wsi, enum lws_close_status status,
 	/* lws or the app is closing it, eg, the peer broke the protocol */
 	lws_wsi_close_cause_set(wsi, "closing with ws status", (int)status);
 
+	/*
+	 * ...but statuses there are that a Close frame must not carry, eg,
+	 * 1006 or 1015: the peer is told we hit something unexpected
+	 */
+	if (!lws_ws_close_status_sendable((unsigned int)status))
+		status = LWS_CLOSE_STATUS_UNEXPECTED_CONDITION;
+
 	*p++ = (uint8_t)((((int)status) >> 8) & 0xff);
 	*p++ = (uint8_t)(((int)status) & 0xff);
 
@@ -1838,6 +1854,9 @@ rops_close_via_role_protocol_ws(struct lws *wsi, enum lws_close_status reason)
 	if (!wsi->ws->close_in_ping_buffer_len) {
 		if (reason == LWS_CLOSE_STATUS_NOSTATUS)
 			reason = LWS_CLOSE_STATUS_NORMAL;
+		/* eg, 1006: why we close, but not for a Close frame to say */
+		if (!lws_ws_close_status_sendable((unsigned int)reason))
+			reason = LWS_CLOSE_STATUS_UNEXPECTED_CONDITION;
 		wsi->ws->close_in_ping_buffer_len = 2;
 		wsi->ws->ping_payload_buf[LWS_PRE] =
 					(uint8_t)((reason >> 8) & 0xff);
