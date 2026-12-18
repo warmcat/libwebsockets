@@ -114,7 +114,11 @@ enum lws_close_status {
  *		possible.
  *
  * \param wsi:	The websocket connection to set the close reason on
- * \param status:	A valid close status from websocket standard
+ * \param status:	A valid close status from websocket standard.  One that
+ *		must not be set in a Close frame, eg,
+ *		LWS_CLOSE_STATUS_NO_STATUS, LWS_CLOSE_STATUS_ABNORMAL_CLOSE or
+ *		LWS_CLOSE_STATUS_TLS_FAILURE, is sent as
+ *		LWS_CLOSE_STATUS_UNEXPECTED_CONDITION
  * \param buf:	NULL or buffer containing up to 124 bytes of auxiliary data
  * \param len:	Length of data in \p buf to send
  */

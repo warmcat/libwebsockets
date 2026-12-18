@@ -310,7 +310,6 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 {
 	int callback_action = LWS_CALLBACK_CLIENT_RECEIVE;
 	struct lws_ext_pm_deflate_rx_ebufs pmdrx;
-	unsigned short close_code;
 	unsigned char *pp;
 	int handled, m, n;
 #if !defined(LWS_WITHOUT_EXTENSIONS)
@@ -734,20 +733,8 @@ spill:
 
 			lwsl_wsi_parser(wsi, "client sees server close len = %d",
 						 (int)wsi->ws->rx_ubuf_head);
-			if (wsi->ws->rx_ubuf_head >= 2) {
-				close_code = (unsigned short)((pp[0] << 8) | pp[1]);
-				if (close_code < 1000 ||
-				    close_code == 1004 ||
-				    close_code == 1005 ||
-				    close_code == 1006 ||
-				    (close_code >= 1016 && close_code < 3000)
-				) {
-					pp[0] = (LWS_CLOSE_STATUS_PROTOCOL_ERR >> 8) & 0xff;
-					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
-				}
-			}
 			wsi->ws->rx_ubuf_head = (uint32_t)
-				lws_ws_peer_close_reason_check(wsi, pp,
+				lws_ws_peer_close_check(wsi, pp,
 						wsi->ws->rx_ubuf_head);
 			if (user_callback_handle_rxflow(
 					wsi->a.protocol->callback, wsi,

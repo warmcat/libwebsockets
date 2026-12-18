@@ -147,7 +147,9 @@
  *
  * And text that is not UTF-8: a ws client fails the connection with 1007
  * for a text message that is not, as a server does, and either answers a
- * close whose reason is not with 1007 and no reason, not echoing it.
+ * close whose reason is not with 1007 and no reason, not echoing it.  And
+ * the close statuses that are not for the wire: neither role echoes the
+ * peer's, nor sends the app's own.
  *
  * Then whether the transport would take a write: a connection on the test's
  * transport is asked of the transport, never of the fd that is its place in
@@ -1177,6 +1179,12 @@ callback_echo(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 					 (unsigned char *)"bye", 3);
 			return -1;
 		}
+		/* "Tls" has it close with a status not for the wire: case 69 */
+		if (len == 3 && !memcmp(in, "Tls", 3)) {
+			lws_close_reason(wsi, LWS_CLOSE_STATUS_TLS_FAILURE,
+					 NULL, 0);
+			return -1;
+		}
 		/* it echoes whole messages */
 		if (!lws_is_first_fragment(wsi) || !lws_is_final_fragment(wsi))
 			return 0;
@@ -1987,38 +1995,39 @@ ws_server_peer_close_half(struct lws_context *cx)
 	return 0;
 }
 
+/* what the peer of a ws connection sends, and the close lws sends for it */
+struct close_case {
+	const char	*name;
+	const char	*frames;
+	size_t		len;
+	const char	*close;	/* the payload of lws' close */
+	size_t		close_len;
+	int		ours;	/* lws starts the close: the peer answers it */
+};
+
 /*
- * 67: a ws server whose peer's close has a reason that is not UTF-8, or
- * that ends partway through a character: the reason is text (RFC 6455
- * 5.5.1, 8.1), and is not echoed.  The close is answered with status 1007
- * and no reason.
+ * A ws server whose peer sends c's frames after the upgrade: all the
+ * server sends is a close with c's payload, and the connection is shut
+ * down, or released, once the peer has answered the close if it was the
+ * server's own.
  */
 static int
-ws_server_close_bad_reason_half(struct lws_context *cx)
+ws_server_closes(struct lws_context *cx, int cn, const struct close_case *c,
+		 size_t count)
 {
 	static const char req_ws[] =
 		"GET /echo HTTP/1.1\r\nHost: sansio\r\nUpgrade: websocket\r\n"
 		"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
 		"Sec-WebSocket-Protocol: echo\r\n"
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-	static const struct {
-		const char	*name;
-		const char	*frame;
-		size_t		len;
-	} c[] = {
-		/* masked, zero key: CLOSE 1000, reason c3 28 */
-		{ "ws-server-close-reason-bad-utf8",
-		  "\x88\x84\x00\x00\x00\x00\x03\xe8\xc3\x28", 10 },
-		/* masked, zero key: CLOSE 1000, reason "a" and half of U+00E9 */
-		{ "ws-server-close-reason-partial-utf8",
-		  "\x88\x84\x00\x00\x00\x00\x03\xe8" "a\xc3", 10 },
-	};
+	/* masked, zero key: CLOSE 1000 */
+	static const char close_ack[] = "\x88\x82\x00\x00\x00\x00\x03\xe8";
 	static struct transport tp;
 	struct lws *wsi;
 	size_t n, pos;
 	int sv[2];
 
-	for (n = 0; n < LWS_ARRAY_SIZE(c); n++) {
+	for (n = 0; n < count; n++) {
 		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
 			lwsl_err("socketpair failed\n");
 			return 1;
@@ -2036,14 +2045,24 @@ ws_server_close_bad_reason_half(struct lws_context *cx)
 
 		if (feed(cx, &tp, req_ws, sizeof(req_ws) - 1) ||
 		    tp.tx_len < 13 || memcmp(tp.tx, "HTTP/1.1 101 ", 13)) {
-			lwsl_err("case 67: %s: no upgrade\n", c[n].name);
+			lwsl_err("case %d: %s: no upgrade\n", cn, c[n].name);
 			return 1;
 		}
-		feed(cx, &tp, c[n].frame, c[n].len);
+		feed(cx, &tp, c[n].frames, c[n].len);
 		pos = 0;
-		if (!ws_frame_at(&tp, &pos, 0x8, 0, "\x03\xef", 2) ||
-		    pos != tp.tx_len || (!tp.closed && !tp.shutdown)) {
-			lwsl_err("case 67: %s: closed %d\n", c[n].name,
+		if (!ws_frame_at(&tp, &pos, 0x8, 0, c[n].close,
+				 c[n].close_len) || pos != tp.tx_len) {
+			lwsl_err("case %d: %s: bad close\n", cn, c[n].name);
+			lwsl_hexdump_err(tp.tx, tp.tx_len);
+			return 1;
+		}
+		if (c[n].ours) {
+			/* nothing more is said for the peer's answer */
+			feed(cx, &tp, close_ack, sizeof(close_ack) - 1);
+			pos = 0;
+		}
+		if (pos != tp.tx_len || (!tp.closed && !tp.shutdown)) {
+			lwsl_err("case %d: %s: closed %d\n", cn, c[n].name,
 				 tp.closed);
 			lwsl_hexdump_err(tp.tx, tp.tx_len);
 			return 1;
@@ -2051,8 +2070,69 @@ ws_server_close_bad_reason_half(struct lws_context *cx)
 		if (tr_end())
 			return 1;
 	}
+
+	return 0;
+}
+
+/*
+ * 67: a ws server whose peer's close has a reason that is not UTF-8, or
+ * that ends partway through a character: the reason is text (RFC 6455
+ * 5.5.1, 8.1), and is not echoed.  The close is answered with status 1007
+ * and no reason.
+ */
+static int
+ws_server_close_bad_reason_half(struct lws_context *cx)
+{
+	static const struct close_case c[] = {
+		/* masked, zero key: CLOSE 1000, reason c3 28 */
+		{ "ws-server-close-reason-bad-utf8",
+		  "\x88\x84\x00\x00\x00\x00\x03\xe8\xc3\x28", 10,
+		  "\x03\xef", 2, 0 },
+		/* masked, zero key: CLOSE 1000, reason "a" and half of U+00E9 */
+		{ "ws-server-close-reason-partial-utf8",
+		  "\x88\x84\x00\x00\x00\x00\x03\xe8" "a\xc3", 10,
+		  "\x03\xef", 2, 0 },
+	};
+
+	if (ws_server_closes(cx, 67, c, LWS_ARRAY_SIZE(c)))
+		return 1;
 	lwsl_user("case 67: ws server answers a close whose reason is not "
 		  "UTF-8 with 1007: PASS\n");
+
+	return 0;
+}
+
+/*
+ * 69: the statuses a Close frame may not carry (RFC 6455 7.4.1) do not go
+ * on the wire.  A peer's close saying 1015, or with one byte, too short for
+ * a status at all, is answered with 1002, not echoed; one saying 1013, try
+ * again later, that the registry has had since the RFC, is echoed with its
+ * reason like any other.  And an app closing with 1015 itself
+ * (lws_close_reason()) has 1011 sent for it.
+ */
+static int
+ws_server_close_status_half(struct lws_context *cx)
+{
+	static const struct close_case c[] = {
+		/* masked, zero key: CLOSE 1015 */
+		{ "ws-server-close-status-1015",
+		  "\x88\x82\x00\x00\x00\x00\x03\xf7", 8, "\x03\xea", 2, 0 },
+		/* masked, zero key: CLOSE with a payload of one byte */
+		{ "ws-server-close-status-short",
+		  "\x88\x81\x00\x00\x00\x00\x03", 7, "\x03\xea", 2, 0 },
+		/* masked, zero key: CLOSE 1013 "later" */
+		{ "ws-server-close-status-1013",
+		  "\x88\x87\x00\x00\x00\x00\x03\xf5later", 13,
+		  "\x03\xf5later", 7, 0 },
+		/* masked, zero key: TEXT "Tls" */
+		{ "ws-server-app-close-1015",
+		  "\x81\x83\x00\x00\x00\x00Tls", 9, "\x03\xf3", 2, 1 },
+	};
+
+	if (ws_server_closes(cx, 69, c, LWS_ARRAY_SIZE(c)))
+		return 1;
+	lwsl_user("case 69: ws server sends no close status a Close frame "
+		  "may not carry: PASS\n");
 
 	return 0;
 }
@@ -5974,6 +6054,65 @@ client_refused_frames_half(struct lws_context *cx, struct lws_vhost *vh)
 }
 
 /*
+ * A ws client, saying nothing, whose server sends c's frames once it is
+ * established: all the client sends is a masked close with c's payload, and
+ * the connection is shut down, or released.
+ */
+static int
+ws_client_closes(struct lws_context *cx, struct lws_vhost *vh, int cn,
+		 const struct close_case *c, size_t count)
+{
+	static struct transport tp;
+	size_t n, pos;
+
+	for (n = 0; n < count; n++) {
+		tr_begin(c[n].name, "client", 1);
+		if (ws_client_up(cx, vh, &tp, "", 1)) {
+			lwsl_err("case %d: %s: failed\n", cn, c[n].name);
+			return 1;
+		}
+		feed(cx, &tp, c[n].frames, c[n].len);
+		pos = 0;
+		if (!ws_frame_at(&tp, &pos, 0x8, 1, c[n].close,
+				 c[n].close_len) ||
+		    pos != tp.tx_len || (!tp.closed && !tp.shutdown)) {
+			lwsl_err("case %d: %s: closed %d\n", cn, c[n].name,
+				 tp.closed);
+			lwsl_hexdump_err(tp.tx, tp.tx_len);
+			return 1;
+		}
+		if (tr_end())
+			return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * 70: as 69, the client: its server's close saying 1015, or with one byte,
+ * is answered with 1002, and one saying 1012, service restart, is echoed
+ */
+static int
+ws_client_close_status_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static const struct close_case c[] = {
+		{ "ws-client-close-status-1015", "\x88\x02\x03\xf7", 4,
+		  "\x03\xea", 2, 0 },
+		{ "ws-client-close-status-short", "\x88\x01\x03", 3,
+		  "\x03\xea", 2, 0 },
+		{ "ws-client-close-status-1012", "\x88\x02\x03\xf4", 4,
+		  "\x03\xf4", 2, 0 },
+	};
+
+	if (ws_client_closes(cx, vh, 70, c, LWS_ARRAY_SIZE(c)))
+		return 1;
+	lwsl_user("case 70: ws client sends no close status a Close frame "
+		  "may not carry: PASS\n");
+
+	return 0;
+}
+
+/*
  * 68: what the server sends a ws client as text has to be UTF-8 (RFC 6455
  * 8.1), as what a client sends a server has: a text frame that is not, or
  * a message that ends partway through a character, fails the connection
@@ -5991,37 +6130,16 @@ client_bad_utf8_half(struct lws_context *cx, struct lws_vhost *vh)
 		{ "ws-client-text-partial-utf8", "\x81\x02" "a\xc3", 4, "",
 		  1007 },
 	};
-	static const char *const close_name[] = {
-		"ws-client-close-reason-bad-utf8",
-		"ws-client-close-reason-partial-utf8",
-	}, *const close_frame[] = {
-		"\x88\x04\x03\xe8\xc3\x28",
-		"\x88\x04\x03\xe8" "a\xc3",
+	static const struct close_case cc[] = {
+		{ "ws-client-close-reason-bad-utf8",
+		  "\x88\x04\x03\xe8\xc3\x28", 6, "\x03\xef", 2, 0 },
+		{ "ws-client-close-reason-partial-utf8",
+		  "\x88\x04\x03\xe8" "a\xc3", 6, "\x03\xef", 2, 0 },
 	};
-	static struct transport tp;
-	size_t n, pos;
 
-	if (client_refuses(cx, vh, 68, "", 0, c, LWS_ARRAY_SIZE(c)))
+	if (client_refuses(cx, vh, 68, "", 0, c, LWS_ARRAY_SIZE(c)) ||
+	    ws_client_closes(cx, vh, 68, cc, LWS_ARRAY_SIZE(cc)))
 		return 1;
-
-	for (n = 0; n < LWS_ARRAY_SIZE(close_name); n++) {
-		tr_begin(close_name[n], "client", 1);
-		if (ws_client_up(cx, vh, &tp, "", 1)) {
-			lwsl_err("case 68: %s: failed\n", close_name[n]);
-			return 1;
-		}
-		feed(cx, &tp, close_frame[n], 6);
-		pos = 0;
-		if (!ws_frame_at(&tp, &pos, 0x8, 1, "\x03\xef", 2) ||
-		    pos != tp.tx_len || (!tp.closed && !tp.shutdown)) {
-			lwsl_err("case 68: %s: closed %d\n", close_name[n],
-				 tp.closed);
-			lwsl_hexdump_err(tp.tx, tp.tx_len);
-			return 1;
-		}
-		if (tr_end())
-			return 1;
-	}
 	lwsl_user("case 68: ws client fails text that is not UTF-8 with "
 		  "1007: PASS\n");
 
@@ -6796,6 +6914,14 @@ main(int argc, const char **argv)
 #if defined(LWS_WITH_CLIENT)
 	at(cx, 720000);
 	if (client_bad_utf8_half(cx, vh))
+		goto bail;
+#endif
+	at(cx, 730000);
+	if (ws_server_close_status_half(cx))
+		goto bail;
+#if defined(LWS_WITH_CLIENT)
+	at(cx, 740000);
+	if (ws_client_close_status_half(cx, vh))
 		goto bail;
 #endif
 
