@@ -492,6 +492,17 @@ main(int argc, const char **argv)
 		goto bail;
 	}
 
+	/*
+	 * Each client connects from a service thread of its own.  Scheduled
+	 * before the threads run: with LWS_MAX_SMP 1 nothing wakes a service
+	 * thread already in its wait for a sul another thread gives it.
+	 */
+	for (n = 0; n < SESSIONS; n++) {
+		cli[n].tsi = n % threads;
+		lws_sul_schedule(context, cli[n].tsi, &cli[n].sul_connect,
+				 sul_connect_cb, 1);
+	}
+
 	for (started = 0; started < threads; started++) {
 		svc[started].tsi = started;
 		if (pthread_create(&svc[started].thread, NULL, service_thread,
@@ -499,13 +510,6 @@ main(int argc, const char **argv)
 			lwsl_err("%s: can't start service thread\n", __func__);
 			goto stop;
 		}
-	}
-
-	/* each client connects from a service thread of its own */
-	for (n = 0; n < SESSIONS; n++) {
-		cli[n].tsi = n % threads;
-		lws_sul_schedule(context, cli[n].tsi, &cli[n].sul_connect,
-				 sul_connect_cb, 1);
 	}
 
 	deadline = lws_now_usecs() + DEADLINE_US;

@@ -414,6 +414,18 @@ main(int argc, const char **argv)
 	/* dev1 leaves when it is asked for the dump of the last scrape */
 	leave_at = SCRAPES + 1;
 
+	/*
+	 * Each client connects from its own service thread.  Scheduled before
+	 * the threads run: with LWS_MAX_SMP 1 nothing wakes a service thread
+	 * already in its wait for a sul another thread gives it.
+	 */
+	for (n = 0; n < CLIENTS; n++) {
+		omc[n].idx = n;
+		omc[n].tsi = n % threads;
+		lws_sul_schedule(cx, omc[n].tsi, &omc[n].sul_connect,
+				 sul_connect_cb, 1);
+	}
+
 	for (started = 0; started < threads; started++) {
 		svc[started].tsi = started;
 		if (pthread_create(&svc[started].thread, NULL, service_thread,
@@ -421,14 +433,6 @@ main(int argc, const char **argv)
 			lwsl_err("%s: can't start service thread\n", __func__);
 			goto stop;
 		}
-	}
-
-	/* each client connects from its own service thread */
-	for (n = 0; n < CLIENTS; n++) {
-		omc[n].idx = n;
-		omc[n].tsi = n % threads;
-		lws_sul_schedule(cx, omc[n].tsi, &omc[n].sul_connect,
-				 sul_connect_cb, 1);
 	}
 
 	pthread_mutex_lock(&lock);
