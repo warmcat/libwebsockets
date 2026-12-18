@@ -61,6 +61,7 @@ struct lws_ext_pm_deflate_priv {
 	size_t len_tx_holding;
 
 	unsigned char args[PMD_ARG_COUNT];
+	uint16_t peer_set; /* b0 = args[0]... those the peer's params set */
 
 	unsigned char tx_first_frame_type;
 

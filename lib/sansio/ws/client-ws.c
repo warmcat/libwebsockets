@@ -412,8 +412,8 @@ lws_client_ws_ext_accept(struct lws *wsi, const char **cce)
 		/*
 		 * give the extension the server options
 		 */
-		if (a && lws_ext_parse_options(ext, wsi, eu, opts, a,
-					       lws_ptr_diff(c, a))) {
+		if (a && lws_ext_parse_options_from(ext, wsi, eu, opts, a,
+						    lws_ptr_diff(c, a), 1)) {
 			lwsl_wsi_err(wsi, "unable to parse remote def '%s'", a);
 			*cce = "HS: EXT: failed parsing options";
 			return 1;

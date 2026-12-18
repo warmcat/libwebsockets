@@ -205,6 +205,11 @@ lws_any_extension_handled(struct lws *wsi, enum lws_extension_callback_reasons r
 
 LWS_EXTERN int
 lws_ext_cb_active(struct lws *wsi, int reason, void *buf, int len);
+
+int LWS_WARN_UNUSED_RESULT
+lws_ext_parse_options_from(const struct lws_extension *ext, struct lws *wsi,
+			   void *ext_user, const struct lws_ext_options *opts,
+			   const char *in, int len, int peer);
 LWS_EXTERN int
 lws_ext_cb_all_exts(struct lws_context *context, struct lws *wsi, int reason,
 		    void *arg, int len);
