@@ -127,6 +127,15 @@ struct lws_ext_option_arg {
  *		buffer safely, it should copy the data into its own buffer and
  *		set the lws_tokens token pointer to it.
  *
+ *	LWS_EXT_CB_OPTION_SET: in points to a struct lws_ext_option_arg
+ *		saying which of the extension's options to set, and to what.
+ *		len is nonzero if the peer asked for it in the negotiation,
+ *		and so is untrusted, and 0 if it is the local side's own
+ *		choice (LWS_CALLBACK_WS_EXT_DEFAULTS, or
+ *		lws_set_extension_option()).  A nonzero return refuses the
+ *		option: for the peer's, the negotiation of the extension
+ *		fails with it.
+ *
  *	LWS_EXT_CB_ARGS_VALIDATE:
  */
 typedef int
@@ -166,6 +175,10 @@ lws_set_extension_option(struct lws *wsi, const char *ext_name,
  * \param opts: list of supported options
  * \param o: option string to parse
  * \param len: length
+ *
+ * The options are set as the local side's own choice, see
+ * LWS_EXT_CB_OPTION_SET.  Returns nonzero if the string is malformed, names
+ * an option that is not in opts, or the extension refuses one of them.
  */
 LWS_VISIBLE LWS_EXTERN int LWS_WARN_UNUSED_RESULT
 lws_ext_parse_options(const struct lws_extension *ext, struct lws *wsi,

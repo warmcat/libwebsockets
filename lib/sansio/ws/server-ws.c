@@ -222,10 +222,17 @@ lws_extension_server_handshake(struct lws *wsi, char **p, int budget)
 					args++;
 				po = opts;
 				while (po->name) {
-					/* only support arg-less options... */
+					size_t pl = strlen(po->name);
+
+					/*
+					 * only support arg-less options... and
+					 * the whole name, not what starts with it
+					 */
 					if (po->type != EXTARG_NONE ||
-					    strncmp(args, po->name,
-						    strlen(po->name))) {
+					    strncmp(args, po->name, pl) ||
+					    (args[pl] && args[pl] != ' ' &&
+					     args[pl] != ';' &&
+					     args[pl] != ',')) {
 						po++;
 						continue;
 					}
@@ -251,8 +258,7 @@ lws_extension_server_handshake(struct lws *wsi, char **p, int budget)
 						LWS_EXT_CB_OPTION_SET,
 						wsi->ws->act_ext_user[
 							wsi->ws->count_act_ext],
-							  &oa, sizeof(ev) -
-							  (size_t)ep)) {
+							  &oa, 1)) {
 
 						ep += lws_snprintf(ev + ep,
 							sizeof(ev) - (size_t)ep,

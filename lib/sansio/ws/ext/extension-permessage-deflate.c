@@ -46,14 +46,12 @@ const struct lws_ext_options lws_ext_pm_deflate_options[] = {
 
 /*
  * The args have to stay in sane ranges no matter who set them.  The public
- * RFC7692 params are the server/client window bits; the rest are local-only
- * tuning params that a ws peer has no business sending at all, but the
- * client parses the server's extension response through the full option
- * table.  The buf pwr2 args directly size per-connection allocations
- * (LWS_PRE + 7 + 5 + (1 << pwr2)) so an unchecked one from a malicious ws
- * server means ~1GiB per connection; zlib would reject out-of-range comp /
- * mem level itself, but only at the first payload, after the connection was
- * already accepted.
+ * RFC7692 params are the context takeover flags and the server/client window
+ * bits; the rest are local-only tuning params that a ws peer has no business
+ * sending at all, see lws_ext_pm_deflate_peer_may_set().  The buf pwr2 args
+ * directly size per-connection allocations (LWS_PRE + 7 + 5 + (1 << pwr2));
+ * zlib would reject out-of-range comp / mem level itself, but only at the
+ * first payload, after the connection was already accepted.
  */
 
 static int
@@ -75,6 +73,97 @@ lws_ext_pm_deflate_arg_valid(int option_index, int v)
 		/* the NO_CONTEXT_TAKEOVER flag args take any value */
 		return 1;
 	}
+}
+
+/*
+ * The decimal value of an option, or -1 if it is not one.  The peer's are
+ * oa->len chars in the middle of its header, with at most a closing quote
+ * after the digits; the local side's are a NUL-terminated string.
+ */
+static int
+lws_ext_pm_deflate_arg_value(const struct lws_ext_option_arg *oa)
+{
+	const char *p = oa->start;
+	int v = 0, n = 0;
+
+	while ((oa->len ? n < oa->len : !!*p) && *p >= '0' && *p <= '9') {
+		v = (v * 10) + (*p++ - '0');
+		if (++n > 4)
+			return -1;
+	}
+
+	if (!n || (!oa->len && *p))
+		return -1;
+
+	return v;
+}
+
+/*
+ * The most client_max_window_bits the client's offer, ext->client_offer, let
+ * the server answer with: 15 if it offered the param with no value, and 0 if
+ * no offer in it has the param at all.
+ */
+static int
+lws_ext_pm_deflate_offered_cmwb(const struct lws_extension *ext)
+{
+	static const char name[] = "client_max_window_bits";
+	struct lws_tokenize ts;
+	lws_tokenize_elem e;
+	int best = 0, v;
+
+	if (!ext->client_offer)
+		return 0;
+
+	lws_tokenize_init(&ts, ext->client_offer, LWS_TOKENIZE_F_MINUS_NONTERM |
+						  LWS_TOKENIZE_F_NO_FLOATS);
+	do {
+		e = lws_tokenize(&ts);
+
+		if ((e != LWS_TOKZE_TOKEN && e != LWS_TOKZE_TOKEN_NAME_EQUALS) ||
+		    ts.token_len != sizeof(name) - 1 ||
+		    strncmp(ts.token, name, ts.token_len))
+			continue;
+
+		v = 15;
+		if (e == LWS_TOKZE_TOKEN_NAME_EQUALS) {
+			e = lws_tokenize(&ts);
+			if (e != LWS_TOKZE_INTEGER || ts.token_len > 2)
+				break;
+			v = ts.token[0] - '0';
+			if (ts.token_len == 2)
+				v = (v * 10) + (ts.token[1] - '0');
+		}
+		if (v > best)
+			best = v;
+	} while (e > 0);
+
+	return best;
+}
+
+/*
+ * Whether the peer may set this option to v in the negotiation.  Only RFC
+ * 7692's params are its to give, lws' own tuning options never; none may be
+ * given twice (7.1); and a server may only answer with
+ * client_max_window_bits if the client offered it, and with no more than
+ * the client offered (7.1.2.2).  A server's peer is the client making its
+ * offer, which may ask for any of the params.
+ */
+static int
+lws_ext_pm_deflate_peer_may_set(const struct lws_extension *ext,
+				struct lws *wsi,
+				struct lws_ext_pm_deflate_priv *priv,
+				int option_index, int v)
+{
+	if (option_index > PMD_CLIENT_MAX_WINDOW_BITS ||
+	    (priv->peer_set & (1 << option_index)))
+		return 0;
+
+	if (option_index == PMD_CLIENT_MAX_WINDOW_BITS &&
+	    lwsi_role_client(wsi) &&
+	    v > lws_ext_pm_deflate_offered_cmwb(ext))
+		return 0;
+
+	return 1;
 }
 
 static void
@@ -189,8 +278,8 @@ lws_extension_callback_pm_deflate(struct lws_context *context,
 
 	case LWS_EXT_CB_OPTION_SET:
 		oa = in;
-		lwsl_wsi_ext(wsi, "option set: idx %d, %s, len %d",
-			 oa->option_index, oa->start, oa->len);
+		lwsl_wsi_ext(wsi, "option set: idx %d, len %d, peer %d",
+			 oa->option_index, oa->len, (int)len);
 
 		/* args[] is indexed by it, do not trust the caller */
 
@@ -200,16 +289,32 @@ lws_extension_callback_pm_deflate(struct lws_context *context,
 			return -1;
 		}
 
+		/* an option given with no value is set */
+		n = 1;
 		if (oa->start) {
-			int v = atoi(oa->start);
-			if (!lws_ext_pm_deflate_arg_valid(oa->option_index, v)) {
-				lwsl_wsi_notice(wsi, "pmd option %d invalid value %d",
-						oa->option_index, v);
+			n = lws_ext_pm_deflate_arg_value(oa);
+			if (n < 0 ||
+			    !lws_ext_pm_deflate_arg_valid(oa->option_index, n)) {
+				lwsl_wsi_notice(wsi, "pmd option %d invalid value",
+						oa->option_index);
 				return -1;
 			}
-			priv->args[oa->option_index] = (unsigned char)v;
-		} else
-			priv->args[oa->option_index] = 1;
+		}
+
+		/* len is nonzero for what the peer said in the negotiation */
+
+		if (len) {
+			if (!lws_ext_pm_deflate_peer_may_set(ext, wsi, priv,
+						oa->option_index, n)) {
+				lwsl_wsi_notice(wsi, "pmd option %d is not the "
+						"peer's to set", oa->option_index);
+				return -1;
+			}
+			priv->peer_set = (uint16_t)(priv->peer_set |
+						    (1 << oa->option_index));
+		}
+
+		priv->args[oa->option_index] = (unsigned char)n;
 
 		if (priv->args[PMD_CLIENT_MAX_WINDOW_BITS] == 8)
 			priv->args[PMD_CLIENT_MAX_WINDOW_BITS] = 9;
@@ -219,9 +324,10 @@ lws_extension_callback_pm_deflate(struct lws_context *context,
 
 	case LWS_EXT_CB_OPTION_CONFIRM:
 		/*
-		 * lws_ext_parse_options() drops the return from OPTION_SET,
-		 * so re-check the stored args here: this is the client-side
-		 * gate on the server's extension response
+		 * OPTION_SET refused what was out of range, but stored 1 for
+		 * a param given with no value, which the window sizes may be
+		 * in an offer but not in the server's response (RFC 7692
+		 * 7.1.2): this is the client's last look at that response
 		 */
 		for (n = 0; n < PMD_ARG_COUNT; n++)
 			if (!lws_ext_pm_deflate_arg_valid(n, priv->args[n]))

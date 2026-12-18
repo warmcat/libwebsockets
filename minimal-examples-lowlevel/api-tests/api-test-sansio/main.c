@@ -135,7 +135,9 @@
  *
  * And a ws client told "100 Continue" ahead of its 101: it waits on for the
  * 101, and is established by it.  And one whose 101 accepts an extension it
- * did not offer, or more often than it offered it: it fails the connection.
+ * did not offer, or more often than it offered it, or with parameters the
+ * server may not give: it fails the connection.  One whose 101 limits the
+ * client's window as its offer let it is established.
  * And an h1 client given a response with no
  * body (to a HEAD, or a 304) whose headers speak of one: it completes the
  * transaction at the end of the headers.  And one whose app pulls a response
@@ -1318,6 +1320,22 @@ static const struct lws_extension extensions[] = {
 	  "permessage-deflate" },
 	{ NULL, NULL, NULL }
 };
+
+#if defined(LWS_WITH_CLIENT)
+/* a client that lets the server limit its window, to any size: case 65 */
+static const struct lws_extension extensions_cmwb[] = {
+	{ "permessage-deflate", lws_extension_callback_pm_deflate,
+	  "permessage-deflate; client_max_window_bits" },
+	{ NULL, NULL, NULL }
+};
+
+/* and one that lets it, to no more than 4096 */
+static const struct lws_extension extensions_cmwb12[] = {
+	{ "permessage-deflate", lws_extension_callback_pm_deflate,
+	  "permessage-deflate; client_max_window_bits=12" },
+	{ NULL, NULL, NULL }
+};
+#endif
 #endif
 
 static const struct lws_protocols protocols[] = {
@@ -5938,6 +5956,107 @@ client_pmd_unoffered_half(struct lws_context *cx, struct lws_vhost *vh)
 
 	return 0;
 }
+
+/*
+ * 64: the client offered permessage-deflate with no parameters, and the 101
+ * accepts it with parameters the server may not answer with (RFC 7692 7,
+ * 7.1): one of lws' own tuning options, that are not RFC 7692's at all; a
+ * window size out of range; the same parameter twice; and
+ * client_max_window_bits, which may only answer an offer that had it
+ * (7.1.2.2).  Each time the client fails the connection.
+ */
+static int
+client_pmd_bad_params_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static const struct {
+		const char *name;
+		const char *resp_hdrs;
+	} c[] = {
+		{ "ws-client-pmd-param-local",
+		  "Sec-WebSocket-Extensions: permessage-deflate; "
+		  "rx_buf_size=7\r\n" },
+		{ "ws-client-pmd-param-range",
+		  "Sec-WebSocket-Extensions: permessage-deflate; "
+		  "server_max_window_bits=16\r\n" },
+		{ "ws-client-pmd-param-twice",
+		  "Sec-WebSocket-Extensions: permessage-deflate; "
+		  "server_no_context_takeover; "
+		  "server_no_context_takeover\r\n" },
+		{ "ws-client-pmd-param-unoffered",
+		  "Sec-WebSocket-Extensions: permessage-deflate; "
+		  "client_max_window_bits=10\r\n" },
+	};
+	size_t n;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(c); n++)
+		if (ws_client_ext_refused(cx, vh, 64, c[n].name,
+					  "permessage-deflate", c[n].resp_hdrs))
+			return 1;
+	lwsl_user("case 64: a ws client with pmd fails a 101 accepting it "
+		  "with parameters the server may not give: PASS\n");
+
+	return 0;
+}
+
+/*
+ * A ws client offering req_ext whose server's 101 has resp_hdrs, accepting
+ * what it was offered: the client is established.  It says nothing, and
+ * answers the server's close.
+ */
+static int
+ws_client_ext_taken(struct lws_context *cx, struct lws_vhost *vh, int cn,
+		    const char *name, const char *req_ext,
+		    const char *resp_hdrs)
+{
+	static struct transport tp;
+	size_t pos = 0;
+
+	tr_begin(name, "client", 1);
+	if (ws_client_answer(cx, vh, &tp, "", req_ext, resp_hdrs, 1) ||
+	    cli.error || !cli.ws_established) {
+		lwsl_err("case %d: %s: est %d err %d\n", cn, name,
+			 cli.ws_established, cli.error);
+		return 1;
+	}
+	feed(cx, &tp, "\x88\x02\x03\xe8", 4);
+	if (!ws_frame_at(&tp, &pos, 0x8, 1, "\x03\xe8", 2) ||
+	    pos != tp.tx_len || (!tp.closed && !tp.shutdown)) {
+		lwsl_err("case %d: %s: closed %d\n", cn, name, tp.closed);
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+
+	return tr_end();
+}
+
+/*
+ * 65: the other side of 64: a client that offered client_max_window_bits
+ * takes the server's answer to it, any size if it offered it with no value,
+ * and up to the size it offered if it gave one.  Past that, it fails the
+ * connection (RFC 7692 7.1.2.2).
+ */
+static int
+client_pmd_cmwb_half(struct lws_context *cx, struct lws_vhost *vh_any,
+		     struct lws_vhost *vh_12)
+{
+	if (ws_client_ext_taken(cx, vh_any, 65, "ws-client-pmd-cmwb",
+			"permessage-deflate; client_max_window_bits",
+			"Sec-WebSocket-Extensions: permessage-deflate; "
+			"client_max_window_bits=10\r\n") ||
+	    ws_client_ext_taken(cx, vh_12, 65, "ws-client-pmd-cmwb-limit",
+			"permessage-deflate; client_max_window_bits=12",
+			"Sec-WebSocket-Extensions: permessage-deflate; "
+			"client_max_window_bits=12\r\n") ||
+	    ws_client_ext_refused(cx, vh_12, 65, "ws-client-pmd-cmwb-over",
+			"permessage-deflate; client_max_window_bits=12",
+			"Sec-WebSocket-Extensions: permessage-deflate; "
+			"client_max_window_bits=13\r\n"))
+		return 1;
+	lwsl_user("case 65: a ws client with pmd takes the window limit it "
+		  "offered to, and no other: PASS\n");
+
+	return 0;
+}
 #endif
 #endif
 
@@ -6069,6 +6188,9 @@ main(int argc, const char **argv)
 #endif
 #if !defined(LWS_WITHOUT_EXTENSIONS)
 	struct lws_vhost *vh_pmd;
+#if defined(LWS_WITH_CLIENT)
+	struct lws_vhost *vh_cmwb, *vh_cmwb12;
+#endif
 #endif
 	struct lws_context *cx;
 	const char *p;
@@ -6230,6 +6352,22 @@ main(int argc, const char **argv)
 		goto bail;
 	at(cx, 3450);
 	if (client_pmd_unoffered_half(cx, vh_pmd))
+		goto bail;
+	at(cx, 3460);
+	if (client_pmd_bad_params_half(cx, vh_pmd))
+		goto bail;
+	info.vhost_name = "sansio-pmd-cmwb";
+	info.extensions = extensions_cmwb;
+	vh_cmwb = lws_create_vhost(cx, &info);
+	info.vhost_name = "sansio-pmd-cmwb12";
+	info.extensions = extensions_cmwb12;
+	vh_cmwb12 = lws_create_vhost(cx, &info);
+	if (!vh_cmwb || !vh_cmwb12) {
+		lwsl_err("pmd window vhosts failed\n");
+		goto bail;
+	}
+	at(cx, 3470);
+	if (client_pmd_cmwb_half(cx, vh_cmwb, vh_cmwb12))
 		goto bail;
 #endif
 #endif

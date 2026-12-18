@@ -41,10 +41,16 @@ enum lws_ext_option_parser_states {
 	LEAPS_SEEK_ARG_TERM
 };
 
+/*
+ * peer is nonzero if in is what the peer said in the negotiation, and so
+ * untrusted, 0 if it is the local side's own choice of options.  The
+ * extension is told which with each option (the len of
+ * LWS_EXT_CB_OPTION_SET), and an option it refuses fails the parse.
+ */
 int
-lws_ext_parse_options(const struct lws_extension *ext, struct lws *wsi,
-		      void *ext_user, const struct lws_ext_options *opts,
-		      const char *in, int len)
+lws_ext_parse_options_from(const struct lws_extension *ext, struct lws *wsi,
+			   void *ext_user, const struct lws_ext_options *opts,
+			   const char *in, int len, int peer)
 {
 	enum lws_ext_option_parser_states leap = LEAPS_SEEK_NAME;
 	unsigned int match_map = 0, n, m, w = 0, count_options = 0,
@@ -155,9 +161,10 @@ lws_ext_parse_options(const struct lws_extension *ext, struct lws *wsi,
 				oa.len++;
 
 set_arg:
-			ext->callback(lws_get_context(wsi),
-				ext, wsi, LWS_EXT_CB_OPTION_SET,
-				ext_user, (char *)&oa, 0);
+			if (ext->callback(lws_get_context(wsi),
+					  ext, wsi, LWS_EXT_CB_OPTION_SET,
+					  ext_user, (char *)&oa, (size_t)!!peer))
+				return -1;
 			if (len == 1)
 				break;
 			if (pending_close_quote && *in == '"')
@@ -185,6 +192,13 @@ set_arg:
 	return 0;
 }
 
+int
+lws_ext_parse_options(const struct lws_extension *ext, struct lws *wsi,
+		      void *ext_user, const struct lws_ext_options *opts,
+		      const char *in, int len)
+{
+	return lws_ext_parse_options_from(ext, wsi, ext_user, opts, in, len, 0);
+}
 
 /* 0 = nobody had nonzero return, 1 = somebody had positive return, -1 = fail */
 
