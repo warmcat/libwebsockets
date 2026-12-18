@@ -151,7 +151,8 @@
  * in frames: a GET and a POST with their answers; a second request, made
  * while the connection is kept warm with no stream on it, joining it as the
  * next stream; a redirect to the same place followed on the connection; and
- * ws over h2, an extended CONNECT, its frames in DATA.  Each connection is
+ * ws over h2, an extended CONNECT, its frames in DATA, which is not sent to
+ * a server whose SETTINGS did not allow it.  Each connection is
  * released when it has been kept warm its time with nothing joining it.
  *
  * Then whether the transport would take a write: a connection on the test's
@@ -6325,6 +6326,43 @@ h2_client_ws_half(struct lws_context *cx, struct lws_vhost *vh)
 
 	return tr_end();
 }
+
+/*
+ * 66: as 60, to a server whose SETTINGS do not allow the extended CONNECT:
+ * the client may not send one (RFC 8441 3).  The client acks the SETTINGS
+ * and no request goes: the app is told the connection failed, and the h2
+ * connection, which nothing is wrong with, is kept warm as after any other
+ * stream.
+ */
+static int
+h2_client_ws_unoffered_half(struct lws_context *cx, struct lws_vhost *vh)
+{
+	static struct transport tp;
+
+	tr_begin("h2-client-ws-unoffered", "client", 1);
+	if (!h2_client_up(cx, vh, &tp, "/echo", NULL, "echo", h2_srv_hello,
+			  sizeof(h2_srv_hello) - 1)) {
+		lwsl_err("case 66: failed\n");
+		return 1;
+	}
+	/* all it says to the server's SETTINGS is the ack of them */
+	if (tp.tx_len != 9 || tp.tx[3] != 4 || tp.tx[4] != 1 || !cli.error ||
+	    cli.established || tp.closed) {
+		lwsl_err("case 66: a request went, or no failure: err %d "
+			 "est %d closed %d\n", cli.error, cli.established,
+			 tp.closed);
+		lwsl_hexdump_err(tp.tx, tp.tx_len);
+		return 1;
+	}
+	if (h2_client_idles_out(cx, &tp)) {
+		lwsl_err("case 66: failed\n");
+		return 1;
+	}
+	lwsl_user("case 66: a ws client over h2 sends no extended CONNECT "
+		  "the server did not allow: PASS\n");
+
+	return tr_end();
+}
 #endif
 
 /*
@@ -7312,6 +7350,9 @@ main(int argc, const char **argv)
 		goto bail;
 	at(cx, 670000);
 	if (h2_client_ws_half(cx, vh))
+		goto bail;
+	at(cx, 680000);
+	if (h2_client_ws_unoffered_half(cx, vh))
 		goto bail;
 #endif
 

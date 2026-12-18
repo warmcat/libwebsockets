@@ -1742,6 +1742,28 @@ rops_perform_user_POLLOUT_h2(struct lws *wsi)
 				}
 			}
 
+#if defined(LWS_ROLE_WS)
+			/*
+			 * A ws ask goes as an extended CONNECT, which the
+			 * client may only send to a server whose SETTINGS said
+			 * it takes them (RFC 8441 3); they came before any
+			 * stream could get here.  To any other server it is a
+			 * CONNECT for the authority.  Only this stream fails:
+			 * the connection is as good as before for the others.
+			 */
+			if (w->do_ws && !wsi->h2.h2n->peer_set.s[
+					H2SET_ENABLE_CONNECT_PROTOCOL]) {
+				static const char cce[] =
+					"HS: peer did not enable ws over h2";
+
+				lwsl_wsi_notice(w, "%s", cce);
+				lws_inform_client_conn_fail(w, (void *)cce,
+							    sizeof(cce) - 1);
+				lws_close_free_wsi(w, LWS_CLOSE_STATUS_NOSTATUS,
+						   "h2 ws not enabled");
+				continue;
+			}
+#endif
 			if (lws_h2_client_handshake(w))
 				return -1;
 
