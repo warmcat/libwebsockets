@@ -597,7 +597,7 @@ int main(int argc, char **argv)
 #endif
 	info.gid = gid;
 	info.uid = uid;
-	info.options = opts | LWS_SERVER_OPTION_VALIDATE_UTF8 | LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+	info.options = opts | LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
 #if defined(LWS_ROLE_WS) && !defined(LWS_WITHOUT_EXTENSIONS)
 	info.extensions = exts;
 #endif

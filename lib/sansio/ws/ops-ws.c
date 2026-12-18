@@ -95,6 +95,44 @@ lws_ws_peer_close_answerable(struct lws *wsi)
 	}
 }
 
+/*
+ * Whether what the peer sends as text has to be UTF-8 (RFC 6455 8.1), either
+ * role: it does, unless the context or the vhost opted out.
+ */
+int
+lws_ws_rx_validates_utf8(struct lws *wsi)
+{
+	return !lws_check_opt(wsi->a.context->options,
+			      LWS_SERVER_OPTION_DISABLE_UTF8_VALIDATION) &&
+	       !(wsi->a.vhost &&
+		 lws_check_opt(wsi->a.vhost->options,
+			       LWS_SERVER_OPTION_DISABLE_UTF8_VALIDATION));
+}
+
+/*
+ * The reason after the status in the peer's CLOSE, len bytes at pp in all,
+ * is text too (RFC 6455 5.5.1).  One that is not whole, valid UTF-8 is not
+ * given to the app, nor echoed in our answer: the peer's close becomes
+ * status 1007 alone, as one with a status it may not send becomes 1002.
+ *
+ * Returns the length of the close payload to go on with.
+ */
+size_t
+lws_ws_peer_close_reason_check(struct lws *wsi, uint8_t *pp, size_t len)
+{
+	unsigned char state = 0;
+
+	if (len <= 2 || !lws_ws_rx_validates_utf8(wsi) ||
+	    (!lws_check_utf8(&state, pp + 2, len - 2) && !state))
+		return len;
+
+	lwsl_wsi_info(wsi, "peer's close reason is not utf-8");
+	pp[0] = (LWS_CLOSE_STATUS_INVALID_PAYLOAD >> 8) & 0xff;
+	pp[1] = LWS_CLOSE_STATUS_INVALID_PAYLOAD & 0xff;
+
+	return 2;
+}
+
 int
 lws_ws_answer_peer_close(struct lws *wsi, const uint8_t *pp, size_t len)
 {
@@ -365,9 +403,8 @@ handle_first:
 
 		switch (wsi->ws->opcode) {
 		case LWSWSOPC_TEXT_FRAME:
-			wsi->ws->check_utf8 = !lws_check_opt(
-				wsi->a.context->options,
-				LWS_SERVER_OPTION_DISABLE_UTF8_VALIDATION);
+			wsi->ws->check_utf8 =
+				!!lws_ws_rx_validates_utf8(wsi);
 			/* fallthru */
 		case LWSWSOPC_BINARY_FRAME:
 			if (wsi->ws->opcode == LWSWSOPC_BINARY_FRAME)
@@ -706,14 +743,6 @@ spill:
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
 
 			pp = &wsi->ws->rx_ubuf[LWS_PRE];
-			if (lws_check_opt(wsi->a.context->options,
-					  LWS_SERVER_OPTION_VALIDATE_UTF8) &&
-			    wsi->ws->rx_ubuf_head > 2 &&
-			    lws_check_utf8(&wsi->ws->utf8, pp + 2,
-					   wsi->ws->rx_ubuf_head - 2)) {
-				lwsl_notice("utf8 error\n");
-				return LWS_HPI_RET_PLEASE_CLOSE_ME;
-			}
 
 			/* is this an acknowledgment of our close? */
 			if (lwsi_close(wsi) == LCS_AWAITING_CLOSE_ACK) {
@@ -749,6 +778,9 @@ spill:
 					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
 				}
 			}
+			wsi->ws->rx_ubuf_head = (uint32_t)
+				lws_ws_peer_close_reason_check(wsi, pp,
+						wsi->ws->rx_ubuf_head);
 
 			if (user_callback_handle_rxflow(
 					wsi->a.protocol->callback, wsi,

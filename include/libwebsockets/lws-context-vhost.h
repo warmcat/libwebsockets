@@ -68,7 +68,9 @@
 #define LWS_SERVER_OPTION_PEER_CERT_NOT_REQUIRED		 (1ll << 7)
 	/**< (VH) Accept connections with no valid Cert (eg, selfsigned) */
 #define LWS_SERVER_OPTION_VALIDATE_UTF8				 (1ll << 8)
-	/**< (VH) Check UT-8 correctness */
+	/**< Deprecated, has no effect: what a ws peer sends as text is
+	 * checked to be UTF-8 unless
+	 * LWS_SERVER_OPTION_DISABLE_UTF8_VALIDATION says not to */
 #define LWS_SERVER_OPTION_SSL_ECDH				 ((1ll << 9) | \
 								  (1ll << 12))
 	/**< (VH)  initialize ECDH ciphers */
@@ -221,8 +223,13 @@
          * poll mode.
          */
 #define LWS_SERVER_OPTION_DISABLE_UTF8_VALIDATION                (1ll << 34)
-        /**< (VH) Disable UTF-8 validation of websocket TEXT frames.
-         * By default, TEXT frames are validated.
+        /**< (CTX, VH) Disable UTF-8 validation of what a websocket peer
+         * sends as text: its TEXT messages, and the reason in its CLOSE.
+         * By default, on a server and a client alike, both are validated
+         * (RFC 6455 8.1): invalid UTF-8 in a TEXT message fails the
+         * connection with status 1007, and a CLOSE whose reason is not
+         * valid UTF-8 is given to the app, and answered, as status 1007
+         * with no reason.
          */
 
         /****** add new things just above ---^ ******/

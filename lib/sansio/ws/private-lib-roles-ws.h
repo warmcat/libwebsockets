@@ -232,6 +232,12 @@ lws_ws_peer_close_answerable(struct lws *wsi);
 int
 lws_ws_answer_peer_close(struct lws *wsi, const uint8_t *pp, size_t len);
 
+int
+lws_ws_rx_validates_utf8(struct lws *wsi);
+
+size_t
+lws_ws_peer_close_reason_check(struct lws *wsi, uint8_t *pp, size_t len);
+
 #if defined(LWS_ROLE_H2) || defined(LWS_ROLE_QUIC)
 int
 lws_ws_mux_child_pollout(struct lws *w);

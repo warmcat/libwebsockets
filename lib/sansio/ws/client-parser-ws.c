@@ -110,6 +110,27 @@ _lws_ws_client_rx_payload_passthrough(struct lws *wsi, const uint8_t *buf,
 					(uint8_t *)"bad utf8", 8);
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
 			}
+
+			/*
+			 * The message ends with this, partway through a
+			 * character?  Then the app is not given this last of
+			 * it, as lws_ws_client_rx_sm() does not give it.  Our
+			 * caller took this payload off rx_packet_length
+			 * already; what only the inflater knows the end of
+			 * is left to the caller's check after us.
+			 */
+			if (!wsi->ws->rx_packet_length && wsi->ws->final &&
+			    wsi->ws->utf8
+#if !defined(LWS_WITHOUT_EXTENSIONS)
+			    && (n == PMDR_EMPTY_FINAL || n == PMDR_UNKNOWN ||
+				n == PMDR_NOTHING_WE_SHOULD_DO)
+#endif
+			   ) {
+				lws_close_reason(wsi,
+					LWS_CLOSE_STATUS_INVALID_PAYLOAD,
+					(uint8_t *)"partial utf8", 12);
+				return LWS_HPI_RET_PLEASE_CLOSE_ME;
+			}
 		}
 
 		if (n == PMDR_DID_NOTHING
@@ -334,9 +355,8 @@ lws_ws_client_rx_sm(struct lws *wsi, unsigned char c)
 				wsi->ws->pmd_trailer_application = !!(c & 0x40);
 #endif
 				wsi->ws->continuation_possible = 1;
-				wsi->ws->check_utf8 = lws_check_opt(
-					wsi->a.context->options,
-					LWS_SERVER_OPTION_VALIDATE_UTF8);
+				wsi->ws->check_utf8 =
+					!!lws_ws_rx_validates_utf8(wsi);
 				wsi->ws->utf8 = 0;
 				wsi->ws->first_fragment = 1;
 				break;
@@ -692,12 +712,6 @@ spill:
 				return LWS_HPI_RET_PLEASE_CLOSE_ME;
 
 			pp = &wsi->ws->rx_ubuf[LWS_PRE];
-			if (lws_check_opt(wsi->a.context->options,
-					  LWS_SERVER_OPTION_VALIDATE_UTF8) &&
-			    wsi->ws->rx_ubuf_head > 2 &&
-			    lws_check_utf8(&wsi->ws->utf8, pp + 2,
-					   wsi->ws->rx_ubuf_head - 2))
-				goto utf8_fail;
 
 			/* is this an acknowledgment of our close? */
 			if (lwsi_close(wsi) == LCS_AWAITING_CLOSE_ACK) {
@@ -732,6 +746,9 @@ spill:
 					pp[1] = LWS_CLOSE_STATUS_PROTOCOL_ERR & 0xff;
 				}
 			}
+			wsi->ws->rx_ubuf_head = (uint32_t)
+				lws_ws_peer_close_reason_check(wsi, pp,
+						wsi->ws->rx_ubuf_head);
 			if (user_callback_handle_rxflow(
 					wsi->a.protocol->callback, wsi,
 					LWS_CALLBACK_WS_PEER_INITIATED_CLOSE,
