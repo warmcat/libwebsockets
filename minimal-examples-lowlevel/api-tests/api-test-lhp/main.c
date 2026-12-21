@@ -1273,7 +1273,7 @@ sr_cb(lhp_ctx_t *ctx, char reason)
 		return LWS_SRET_FATAL;
 
 	sr_bodies++;
-	sa = lwsac_total_alloc(html->styleac);
+	sa = (size_t)lwsac_total_alloc(html->styleac);
 	if (!sr_first)
 		sr_first = sa;
 	if (sa > sr_peak)
