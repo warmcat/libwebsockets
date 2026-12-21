@@ -55,6 +55,9 @@ _lws_b64_encode_string(const char *encode, const char *in, int in_len,
 	unsigned char triple[3];
 	int i, done = 0;
 
+	if (in_len < 0 || out_size <= 0)
+		return -1;
+
 	while (in_len) {
 		int len = 0;
 		for (i = 0; i < 3; i++) {
@@ -66,7 +69,7 @@ _lws_b64_encode_string(const char *encode, const char *in, int in_len,
 				triple[i] = 0;
 		}
 
-		if (done + 4 >= out_size)
+		if (out_size - done <= 4)
 			return -1;
 
 		*out++ = encode[triple[0] >> 2];
@@ -79,7 +82,7 @@ _lws_b64_encode_string(const char *encode, const char *in, int in_len,
 		done += 4;
 	}
 
-	if (done + 1 >= out_size)
+	if (out_size - done <= 1)
 		return -1;
 
 	*out++ = '\0';
@@ -183,16 +186,20 @@ lws_b64_decode_stateful(struct lws_b64state *s, const char *in, size_t *in_len,
 		 *
 		 */
 
-		if (s->len >= 2)
-			*out++ = (uint8_t)(s->quad[0] << 2 | s->quad[1] >> 4);
+		{
+			uint8_t *group_out = out;
 
-		if (s->len >= 3 && equals != 2)
-			*out++ = (uint8_t)(s->quad[1] << 4 | s->quad[2] >> 2);
+			if (s->len >= 2)
+				*out++ = (uint8_t)(s->quad[0] << 2 | s->quad[1] >> 4);
 
-		if (s->len >= 4 && equals != 1)
-			*out++ = (uint8_t)(((s->quad[2] << 6) & 0xc0) | s->quad[3]);
+			if (s->len >= 3 && equals != 2)
+				*out++ = (uint8_t)(s->quad[1] << 4 | s->quad[2] >> 2);
 
-		s->done += s->len - 1;
+			if (s->len >= 4 && equals != 1)
+				*out++ = (uint8_t)(((s->quad[2] << 6) & 0xc0) | s->quad[3]);
+
+			s->done += (size_t)(out - group_out);
+		}
 		s->len = 0;
 
 		if (equals) {
@@ -281,6 +288,9 @@ lws_b32_encode_string(const char *in, int in_len, char *out, int out_size)
 	unsigned char buf[5];
 	int i, done = 0;
 
+	if (in_len < 0 || out_size <= 0)
+		return -1;
+
 	while (in_len) {
 		int len = 0;
 		for (i = 0; i < 5; i++) {
@@ -292,7 +302,7 @@ lws_b32_encode_string(const char *in, int in_len, char *out, int out_size)
 				buf[i] = 0;
 		}
 
-		if (done + 8 >= out_size)
+		if (out_size - done <= 8)
 			return -1;
 
 		out[0] = encode_b32[buf[0] >> 3];
@@ -308,7 +318,7 @@ lws_b32_encode_string(const char *in, int in_len, char *out, int out_size)
 		done += 8;
 	}
 
-	if (done + 1 >= out_size)
+	if (out_size - done <= 1)
 		return -1;
 
 	*out++ = '\0';
@@ -338,7 +348,7 @@ static const int8_t decode_b32[256] = {
 int
 lws_b32_decode_string_len(const char *in, int in_len, char *out, int out_size)
 {
-	int done = 0, nb;
+	int done = 0, nb, saw_pad = 0;
 	int buf[8] = {0};
 	char tmp[5];
 	int i;
@@ -360,10 +370,11 @@ lws_b32_decode_string_len(const char *in, int in_len, char *out, int out_size)
 				char c = *in++;
 				in_len--;
 				if (c == '=') {
+					saw_pad = 1;
 					buf[i] = 0;
 				} else {
 					int8_t v = decode_b32[(unsigned char)c];
-					if (v < 0) return -1;
+					if (saw_pad || v < 0) return -1;
 					buf[i] = v;
 					len++;
 				}
@@ -389,7 +400,7 @@ lws_b32_decode_string_len(const char *in, int in_len, char *out, int out_size)
 		else if (len == 8) nb = 5;
 		else return -1; /* invalid base32 chunk */
 
-		if (done + nb > out_size) return -1;
+		if (nb > out_size - done) return -1;
 
 		tmp[0] = (char)((buf[0] << 3) | (buf[1] >> 2));
 		tmp[1] = (char)(((buf[1] & 0x03) << 6) | (buf[2] << 1) | (buf[3] >> 4));
