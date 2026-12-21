@@ -95,6 +95,8 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 int
 lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen)
 {
+	int n = 0;
+
 	if (ctx->mode == LWS_GAESM_GCM && ctx->underway && ctx->u.pbMacContext) {
 		BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO *authInfo =
 			(BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO *)ctx->u.pbMacContext;
@@ -162,7 +164,7 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen)
 	if (ctx->u.hAlg)
 		BCryptCloseAlgorithmProvider(ctx->u.hAlg, 0);
 
-	return 0;
+	return n;
 }
 
 int
