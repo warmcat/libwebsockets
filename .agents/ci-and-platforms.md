@@ -20,6 +20,15 @@ fuzz, quic-interop).  Sai substitutes only `${prep}`, `${cmake}` and
 a platform with no ctest step carries build + ctest inside its `cmake`
 string (the `coverage` config does this).
 
+Every Sai platform that builds the default tree is 64-bit.  The esp32
+ones are the only 32-bit builds, and their build line has h3 / QUIC
+off, so a `uint64_t` to `size_t` narrowing in the QUIC code, or in
+anything else they don't build, is a `-Werror=conversion` failure only
+distro 32-bit builders see (v5.1.0 failed on Debian i386 / armhf this
+way).  Check new
+varint / offset arithmetic against a 32-bit build:
+[build-and-ctest.md](build-and-ctest.md) has a recipe.
+
 Before assuming CI exercised a feature, check that its option is on in a
 config that actually runs ctest.  Many options are on in no ctest config,
 and several are never turned off in any.  `distro_recommended` is the only

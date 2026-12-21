@@ -663,6 +663,23 @@ a log is evidence that something was or was not emitted.
    compile with `clang --target=i386-linux-gnu -fsyntax-only` plus
    `-D__uint128_t="unsigned long long"` (the host asm headers otherwise
    fail on it), and static-assert `sizeof(size_t) == 4`.
+ - **A whole-tree 32-bit build check** needs only Debian's
+   `gcc-arm-linux-gnueabihf` (which brings the armhf libc) and no root:
+   `dpkg-deb -x` the armhf `-dev` and runtime debs of gnutls (and nettle,
+   hogweed, tasn1, p11-kit, idn2, unistring, gmp, ffi), zlib, zstd, libuv
+   and openssl from the Debian pool into a scratch root, then configure
+   with a three-line toolchain file, `LWS_GNUTLS_*`, `LWS_ZLIB_*`,
+   `ZLIB_LIBRARY`, `LWS_LIBUV_*` and `LIBUV_*` pointing into it,
+   `-Wl,-rpath-link,<root>/usr/lib/arm-linux-gnueabihf` in the exe and
+   shared linker flags, and `PKG_CONFIG_LIBDIR` / `PKG_CONFIG_SYSROOT_DIR`
+   set, or pkg-config hands back the host's libraries.  Build with
+   `make -k` to get every error in one pass.  A TLS feature probe that
+   can't link (a missing runtime dep of the TLS lib) just reads "not
+   found" and the build then fails in odd places: check the probes in the
+   cmake output first.  Nothing can be run without qemu-user.  The QUIC
+   code is only compiled with a QUIC TLS backend: with h3 on (the
+   default) cmake forces GnuTLS, so plain OpenSSL needs
+   `-DLWS_WITH_HTTP3=0` and then builds no QUIC.
  - api-test-sshd-userauth compiles the ssh-base plugin sources in
    statically: for a red run, recompile just that test with its plugin
    include path pointed at a HEAD copy of plugins/ssh-base, no library
