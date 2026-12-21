@@ -5388,7 +5388,7 @@ lws_quic_packet_tx(struct lws *wsi, uint8_t *buf, size_t max,
 				_ackfake.type = (qn->ecn_rx_ect0 || qn->ecn_rx_ect1 ||
 						 qn->ecn_rx_ce) ? LWS_QUIC_FT_ACK_ECN
 								: LWS_QUIC_FT_ACK;
-				_ackfake.len = (uint64_t)(p - _ack_start);
+				_ackfake.len = lws_ptr_diff_size_t(p, _ack_start);
 				lws_quic_dbg_1rtt_account(qn, &_ackfake, "ack-emit");
 			}
 		}
