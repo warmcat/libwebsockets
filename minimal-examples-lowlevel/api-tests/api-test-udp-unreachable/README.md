@@ -8,7 +8,8 @@ the error was never consumed: the service thread spun on `poll()` until the
 next send, and the wsi heard nothing.
 
 The test makes two UDP wsi to a loopback port nothing listens on (an ephemeral
-port the kernel just handed out and took back), each sends one datagram, and
+port the test holds with a socket connected to itself, so the kernel can't
+hand it to anybody else meanwhile, and it still refuses their datagrams), each sends one datagram, and
 both must close within 3 seconds:
 
 |wsi|made by|covers|
