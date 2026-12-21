@@ -2168,7 +2168,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 					 * We should ignore the frame! */
 					if (!wsi_child) {
 						/* Skip payload */
-						pos += len;
+						pos += (size_t)len;
 						ack_eliciting = carries = 1;
 						continue;
 					}
@@ -2220,7 +2220,7 @@ lws_quic_parse_frames(struct lws *nwsi, int level, uint8_t *payload, size_t payl
 						lwsl_wsi_info(nwsi, "QUIC RX: STREAM for "
 							      "closed stream %llu",
 							      (unsigned long long)stream_id);
-						pos += len;
+						pos += (size_t)len;
 						ack_eliciting = carries = 1;
 						continue;
 					}
@@ -2491,7 +2491,7 @@ int
 lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t len)
 {
 	struct lws_quic_netconn *qn = wsi->quic.qn;
-	size_t pos = 0, consumed;
+	size_t pos = 0, consumed, plen;
 	uint64_t param_id, param_len, val = 0;
 	uint64_t seen_params[64];
 	size_t num_seen = 0;
@@ -2512,11 +2512,13 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 
 		if (param_len > len - pos)
 			return -1;
+		/* it fits in the buffer, so it fits in a size_t of any width */
+		plen = (size_t)param_len;
 
 		lwsl_wsi_info(wsi, "QUIC TP: ID 0x%llx, len %llu", (unsigned long long)param_id, (unsigned long long)param_len);
 			if (param_id >= 4 && param_id <= 7) {
 				uint64_t v = 0;
-				if (lws_quic_parse_varint(&buf[pos], param_len, &v) == param_len)
+				if (lws_quic_parse_varint(&buf[pos], plen, &v) == plen)
 					lwsl_wsi_info(wsi, "QUIC TP FLOW CONTROL param 0x%llx = %llu", (unsigned long long)param_id, (unsigned long long)v);
 			}
 
@@ -2593,13 +2595,13 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			seen_odcid = 1;
 			break;
 		case 0x01: /* max_idle_timeout (milliseconds, 0 for none) */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) != param_len)
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) != plen)
 				return -1;
 			/* RFC 9000 10.1: the shorter of both sides' applies */
 			qn->peer_max_idle_timeout_ms = val;
 			break;
 		case 0x03: /* max_udp_payload_size */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				if (val < 1200) {
 					lwsl_wsi_err(wsi, "QUIC TP error: max_udp_payload_size %llu < 1200", (unsigned long long)val);
 					return -1;
@@ -2610,7 +2612,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x04: /* initial_max_data */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				struct lws *nwsi = qn->nwsi ? qn->nwsi : wsi;
 
 				qn->peer_initial_max_data = val;
@@ -2626,22 +2628,22 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x05: /* initial_max_stream_data_bidi_local */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				qn->peer_initial_max_stream_data_bidi_local = val; 
 			} else return -1;
 			break;
 		case 0x06: /* initial_max_stream_data_bidi_remote */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				qn->peer_initial_max_stream_data_bidi_remote = val;
 			} else return -1;
 			break;
 		case 0x07: /* initial_max_stream_data_uni */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				qn->peer_initial_max_stream_data_uni = val;
 			} else return -1;
 			break;
 		case 0x08: /* initial_max_streams_bidi */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				/*
 				 * Q-9: RFC 9000 §18.2 caps initial_max_streams at
 				 * 2^60.  Without this, a malicious peer advertises
@@ -2662,7 +2664,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x09: /* initial_max_streams_uni */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				if (val > (1ULL << 60)) {
 					lwsl_wsi_err(wsi, "QUIC TP error: "
 						     "initial_max_streams_uni %llu > 2^60",
@@ -2673,7 +2675,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x0a: /* ack_delay_exponent */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				if (val > 20) {
 					lwsl_wsi_err(wsi, "QUIC TP error: ack_delay_exponent %llu > 20", (unsigned long long)val);
 					return -1;
@@ -2682,12 +2684,12 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x20: /* max_datagram_frame_size */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				qn->peer_max_datagram_frame_size = val;
 			} else return -1;
 			break;
 		case 0x0b: /* max_ack_delay (milliseconds, RFC 9000 §18.2) */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				if (val >= 16384) { /* 2^14 */
 					lwsl_wsi_err(wsi, "QUIC TP error: max_ack_delay %llu >= 16384", (unsigned long long)val);
 					return -1;
@@ -2701,7 +2703,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			} else return -1;
 			break;
 		case 0x0e: /* active_connection_id_limit */
-			if (lws_quic_parse_varint(&buf[pos], param_len, &val) == param_len) {
+			if (lws_quic_parse_varint(&buf[pos], plen, &val) == plen) {
 				if (val < 2) {
 					lwsl_wsi_err(wsi, "QUIC TP error: active_connection_id_limit %llu < 2", (unsigned long long)val);
 					return -1;
@@ -2833,7 +2835,7 @@ lws_quic_parse_transport_parameters(struct lws *wsi, const uint8_t *buf, size_t 
 			break;
 		}
 
-		pos += param_len;
+		pos += plen;
 	}
 
 	if (pos != len) {

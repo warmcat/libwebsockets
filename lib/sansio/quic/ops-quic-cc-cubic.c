@@ -199,7 +199,9 @@ cubic_on_ack(struct lws *nwsi, size_t bytes_acked, lws_usec_t rtt)
 		/* beta = 0.7, so (3 * 0.3 / 1.7) approx 9/17 */
 		uint64_t srtt_sec = (uint64_t)(qn->smoothed_rtt / 1000000);
 		if (srtt_sec == 0) srtt_sec = 1;
-		st->w_est = ((st->w_max / mtu) * 7) / 10 + ((uint64_t)(9 * t) / (17 * srtt_sec));
+		/* t is at most 2^20, so the Reno term fits a 32-bit size_t */
+		st->w_est = ((st->w_max / mtu) * 7) / 10 +
+			    (size_t)((uint64_t)(9 * t) / (17 * srtt_sec));
 
 		if (target_mss < st->w_est)
 			target_mss = st->w_est;
@@ -207,9 +209,12 @@ cubic_on_ack(struct lws *nwsi, size_t bytes_acked, lws_usec_t rtt)
 		uint64_t target_bytes = target_mss * mtu;
 		if (target_bytes > st->cwnd) {
 			/* Standard CUBIC cwnd increment per ACK */
-			size_t cwnd_inc = (mtu * (target_bytes - st->cwnd)) / (st->cwnd ? st->cwnd : 1);
+			uint64_t cwnd_inc = (mtu * (target_bytes - st->cwnd)) / (st->cwnd ? st->cwnd : 1);
 			if (cwnd_inc == 0) cwnd_inc = 1; /* ensure forward progress */
-			st->cwnd += cwnd_inc;
+			/* size_t may be 32-bit: saturate, don't wrap */
+			if (cwnd_inc > SIZE_MAX - st->cwnd)
+				cwnd_inc = SIZE_MAX - st->cwnd;
+			st->cwnd += (size_t)cwnd_inc;
 		}
 	}
 }
