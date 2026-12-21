@@ -1080,7 +1080,7 @@ test_qif_file(const char *filepath)
 	uint32_t len;
 	unsigned char buf[65536];
 	struct lws_qpack_stream_state *states = NULL;
-	uint64_t states_len = 0;
+	size_t states_len = 0;
 	struct lws_qpack_context qctx;
 	
 	fd = open(filepath, O_RDONLY);
@@ -1178,14 +1178,15 @@ test_qif_file(const char *filepath)
 				break;
 			}
 			if (stream_id >= states_len) {
-				uint64_t new_len = stream_id + 64;
-				struct lws_qpack_stream_state *ns = realloc(states, (size_t)(new_len * sizeof(*states)));
+				/* stream_id is at most 100000 here */
+				size_t new_len = (size_t)stream_id + 64;
+				struct lws_qpack_stream_state *ns = realloc(states, new_len * sizeof(*states));
 				if (!ns) {
 					lwsl_err("OOM\n");
 					fails++;
 					break;
 				}
-				memset(ns + states_len, 0, (size_t)((new_len - states_len) * sizeof(*states)));
+				memset(ns + states_len, 0, (new_len - states_len) * sizeof(*states));
 				states = ns;
 				states_len = new_len;
 			}
