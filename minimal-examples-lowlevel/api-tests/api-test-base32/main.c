@@ -53,6 +53,36 @@ int main(int argc, const char **argv)
 		}
 	}
 
+	/* Negative in_len / non-positive out_size must be rejected */
+	if (lws_b32_encode_string("abc", -1, enc, sizeof(enc)) != -1 ||
+	    lws_b32_encode_string("abc", 3, enc, 0) != -1 ||
+	    lws_b32_encode_string("abc", 3, enc, -1) != -1 ||
+	    lws_b64_encode_string("abc", -1, enc, sizeof(enc)) != -1 ||
+	    lws_b64_encode_string("abc", 3, enc, 0) != -1 ||
+	    lws_b64_encode_string("abc", 3, enc, -1) != -1) {
+		lwsl_err("%s: negative/zero encode bounds test failed\n", __func__);
+		fails++;
+	}
+
+	/* Mid-stream and leading '=' padding must be rejected */
+	if (lws_b32_decode_string_len("==GE====", 8, dec, sizeof(dec)) != -1 ||
+	    lws_b32_decode_string_len("GE======GE======", 16, dec, sizeof(dec)) != -1) {
+		lwsl_err("%s: misplaced base32 padding test failed\n", __func__);
+		fails++;
+	}
+
+	/* Padding-only base64 input must not underflow state.done */
+	{
+		struct lws_b64state st;
+		size_t il = 4, ol = sizeof(dec);
+		lws_b64_decode_state_init(&st);
+		if (lws_b64_decode_stateful(&st, "====", &il, (uint8_t *)dec, &ol, 1) < 0 ||
+		    st.done != 0 || ol != 0) {
+			lwsl_err("%s: base64 padding-only done underflow test failed\n", __func__);
+			fails++;
+		}
+	}
+
 	if (fails) {
 		lwsl_err("Failed %d base32 tests\n", fails);
 		return 1;
