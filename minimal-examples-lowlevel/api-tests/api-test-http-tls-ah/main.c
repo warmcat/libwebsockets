@@ -16,7 +16,9 @@
  *
  * The server's pool has room for exactly what one https request needs, its
  * own and that of the lws client in the same process.  On h2, the server's
- * own is its stream's: a network connection alpn made h2 takes none.  Then:
+ * own is its stream's: a network connection alpn made h2 takes none.  The
+ * context has no captive portal check, whose client would take one too for
+ * as long as its connection takes.  Then:
  *
  *  - a raw connection connects to the tls server and sends nothing
  *
@@ -274,6 +276,12 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		/* now we wait for the server to close the silent connection */
 		break;
 
+	case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
+		/* eg, the server had no ah for it and refused the stream */
+		if (!st.answered)
+			finish(0, "the GET was closed before it was answered");
+		break;
+
 	default:
 		break;
 	}
@@ -366,7 +374,8 @@ int main(int argc, const char **argv)
 		  h2 ? "h2" : "h1");
 
 	info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS |
-		       LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+		       LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
+		       LWS_SERVER_OPTION_CPD_BYPASS;
 	info.timeout_secs = TAH_TIMEOUT_S;
 	info.timeout_secs_ah_idle = TAH_AH_IDLE_S;
 	info.max_http_header_pool = TAH_POOL;
