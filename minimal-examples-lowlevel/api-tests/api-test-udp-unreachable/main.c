@@ -36,7 +36,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 
-static int result = 1, interrupted, closed;
+static int result = 1, interrupted, closed, fd_hold = -1;
 
 /* the client-machinery wsi and the adopted-fd wsi */
 #define UDPU_WSI_COUNT		2
@@ -112,32 +112,36 @@ static const struct lws_protocols protocols[] = {
 };
 
 /*
- * A loopback UDP port nothing listens on: bind an ephemeral one to learn a
- * number the kernel just handed out, and give it back
+ * A loopback UDP port nothing listens on, that stays that way for the test:
+ * bind an ephemeral one, and keep the socket, connected to itself.  It only
+ * takes datagrams from its own port, so one from anybody else still draws the
+ * ICMP port unreachable, and the kernel can't hand the port out again while
+ * we use it.  Given back instead, it could become the source port of one of
+ * our own sockets, which then receives its own datagram and hears no error,
+ * or go to another test running alongside.
  */
 static int
 unused_udp_port(void)
 {
 	struct sockaddr_in sin;
 	socklen_t sl = sizeof(sin);
-	int fd, port;
 
-	fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
+	fd_hold = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd_hold < 0)
 		return -1;
 
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
 	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) ||
-	    getsockname(fd, (struct sockaddr *)&sin, &sl)) {
-		close(fd);
+	if (bind(fd_hold, (struct sockaddr *)&sin, sizeof(sin)) ||
+	    getsockname(fd_hold, (struct sockaddr *)&sin, &sl) ||
+	    connect(fd_hold, (struct sockaddr *)&sin, sl)) {
+		close(fd_hold);
+		fd_hold = -1;
 		return -1;
 	}
-	port = ntohs(sin.sin_port);
-	close(fd);
 
-	return port;
+	return ntohs(sin.sin_port);
 }
 
 /*
@@ -192,6 +196,7 @@ main(int argc, const char **argv)
 	cx = lws_create_context(&info);
 	if (!cx) {
 		lwsl_err("lws init failed\n");
+		close(fd_hold);
 		return 1;
 	}
 
@@ -228,6 +233,7 @@ main(int argc, const char **argv)
 bail:
 	lws_sul_cancel(&sul_deadline);
 	lws_context_destroy(cx);
+	close(fd_hold);
 
 	lwsl_user("Completed: %s\n", result ? "FAIL" : "PASS");
 
