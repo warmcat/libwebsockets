@@ -95,6 +95,34 @@ ext_find_fd(lws_sockfd_type fd)
 
 	return NULL;
 }
+
+static int
+ext_add_fd(lws_sockfd_type fd, int events)
+{
+	struct lws_pollfd *pfd = ext_find_fd(fd);
+
+	if (pfd)
+		lwsl_notice("%s: ADD fd %d already in ext table\n", __func__,
+			    (int)fd);
+	else {
+		pfd = ext_find_fd(LWS_SOCK_INVALID);
+		if (!pfd)
+			return -1;
+	}
+
+	pfd->fd = fd;
+	pfd->events = (short)events;
+	pfd->revents = 0;
+
+	/*
+	 * high water mark... it only goes up: an fd that reuses a slot
+	 * lower than others in use must not stop those being polled
+	 */
+	if ((int)((pfd - pollfds) + 1) > count_pollfds)
+		count_pollfds = (int)((pfd - pollfds) + 1);
+
+	return 0;
+}
 #endif
 
 static int
@@ -114,20 +142,8 @@ lws_callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	case LWS_CALLBACK_ADD_POLL_FD:
 		pa = (struct lws_pollargs *)in;
 		lwsl_debug("%s: ADD fd %d, ev %d\n", __func__, pa->fd, pa->events);
-		pfd = ext_find_fd(pa->fd);
-		if (pfd) {
-			lwsl_notice("%s: ADD fd %d already in ext table\n",
-					__func__, pa->fd);
-		} else {
-			pfd = ext_find_fd(LWS_SOCK_INVALID);
-			if (!pfd)
-				return -1;
-		}
-		pfd->fd = pa->fd;
-		pfd->events = (short)pa->events;
-		pfd->revents = 0;
-		/* high water mark... */
-		count_pollfds = (int)((pfd - pollfds) + 1);
+		if (ext_add_fd(pa->fd, pa->events))
+			return -1;
 		break;
 	case LWS_CALLBACK_DEL_POLL_FD:
 		pa = (struct lws_pollargs *)in;
@@ -642,6 +658,21 @@ int main(int argc, char **argv)
 		lwsl_err("libwebsocket init failed\n");
 		return -1;
 	}
+
+#if defined(LWS_WITH_EXTERNAL_POLL)
+	/*
+	 * What other threads hand the service thread, eg, a file read the
+	 * async queue's worker finished, arrives by lws_cancel_service()
+	 * making this fd readable.  It belongs to no vhost, so no
+	 * LWS_CALLBACK_ADD_POLL_FD announces it: we have to poll it
+	 * ourselves, or that work waits for some unrelated event to wake us.
+	 */
+	if (lws_service_wake_fd(context, 0) != LWS_SOCK_INVALID &&
+	    ext_add_fd(lws_service_wake_fd(context, 0), LWS_POLLIN)) {
+		lwsl_err("no room for the wake fd\n");
+		return -1;
+	}
+#endif
 
 	info.pvo = &pvo;
 

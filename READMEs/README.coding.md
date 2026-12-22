@@ -404,6 +404,15 @@ and allow interface code to manage socket descriptors in other poll loops.
 You can pass all pollfds that need service to `lws_service_fd()`, even
 if the socket or file does not belong to **libwebsockets** it is safe.
 
+One fd is not announced by those callbacks, since it belongs to no vhost: the
+one `lws_cancel_service()` makes readable to wake the service thread.  Work
+other threads hand to the service thread arrives that way, eg, a file read
+finished by a worker (`LWS_WITH_ASYNC_QUEUE`), smd messages and
+`lws_wsi_handoff()`.  Get it from `lws_service_wake_fd(context, tsi)` after
+creating the context, poll it for `LWS_POLLIN` along with the others, and pass
+it to `lws_service_fd()` like them.  Without it, that work waits until some
+unrelated event or timer ends your poll wait.
+
 If **libwebsocket** handled it, it zeros the pollfd `revents` field before returning.
 So you can let **libwebsockets** try and if `pollfd->revents` is nonzero on return,
 you know it needs handling by your code.
