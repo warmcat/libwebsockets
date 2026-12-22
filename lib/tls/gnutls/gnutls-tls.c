@@ -463,14 +463,19 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 		}
 	} else if (!lws_check_opt(vh->options,
 				  LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS)) {
+#if defined(LWS_SSL_CLIENT_DEFER_OS_CA_CERTS)
 		/*
 		 * Parsing the OS trust store costs megabytes of heap (over
 		 * 6MB for Debian's ~150 CAs), and every tls vhost gets a
 		 * client ctx whether it will ever connect out or not.  So it
 		 * is loaded into the creds by the first client session that
-		 * is going to verify with them.
+		 * is going to verify with them, which waits for it instead.
 		 */
 		vh->tls.ssl_client_ctx->system_trust_pending = 1;
+#else
+		gnutls_certificate_set_x509_system_trust(
+					vh->tls.ssl_client_ctx->creds);
+#endif
 	} else
 		lwsl_notice("%s: vh %s: OS CA certs disabled\n", __func__,
 			    vh->name);
@@ -927,6 +932,7 @@ lws_ssl_client_bio_create(struct lws *wsi)
 
 	wsi->io->tls.ssl = (lws_tls_conn *)session;
 
+#if defined(LWS_SSL_CLIENT_DEFER_OS_CA_CERTS)
 	if (wsi->a.vhost->tls.ssl_client_ctx->system_trust_pending) {
 		int n;
 
@@ -939,6 +945,7 @@ lws_ssl_client_bio_create(struct lws *wsi)
 					"unable to load OS trust store: %s",
 					gnutls_strerror(n));
 	}
+#endif
 
 	gnutls_priority_set(session, wsi->a.vhost->tls.ssl_client_ctx->priority);
 	gnutls_credentials_set(session, GNUTLS_CRD_CERTIFICATE, wsi->a.vhost->tls.ssl_client_ctx->creds);
