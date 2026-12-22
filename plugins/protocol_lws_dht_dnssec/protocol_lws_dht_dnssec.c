@@ -6224,6 +6224,148 @@ dht_dnssec_sponge_sweep_cb(lws_sorted_usec_list_t *sul)
 				LWS_US_PER_SEC : LWS_DHT_DNSSEC_SPONGE_SWEEP_US);
 }
 
+/*
+ * Let go of everything a vhd holds or that points at it.  As well as at
+ * PROTOCOL_DESTROY, this is needed when PROTOCOL_INIT fails partway: lws then
+ * frees the vh priv without a PROTOCOL_DESTROY, and a sul left scheduled in
+ * it, or the global left pointing at it, is used after that.
+ */
+
+static void
+dht_dnssec_vhd_destroy(struct vhd_dht_dnssec *vhd)
+{
+	lws_sul_cancel(&vhd->sul_stats);
+	lws_sul_cancel(&vhd->sul_speed);
+	lws_sul_cancel(&vhd->sul_bulk);
+	lws_sul_cancel(&vhd->sul_bootstrap);
+	lws_sul_cancel(&vhd->sul_timeout);
+	lws_sul_cancel(&vhd->sul_upload);
+	lws_sul_cancel(&vhd->sul_upload_tx);
+	lws_sul_cancel(&vhd->sul_upload_retry);
+	lws_sul_cancel(&vhd->sul_resubscribe);
+	lws_sul_cancel(&vhd->sul_dump);
+	lws_sul_cancel(&vhd->sul_sponge);
+	lws_sul_cancel(&vhd->sul_notify_rotate);
+	lws_sul_cancel(&vhd->sul_notify_deferred);
+	lws_dll2_foreach_safe(&vhd->notify_deferred, NULL,
+			      dht_dnssec_notify_deferred_free);
+	/* a bootstrap seed resolution in flight would call back into freed vhd */
+	lws_async_dns_cancel_by_opaque(vhd->context, vhd);
+
+	/*
+	 * The per-request / per-peer objects below live in the heap
+	 * but their suls and dll2 owners live inside the vhd, which
+	 * goes away with the vhost: anything left scheduled here
+	 * fires into freed storage afterwards.  Their lifetimes are
+	 * up to an hour (strikes, ratelimiters), so this is not
+	 * theoretical.
+	 */
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->fetch_reqs)) {
+		struct lws_dht_dnssec_fetch_req *req =
+			lws_container_of(d, struct lws_dht_dnssec_fetch_req, list);
+		lws_sul_cancel(&req->sul_timeout);
+		lws_dll2_remove(d);
+		/* only its completion knows how to release opaque */
+		if (req->cb)
+			req->cb(req->opaque, req->domain,
+				LWS_DHT_DNSSEC_FETCH_ABORTED);
+		free(req);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	/* their opaques are their callers', who hear no more */
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&serial_queries)) {
+		struct dht_dnssec_serial_query *q = lws_container_of(d,
+				struct dht_dnssec_serial_query, list);
+
+		if (q->vhd == vhd)
+			dht_dnssec_serial_query_free(q);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->notify_strikes)) {
+		struct notify_strike *ns =
+			lws_container_of(d, struct notify_strike, list);
+		lws_sul_cancel(&ns->sul_expire);
+		lws_dll2_remove(d);
+		free(ns);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->notify_ratelimiters)) {
+		struct notify_ratelimit *nrl =
+			lws_container_of(d, struct notify_ratelimit, list);
+		lws_sul_cancel(&nrl->sul_decay);
+		lws_dll2_remove(d);
+		free(nrl);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->subscribed_domains)) {
+		struct lws_dht_dnssec_subscribed_domain *sub =
+			lws_container_of(d, struct lws_dht_dnssec_subscribed_domain, list);
+		lws_sul_cancel(&sub->sul_refetch);
+		lws_dll2_remove(d);
+		free(sub);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->upload_queue)) {
+		struct dht_upload_job *job =
+			lws_container_of(d, struct dht_upload_job, list);
+		lws_dll2_remove(d);
+		dht_dnssec_upload_job_free(job);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	if (vhd->upload_job) {
+		/* it owns what these point to */
+		vhd->cli_put_file = NULL;
+		vhd->cli_domain = NULL;
+		dht_dnssec_upload_job_free(vhd->upload_job);
+		vhd->upload_job = NULL;
+	}
+
+	lws_jwk_destroy(&vhd->jwk);
+	if (vhd->myid)
+		lws_dht_hash_destroy(&vhd->myid);
+
+	lws_dll2_foreach_safe(&vhd->owner_domains, NULL, lws_dht_dnssec_domain_destroy);
+
+	lws_start_foreach_dll_safe(struct lws_dll2*, d, d1, lws_dll2_get_head(&vhd->fragments)) {
+		struct dht_fragment* frag = lws_container_of(d, struct dht_fragment, list);
+		if (frag->hash_init_done)
+			lws_genhash_destroy(&frag->ctx, NULL);
+		if (frag->fd >= 0)
+			close(frag->fd);
+		dht_dnssec_fragment_free(frag);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	/* vhd->dht is already torn down by lws_vhost_destroy2() */
+	vhd->dht = NULL;
+	if (vhd->bulk_fd >= 0) {
+		close(vhd->bulk_fd);
+		vhd->bulk_fd = -1;
+	}
+
+	if (vhd->cli_put_file) {
+		free((void *)vhd->cli_put_file);
+		vhd->cli_put_file = NULL;
+	}
+	if (vhd->cli_domain) {
+		free((void *)vhd->cli_domain);
+		vhd->cli_domain = NULL;
+	}
+
+	/*
+	 * The vh priv storage goes with the vhost: leaving the global
+	 * pointing at it means get_dnssec_vhd() and the DHT blacklist
+	 * callback keep using freed memory.
+	 */
+	if (global_dnssec_vhd == vhd)
+		global_dnssec_vhd = NULL;
+}
+
 static int
 callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 	void* user, void* in, size_t len)
@@ -6445,7 +6587,7 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 
 		if (dht_dnssec_jwk_load_or_gen(vhd)) {
 			lwsl_err("dht_dnssec_jwk_load_or_gen failed\n");
-			return -1;
+			goto bail_init;
 		}
 
 		{
@@ -6454,32 +6596,36 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 
 			if (lws_genhash_init(&hash_ctx, LWS_GENHASH_TYPE_SHA1)) {
 				lwsl_err("lws_genhash_init failed\n");
-				return -1;
+				goto bail_init;
 			}
 			if (vhd->jwk.kty == LWS_GENCRYPTO_KTY_EC) {
 				if (!vhd->jwk.e[LWS_GENCRYPTO_EC_KEYEL_X].buf) {
 					lwsl_err("EC X buf missing\n");
-					return -1;
+					lws_genhash_destroy(&hash_ctx, NULL);
+					goto bail_init;
 				}
 				if (lws_genhash_update(&hash_ctx, vhd->jwk.e[LWS_GENCRYPTO_EC_KEYEL_X].buf,
 						   vhd->jwk.e[LWS_GENCRYPTO_EC_KEYEL_X].len)) {
 					lwsl_err("lws_genhash_update (EC) failed\n");
-					return -1;
+					lws_genhash_destroy(&hash_ctx, NULL);
+					goto bail_init;
 				}
 			} else {
 				if (!vhd->jwk.e[LWS_GENCRYPTO_RSA_KEYEL_N].buf) {
 					lwsl_err("RSA N buf missing\n");
-					return -1;
+					lws_genhash_destroy(&hash_ctx, NULL);
+					goto bail_init;
 				}
 				if (lws_genhash_update(&hash_ctx, vhd->jwk.e[LWS_GENCRYPTO_RSA_KEYEL_N].buf,
 						   vhd->jwk.e[LWS_GENCRYPTO_RSA_KEYEL_N].len)) {
 					lwsl_err("lws_genhash_update (RSA) failed\n");
-					return -1;
+					lws_genhash_destroy(&hash_ctx, NULL);
+					goto bail_init;
 				}
 			}
 			if (lws_genhash_destroy(&hash_ctx, digest)) {
 				lwsl_err("lws_genhash_destroy failed\n");
-				return -1;
+				goto bail_init;
 			}
 			vhd->myid = lws_dht_hash_create(LWS_DHT_HASH_TYPE_SHA1, 20, digest);
 		}
@@ -6512,7 +6658,7 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 			vhd->dht = lws_dht_create(&vdi);
 		if (!vhd->dht) {
 			lwsl_vhost_err(vhd->vhost, "%s: failed to create DHT", __func__);
-			return -1;
+			goto bail_init;
 		}
 
 		lws_sul_schedule(vhd->context, 0, &vhd->sul_resubscribe,
@@ -6581,136 +6727,7 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 		if (!vhd)
 			break;
 
-		lws_sul_cancel(&vhd->sul_stats);
-		lws_sul_cancel(&vhd->sul_speed);
-		lws_sul_cancel(&vhd->sul_bulk);
-		lws_sul_cancel(&vhd->sul_bootstrap);
-		lws_sul_cancel(&vhd->sul_timeout);
-		lws_sul_cancel(&vhd->sul_upload);
-		lws_sul_cancel(&vhd->sul_upload_tx);
-		lws_sul_cancel(&vhd->sul_upload_retry);
-		lws_sul_cancel(&vhd->sul_resubscribe);
-		lws_sul_cancel(&vhd->sul_dump);
-		lws_sul_cancel(&vhd->sul_sponge);
-		lws_sul_cancel(&vhd->sul_notify_rotate);
-		lws_sul_cancel(&vhd->sul_notify_deferred);
-		lws_dll2_foreach_safe(&vhd->notify_deferred, NULL,
-				      dht_dnssec_notify_deferred_free);
-		/* a bootstrap seed resolution in flight would call back into freed vhd */
-		lws_async_dns_cancel_by_opaque(vhd->context, vhd);
-
-		/*
-		 * The per-request / per-peer objects below live in the heap
-		 * but their suls and dll2 owners live inside the vhd, which
-		 * goes away with the vhost: anything left scheduled here
-		 * fires into freed storage afterwards.  Their lifetimes are
-		 * up to an hour (strikes, ratelimiters), so this is not
-		 * theoretical.
-		 */
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->fetch_reqs)) {
-			struct lws_dht_dnssec_fetch_req *req =
-				lws_container_of(d, struct lws_dht_dnssec_fetch_req, list);
-			lws_sul_cancel(&req->sul_timeout);
-			lws_dll2_remove(d);
-			/* only its completion knows how to release opaque */
-			if (req->cb)
-				req->cb(req->opaque, req->domain,
-					LWS_DHT_DNSSEC_FETCH_ABORTED);
-			free(req);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		/* their opaques are their callers', who hear no more */
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&serial_queries)) {
-			struct dht_dnssec_serial_query *q = lws_container_of(d,
-					struct dht_dnssec_serial_query, list);
-
-			if (q->vhd == vhd)
-				dht_dnssec_serial_query_free(q);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->notify_strikes)) {
-			struct notify_strike *ns =
-				lws_container_of(d, struct notify_strike, list);
-			lws_sul_cancel(&ns->sul_expire);
-			lws_dll2_remove(d);
-			free(ns);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->notify_ratelimiters)) {
-			struct notify_ratelimit *nrl =
-				lws_container_of(d, struct notify_ratelimit, list);
-			lws_sul_cancel(&nrl->sul_decay);
-			lws_dll2_remove(d);
-			free(nrl);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->subscribed_domains)) {
-			struct lws_dht_dnssec_subscribed_domain *sub =
-				lws_container_of(d, struct lws_dht_dnssec_subscribed_domain, list);
-			lws_sul_cancel(&sub->sul_refetch);
-			lws_dll2_remove(d);
-			free(sub);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
-					   lws_dll2_get_head(&vhd->upload_queue)) {
-			struct dht_upload_job *job =
-				lws_container_of(d, struct dht_upload_job, list);
-			lws_dll2_remove(d);
-			dht_dnssec_upload_job_free(job);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		if (vhd->upload_job) {
-			/* it owns what these point to */
-			vhd->cli_put_file = NULL;
-			vhd->cli_domain = NULL;
-			dht_dnssec_upload_job_free(vhd->upload_job);
-			vhd->upload_job = NULL;
-		}
-
-		lws_jwk_destroy(&vhd->jwk);
-		if (vhd->myid)
-			lws_dht_hash_destroy(&vhd->myid);
-
-		lws_dll2_foreach_safe(&vhd->owner_domains, NULL, lws_dht_dnssec_domain_destroy);
-
-		lws_start_foreach_dll_safe(struct lws_dll2*, d, d1, lws_dll2_get_head(&vhd->fragments)) {
-			struct dht_fragment* frag = lws_container_of(d, struct dht_fragment, list);
-			if (frag->hash_init_done)
-				lws_genhash_destroy(&frag->ctx, NULL);
-			if (frag->fd >= 0)
-				close(frag->fd);
-			dht_dnssec_fragment_free(frag);
-		} lws_end_foreach_dll_safe(d, d1);
-
-		/* vhd->dht is already torn down by lws_vhost_destroy2() */
-		vhd->dht = NULL;
-		if (vhd->bulk_fd >= 0) {
-			close(vhd->bulk_fd);
-			vhd->bulk_fd = -1;
-		}
-
-		if (vhd->cli_put_file) {
-			free((void *)vhd->cli_put_file);
-			vhd->cli_put_file = NULL;
-		}
-		if (vhd->cli_domain) {
-			free((void *)vhd->cli_domain);
-			vhd->cli_domain = NULL;
-		}
-
-		/*
-		 * The vh priv storage goes with the vhost: leaving the global
-		 * pointing at it means get_dnssec_vhd() and the DHT blacklist
-		 * callback keep using freed memory.
-		 */
-		if (global_dnssec_vhd == vhd)
-			global_dnssec_vhd = NULL;
+		dht_dnssec_vhd_destroy(vhd);
 		break;
 
 	default:
@@ -6718,6 +6735,12 @@ callback_dht_dnssec(struct lws* wsi, enum lws_callback_reasons reason,
 	}
 
 	return 0;
+
+bail_init:
+	/* lws frees the vh priv of a protocol whose init failed */
+	dht_dnssec_vhd_destroy(vhd);
+
+	return -1;
 }
 
 static int name_to_wire(const char *name, uint8_t *wire);
