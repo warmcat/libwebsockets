@@ -83,7 +83,11 @@
 #include <time.h>
 #endif
 
-#define HOG_MIB		48
+/*
+ * Big enough to stand out from what a process is anyway, small enough that
+ * TREE_HOGS of them at once fit on a builder with 100MiB to spare
+ */
+#define HOG_MIB		16
 #define HOG_CPU_US	(250 * LWS_US_PER_MS)
 #define HOG_HOLD_MS	2000
 #define TREE_HOGS	3
