@@ -160,6 +160,12 @@ copying it there as `regress-*`.
    the handshake's secret and a key-update count for that reason.  A WT
    CONNECT needs `wt-available-protocols` naming a protocol whose pvo says
    "webtransport", unless the vhost's default protocol does.
+ - libFuzzer times units by the clock: a process stopped for 12s wrote a
+   `slow-unit-*` for an input that replays in 46ms.  `run.sh` replays each
+   one by itself and keeps only those slow again.  A target whose executed
+   units equal its corpus size, with no new units, spent its whole time
+   replaying the corpus: the slow unit came from the shared pool, not from
+   mutation.
  - A crash seed must not go in `seeds/` until it's fixed: the
    `fuzz-*-smoke` ctests run every seed.
  - Each target added to `run.sh` thins the others' share of a timed
