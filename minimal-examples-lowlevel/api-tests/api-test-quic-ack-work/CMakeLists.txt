@@ -59,6 +59,16 @@ if (requirements)
 	set_tests_properties(api-test-quic-ack-work-first-sample
 			     PROPERTIES TIMEOUT 60)
 
+	lws_get_free_port(PORT_QAW_STREAK)
+	add_test(NAME api-test-quic-ack-work-finished-streak
+		 COMMAND lws-api-test-quic-ack-work -p ${PORT_QAW_STREAK}
+			 --cert ${QAW_CERTS}/localhost-100y.cert
+			 --key ${QAW_CERTS}/localhost-100y.key
+			 --finished-streak)
+	# the streak's length is the builder's PTO's, see QAW_FINISHED_STREAK
+	set_tests_properties(api-test-quic-ack-work-finished-streak
+			     PROPERTIES TIMEOUT 150)
+
 	if (websockets_shared)
 		target_link_libraries(${SAMP} websockets_shared ${LIBWEBSOCKETS_DEP_LIBS})
 		add_dependencies(${SAMP} websockets_shared)

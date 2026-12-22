@@ -56,6 +56,18 @@ lost all of those ACKs.  The same must hold of the client: RFC 9002 5.3 takes
 the first sample whole, with no min_rtt yet to guard it, and that used to make
 the hold path RTT.
 
+With `--finished-streak`, the only fault besides `wsi/quic_stats` is
+`wsi/quic_corrupt_finished`, the first nine times, and the transfer must
+complete.  The client's handshake is done once it has sent its Finished, but
+it is not confirmed until the server's HANDSHAKE_DONE says the Finished
+arrived (RFC 9001 4.1.2).  Until then it must go on sending it again at the
+capped interval a handshake's probes have: it used to double the interval
+each time and give the connection up at the eighth PTO, and in the interop
+runner's handshakeloss case a connection whose Finished was lost eight times
+in a row never got its file.  The copies are 4x the client's PTO apart, which
+is seconds on a slow builder, so this mode raises the context's `timeout_secs`
+and the QUIC idle timeout to 120s.
+
 ```
 $ ./lws-api-test-quic-ack-work -p 7681 --cert ../api-test-ws-close/localhost-100y.cert \
 	--key ../api-test-ws-close/localhost-100y.key
@@ -65,4 +77,6 @@ $ ./lws-api-test-quic-ack-work -p 7681 --cert ../api-test-ws-close/localhost-100
 	--key ../api-test-ws-close/localhost-100y.key --lost-finished
 $ ./lws-api-test-quic-ack-work -p 7681 --cert ../api-test-ws-close/localhost-100y.cert \
 	--key ../api-test-ws-close/localhost-100y.key --first-sample
+$ ./lws-api-test-quic-ack-work -p 7681 --cert ../api-test-ws-close/localhost-100y.cert \
+	--key ../api-test-ws-close/localhost-100y.key --finished-streak
 ```

@@ -1179,13 +1179,31 @@ lws_quic_pto_base_us(const struct lws_quic_netconn *qn)
 }
 
 /*
+ * Whether this end's PTOs are still a handshake's: probed for at a capped
+ * interval, with the connection's death left to a deadline, see below.
+ *
+ * A server's are until its handshake is done, which is the client's Finished
+ * arriving.  A client's handshake is done as soon as it has sent that
+ * Finished, but nothing says it arrived until the handshake is confirmed, by
+ * the HANDSHAKE_DONE the server then sends (RFC 9001 4.1.2).  Until then the
+ * server may still be waiting for the Finished, with nothing it can do about
+ * it: sending it again is the client's job, on its PTO (RFC 9002 6.2.2.1).
+ */
+static int
+lws_quic_pto_in_handshake(const struct lws_quic_netconn *qn)
+{
+	return qn->is_server ? !qn->handshake_done : !qn->handshake_confirmed;
+}
+
+/*
  * RFC 9002 6.2 PTO interval with exponential backoff: pto_count consecutive
  * PTO firings double the delay.  The shift is clamped so a large pto_count
  * (which the count-based death conditions do not always bound) saturates
  * instead of producing an out-of-range shift.
  *
- * While the TLS handshake is still incomplete, the backoff is capped at 4x the
- * base interval.  Pre-handshake_done, the death of a peer we have heard
+ * While the handshake is still going, see lws_quic_pto_in_handshake(), the
+ * backoff is capped at 4x the base interval.  Pre-handshake_done, the death
+ * of a peer we have heard
  * nothing from is owned by the wsi connect timeout
  * (PENDING_TIMEOUT_AWAITING_CONNECT_RESPONSE, default 20s), not by this
  * backoff; with unbounded doubling from the 500ms default base only ~6
@@ -1195,6 +1213,12 @@ lws_quic_pto_base_us(const struct lws_quic_netconn *qn)
  * spacing fits ~12 probes in the same window (P ~ 5e-7).  For handshakes that
  * did make some progress, the RFC 9002 A.11 backoff reset on PN space discard
  * in lws_quic_discard_keys() handles the accumulated backoff instead.
+ *
+ * The same goes for a client between its handshake being done and confirmed:
+ * doubling from a ~120ms base, the eight PTOs of a connection past its
+ * handshake sent its Finished again seven times in 23s, and at the interop
+ * runner's 30% loss all eight copies are lost in ~0.3% of its 50 connection
+ * handshakeloss runs.
  */
 static lws_usec_t
 lws_quic_pto_delay_us(const struct lws_quic_netconn *qn, uint8_t count)
@@ -1203,7 +1227,7 @@ lws_quic_pto_delay_us(const struct lws_quic_netconn *qn, uint8_t count)
 	uint8_t shift = count > 6 ? 6 : count;
 	lws_usec_t delay = base << shift;
 
-	if (!qn->handshake_done && delay > base * 4)
+	if (lws_quic_pto_in_handshake(qn) && delay > base * 4)
 		delay = base * 4;
 	if (delay > 10000000)
 		delay = 10000000;
@@ -1325,7 +1349,9 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 	struct lws_quic_netconn *qn = lws_container_of(sul, struct lws_quic_netconn, pto_sul);
 	if (qn && qn->nwsi) {
 		lws_quic_sul_assert_thread(qn);
-		qn->pto_count++;
+		/* a handshake's count is not what ends it, see below */
+		if (qn->pto_count < 255)
+			qn->pto_count++;
 		/*
 		 * Pre-handshake_done, leave the death of a silent peer to the
 		 * handshake's own deadline, the wsi connect timeout on a client
@@ -1336,8 +1362,13 @@ lws_quic_pto_cb(lws_sorted_usec_list_t *sul)
 		 * the client's Finished gave up after a couple of seconds of
 		 * corrupted packets, while the client, its handshake done,
 		 * carried on sending to a connection that no longer existed.
+		 *
+		 * A client whose handshake is done but not confirmed is left
+		 * to the idle timeout, armed when its handshake was done: the
+		 * server may be waiting for its Finished, see
+		 * lws_quic_pto_in_handshake().
 		 */
-		if (qn->pto_count >= 8 && qn->handshake_done) {
+		if (qn->pto_count >= 8 && !lws_quic_pto_in_handshake(qn)) {
 			lwsl_wsi_notice(qn->nwsi, "QUIC connection dead: max PTO count (%d) reached\n", qn->pto_count);
 			lws_close_free_wsi(qn->nwsi, LWS_CLOSE_STATUS_NOSTATUS, "quic pto timeout");
 			return;

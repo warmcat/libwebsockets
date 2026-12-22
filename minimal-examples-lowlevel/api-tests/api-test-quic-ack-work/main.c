@@ -106,6 +106,22 @@
  *
  * and the same must hold of the client.  RFC 9002 5.3 takes the first sample
  * whole, with no min_rtt yet to guard it: it used to make the hold path RTT.
+ *
+ * With --finished-streak, the faults are only
+ *
+ *  - wsi/quic_corrupt_finished, the first QAW_FINISHED_STREAK times
+ *
+ *  - wsi/quic_stats as above
+ *
+ * and the transfer must complete.  A client counts its handshake done when
+ * it has sent its Finished, but the server's isn't until that arrives, and
+ * the client's is only confirmed by the HANDSHAKE_DONE the server then sends
+ * (RFC 9001 4.1.2).  Until then it must go on sending the Finished again at
+ * the capped interval a handshake's probes have: it used to double the
+ * interval each time and give the connection up at the eighth PTO, as for
+ * one whose handshake is over, and in the interop runner's handshakeloss
+ * case, a connection whose Finished was lost eight times in a row never got
+ * its file.
  */
 
 #include <libwebsockets.h>
@@ -138,6 +154,22 @@
  */
 #define QAW_SRTT_HELD_DIV	12
 #define QAW_CORRUPT_FINISHED	3
+/*
+ * One more than the Finished a connection past its handshake sends, the
+ * first and one at each PTO, before its eighth PTO takes it for dead, see
+ * --finished-streak at the top.
+ *
+ * The copies are 4x the client's PTO apart, and its PTO is from its only RTT
+ * sample by then, of the server's first flight, with the server's side of
+ * the handshake in it: 3 x that + 25ms.  So how long the streak lasts is the
+ * builder's business, ~1s on a fast one, but 13s - 28s on a loaded aarch64
+ * coverage build that took 130ms - 290ms over it.  The deadlines that would
+ * otherwise end it first, at the context's default 15s for the server's
+ * handshake and for the client's wait for its response, and at 30s for the
+ * client's idle connection, are given QAW_STREAK_TIMEOUT_S instead.
+ */
+#define QAW_FINISHED_STREAK	9
+#define QAW_STREAK_TIMEOUT_S	120
 
 struct qaw_stats {
 	uint64_t		ack_frames;
@@ -520,6 +552,10 @@ static const struct qaw_fault faults_ack[] = {
 	{ "wsi/quic_no_hs_ack", 0 },
 	{ "wsi/quic_stats", 0 },
 	{ NULL, 0 }
+}, faults_streak[] = {
+	{ "wsi/quic_corrupt_finished", QAW_FINISHED_STREAK },
+	{ "wsi/quic_stats", 0 },
+	{ NULL, 0 }
 };
 
 int
@@ -530,7 +566,8 @@ main(int argc, const char **argv)
 	const struct qaw_fault *faults = faults_ack;
 	const char *p, *cert, *key;
 	struct lws_vhost *vh_cli;
-	int result = 1, port = 7711, pc, lf, fs;
+	int result = 1, port = 7711, pc, lf, fs, streak;
+	lws_usec_t watchdog_us = QAW_TIMEOUT_S * LWS_US_PER_SEC;
 
 	lws_context_info_defaults(&info, NULL);
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
@@ -561,6 +598,14 @@ main(int argc, const char **argv)
 		faults = faults_lf;
 	if (fs)
 		faults = faults_fs;
+	streak = !!lws_cmdline_option(argc, argv, "--finished-streak");
+	if (streak) {
+		faults = faults_streak;
+		/* see QAW_FINISHED_STREAK */
+		info.timeout_secs = QAW_STREAK_TIMEOUT_S;
+		info.quic_max_idle_timeout_ms = QAW_STREAK_TIMEOUT_S * 1000;
+		watchdog_us = (QAW_STREAK_TIMEOUT_S + 10) * LWS_US_PER_SEC;
+	}
 
 	for (; faults->name; faults++) {
 		lws_fi_t fi;
@@ -627,8 +672,7 @@ main(int argc, const char **argv)
 	/* this is about the quic connection, not a fallback to tcp */
 	i.disable_h3_fallback	= 1;
 
-	lws_sul_schedule(context, 0, &sul_watchdog, watchdog_cb,
-			 QAW_TIMEOUT_S * LWS_US_PER_SEC);
+	lws_sul_schedule(context, 0, &sul_watchdog, watchdog_cb, watchdog_us);
 
 	if (!lws_client_connect_via_info(&i)) {
 		lwsl_err("The connection could not be started\n");
@@ -661,6 +705,9 @@ bail:
 			result = 1;
 		} else if (lf || fs)
 			result = held_check();
+		else if (streak)
+			/* that it completed is the check */
+			result = 0;
 		else
 			result = pc ? challenges_check("server", &st_srv) |
 				      challenges_check("client", &st_cli) :
