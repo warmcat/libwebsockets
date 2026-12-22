@@ -78,8 +78,8 @@ main(int argc, const char **argv)
 
 	/* confirm operation of lws_sigbits */
 
-	uipt = 0x8000000000000000ull;
-	for (n = 64; n; n--) {
+	uipt = (uintptr_t)1 << ((sizeof(uipt) * 8) - 1);
+	for (n = (int)(sizeof(uipt) * 8); n; n--) {
 		m = lws_sigbits(uipt);
 		if (n != (int)m) {
 			lwsl_err("a: %d %d\n", n, m);
