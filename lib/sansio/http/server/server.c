@@ -6170,7 +6170,9 @@ again:
 	if (wsi->async_worker_job == NULL &&
 	    wsi->http.fop_fd->fops == wsi->a.context->fops) {
 		/* Do the read asynchronously instead of blocking */
-		struct lws_async_job *job = lws_malloc(sizeof(*job) + poss, "async_fs");
+		/* poss was just clamped to room, which is a size_t */
+		struct lws_async_job *job = lws_malloc(sizeof(*job) +
+						       (size_t)poss, "async_fs");
 		if (!job)
 			goto file_had_it;
 		memset(job, 0, sizeof(*job));
@@ -6233,10 +6235,14 @@ again:
 #if defined(LWS_WITH_ASYNC_QUEUE)
 	} else {
 		amount = wsi->async_worker_job->u.fs.amount;
-		if ((int)amount < 0) {
+		/*
+		 * (lws_filepos_t)-1 is the worker reporting the read
+		 * failed.  The read was sized by an earlier pass through
+		 * here: never copy more than this pass has room for at p
+		 */
+		if (amount > room)
 			goto file_had_it;
-		}
-		memcpy(p, wsi->async_worker_job->u.fs.buf, amount);
+		memcpy(p, wsi->async_worker_job->u.fs.buf, (size_t)amount);
 
 		/* Clean up job */
 		wsi->async_worker_job->wsi = NULL;
