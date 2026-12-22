@@ -47,6 +47,11 @@ tls on a second port too, with `localhost-100y.cert`, which the client vhost
 for that case trusts and nothing else: credentials only follow a redirect over
 tls that was strictly verified.
 
+That cert's key is RSA-2048 on purpose.  Both ends of the handshake are in
+this one process, under the 2s timeout the slow upload case needs, and with an
+RSA-4096 key a loaded riscv board with mbedtls 2.x took longer than that over
+it.
+
 ```
 $ ./lws-api-test-http-client-redirect -p 7730 -t 7731 --certs .
 ```
