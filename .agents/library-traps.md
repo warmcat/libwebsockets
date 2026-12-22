@@ -1134,6 +1134,22 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
  - `PROTOCOL_INIT` comes once per vhost instantiating the protocol, so it
    is wrong for once-per-process work.  Use `lws_plugin_protocol_t`
    `.init` / `.deinit` (called once per context).
+ - **A `PROTOCOL_INIT` that returns nonzero gets no `PROTOCOL_DESTROY`**:
+   `lws_protocol_init_vhost()` just frees the vh priv.  Anything init did
+   before the step that failed, a sul inside the vhd, a global or another
+   object pointing at it, an attach, has to be undone on the way out, or
+   it is a use-after-free that only shows when the sul fires
+   (lws-dht-dnssec's 300s rotation, seen only on a builder whose ctest
+   run lasts that long).  Route init failures through the same teardown
+   PROTOCOL_DESTROY uses.
+ - **An app running its own poll loop (`LWS_WITH_EXTERNAL_POLL`) must poll
+   `lws_service_wake_fd()` itself**: it belongs to no vhost, so
+   `LWS_CALLBACK_ADD_POLL_FD` never announces it.  Without it, whatever
+   arrives by `lws_cancel_service()` (async queue file reads, smd,
+   `lws_wsi_handoff()`) waits for an unrelated wake: "headers at once,
+   body seconds later" on Sai's sys-extras, which has EXTERNAL_POLL and
+   ASYNC_QUEUE together.  A short usleep in the worker before it posts its
+   result makes such a race show on a fast machine.
  - Composing a plugin (`LWS_PLUGIN_STATIC`, listed in `info->plugins`) is
    legitimate; lws then drops a builtin or dlopened plugin of the same
    name.  Composed plugins' protocols go on vhosts via `info.pprotocols`.
