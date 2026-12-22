@@ -37,6 +37,8 @@ struct lws_tls_gnutls_ctx {
 	uint8_t ticket_key_valid;
 #endif
 	uint8_t has_client_cert;	/* creds contain a client cert pair */
+	uint8_t system_trust_pending;	/* creds get the OS trust store at the
+					 * first client session */
 };
 
 struct lws_x509_cert {
