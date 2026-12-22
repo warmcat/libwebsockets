@@ -69,6 +69,11 @@
 # findings produced by this run are listed by absolute path at the end and
 # make the script exit nonzero.
 #
+# libFuzzer also writes a slow-unit-* for an input that took SLOW_UNIT_SECS,
+# by the clock: so it does for any input the machine stalled under, eg, a
+# busy VM host.  Each one is run again by itself, and only one that's slow
+# again is a finding; the others are said in the log and deleted.
+#
 # The same build also provides fast smoke tests of every harness against its
 # seeds:  ctest -R fuzz-smoke
 
@@ -124,6 +129,12 @@ IDLE_UNIT_TIMEOUT_SECS=60
 # a target with less of its share left than this after minimizing its corpus
 # doesn't fuzz this slice, it'd only be replaying its corpus
 IDLE_MIN_FUZZ_SECS=30
+
+# how long one input takes before libFuzzer writes it out as a slow-unit-*,
+# and at least half of which it has to take again by itself to be a finding
+SLOW_UNIT_SECS=10
+# how long that run by itself may take before libFuzzer calls it a hang
+SLOW_UNIT_REPLAY_TIMEOUT_SECS=60
 
 MINIMIZE="${FUZZ_MINIMIZE:-auto}"
 case "$MINIMIZE" in
@@ -294,6 +305,39 @@ replay_known() {
 			echo "fuzz-$1: known bug $h still crashes (report sent to sai)"
 			sai_finding "$1" "$f" "replay-$h" "$rlog"
 			rc=1
+		fi
+	done
+}
+
+# Run each slow-unit-* target $1 just wrote again by itself, and delete those
+# that aren't slow then: the time libFuzzer went by is the clock's, so they
+# were only slow because the machine was.  One that's slow again, or that
+# there's no time left in an idle slice to judge, stays, as a finding.
+confirm_slow_units() {
+	for f in $(find "$BUILD/fuzz" -maxdepth 1 -type f -newer "$TSTAMP" \
+			-name 'slow-unit-*'); do
+		rt=$SLOW_UNIT_REPLAY_TIMEOUT_SECS
+		if [ -n "$IDLE_SECS" ]; then
+			left=$(( DEADLINE - $(date +%s) ))
+			if [ "$left" -lt "$rt" ]; then
+				rt=$left
+			fi
+			if [ "$rt" -lt "$SLOW_UNIT_SECS" ]; then
+				continue
+			fi
+		fi
+
+		sstart=$(date +%s)
+		st=0
+		"$BUILD/bin/fuzz-$1" -timeout="$rt" \
+			-artifact_prefix="$BUILD/fuzz/" "$f" \
+			> "$BUILD/fuzz/replay-$1-${f##*/}.txt" 2>&1 || st=$?
+		took=$(( $(date +%s) - sstart ))
+
+		if [ "$st" -eq 0 ] && [ $(( took * 2 )) -lt "$SLOW_UNIT_SECS" ]; then
+			echo "fuzz-$1: ${f##*/} took ${took}s by itself, the" \
+			     "machine was slow, not the input: not a finding"
+			rm -f "$f"
 		fi
 	done
 }
@@ -505,6 +549,7 @@ run_target() {
 		-print_final_stats=1 \
 		-artifact_prefix="$BUILD/fuzz/" \
 		-use_value_profile=1 \
+		-report_slow_units="$SLOW_UNIT_SECS" \
 		$dict \
 		$(len_opts "$1") \
 		$UNIT_TIMEOUT \
@@ -635,6 +680,8 @@ for t in $TARGETS; do
 		fi
 		target_done "$t" "$st"
 	fi
+
+	confirm_slow_units "$t"
 
 	if [ -n "$SAI_POOL_FINDINGS" ]; then
 		for f in $(find "$BUILD/fuzz" -maxdepth 1 -type f \

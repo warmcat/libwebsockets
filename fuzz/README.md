@@ -64,6 +64,10 @@ lets these targets use up to 16KiB at once (`-max_len`, `-len_control=0`).
   logs, e.g. `LWS_FUZZ_VERBOSE=1 ./build-fuzz/bin/fuzz-qpack <artifact>`.
 - An actual finding is an ASan/UBSan report on stderr plus a
   `crash-<sha1>` artifact in `<build>/fuzz/`, and `run.sh` exits nonzero.
+- A `slow-unit-<sha1>` is an input that took 10s or more.  libFuzzer goes by
+  the clock, so it writes one for whatever input was running when the machine
+  stalled, too.  `run.sh` runs each one again by itself: it is a finding only
+  if it is slow again, otherwise the log says so and it is deleted.
 - `Ctrl-C` mid-campaign is safe; corpora reached so far are kept, and each
   target also self-terminates at its `-max_total_time`.
 
