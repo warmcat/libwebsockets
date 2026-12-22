@@ -1302,6 +1302,18 @@ if (CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUCXX OR COMPILER_IS_CLANG)
 		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wno-unused-parameter -Wconversion -Wsign-compare -Wstrict-aliasing -Wundef -nolibc")
 	endif()
 
+	#
+	# backtrace() walks the stack by unwind tables.  Most targets emit
+	# them for C anyway, but eg 32-bit ARM doesn't unless asked, and then
+	# the crash backtrace has no frames in it at all.
+	#
+	if (LWS_WITH_CRASH_BACKTRACE AND NOT WIN32)
+		CHECK_C_COMPILER_FLAG(-funwind-tables LWS_HAVE_FUNWIND_TABLES)
+		if (LWS_HAVE_FUNWIND_TABLES)
+			set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -funwind-tables")
+		endif()
+	endif()
+
 	if (ESP_PLATFORM AND (CONFIG_IDF_TARGET_ESP32 OR CONFIG_IDF_TARGET_ESP32S2 OR CONFIG_IDF_TARGET_ESP32S3))
 		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mlongcalls")
 	endif()
