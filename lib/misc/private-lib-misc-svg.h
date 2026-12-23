@@ -83,8 +83,6 @@ enum {
 
 typedef int32_t		svg_c_t;
 
-typedef int32_t		svg_c_t;
-
 typedef struct lws_svg_pt {
 	svg_c_t			x, y;	/* user space, post-CTM, Q16.16 */
 } lws_svg_pt_t;
