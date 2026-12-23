@@ -456,17 +456,26 @@ lws_spawn_piped_destroy(struct lws_spawn_piped **_lsp)
 void
 lws_spawn_note_reaped(struct lws_spawn_piped *lsp, const int *status)
 {
+	int st;
+
 	if (lsp->reaped)
 		return;
 
 	memset(&lsp->si, 0, sizeof(lsp->si));
 
+	/*
+	 * Older glibc implements the W*() macros by initializing a union
+	 * member of their argument's type with it, which fails for a const
+	 * one: give them a copy
+	 */
+	st = status ? *status : 0;
+
 	if (!status) {
 		lsp->si.si_code = 0;
 		lsp->si.si_status = -1;
-	} else if (WIFEXITED(*status)) {
+	} else if (WIFEXITED(st)) {
 		lsp->si.si_code = 1;
-		lsp->si.si_status = WEXITSTATUS(*status);
+		lsp->si.si_status = WEXITSTATUS(st);
 	} else {
 		/*
 		 * He was killed by a signal (perhaps by us, on timeout)...
@@ -474,8 +483,8 @@ lws_spawn_note_reaped(struct lws_spawn_piped *lsp, const int *status)
 		 * for a clean exit 0
 		 */
 		lsp->si.si_code = 0;
-		lsp->si.si_status = WIFSIGNALED(*status) ?
-					128 + WTERMSIG(*status) : -1;
+		lsp->si.si_status = WIFSIGNALED(st) ?
+					128 + WTERMSIG(st) : -1;
 	}
 
 	/* mark the earliest time we knew he had gone */
