@@ -28,16 +28,66 @@
 
 /*
  * The heap is processwide, and lws allocates from any thread or task that
- * uses it, so what is allocated is counted with atomics.  The platforms that
- * can size an allocation, unix and FreeRTOS, build with gcc or clang.
+ * uses it, so what is allocated is counted with atomics where the compiler
+ * has them, and under a lock otherwise.
  */
 static size_t allocated, heap_limit;
 
+#if defined(__ATOMIC_RELAXED)
 #define lws_allocated_add(n) \
 	(void)__atomic_add_fetch(&allocated, (n), __ATOMIC_RELAXED)
 #define lws_allocated_sub(n) \
 	(void)__atomic_sub_fetch(&allocated, (n), __ATOMIC_RELAXED)
 #define lws_allocated_get() __atomic_load_n(&allocated, __ATOMIC_RELAXED)
+#else
+
+/*
+ * gcc before 4.7 has no __atomic builtins, and may have no atomic
+ * read-modify-write at all for the target: for one without atomic
+ * instructions, such as armv5, older gcc calls out to __sync_add_and_fetch_4()
+ * and friends, which its libgcc may not provide.  There the count is guarded
+ * by a lock instead, where there are threads.
+ */
+
+#if defined(LWS_HAVE_PTHREAD_H)
+#include <pthread.h>
+
+static pthread_mutex_t allocated_mtx = PTHREAD_MUTEX_INITIALIZER;
+#define allocated_lock()	pthread_mutex_lock(&allocated_mtx)
+#define allocated_unlock()	pthread_mutex_unlock(&allocated_mtx)
+#else
+#define allocated_lock()
+#define allocated_unlock()
+#endif
+
+static void
+lws_allocated_add(size_t n)
+{
+	allocated_lock();
+	allocated += n;
+	allocated_unlock();
+}
+
+static void
+lws_allocated_sub(size_t n)
+{
+	allocated_lock();
+	allocated -= n;
+	allocated_unlock();
+}
+
+static size_t
+lws_allocated_get(void)
+{
+	size_t a;
+
+	allocated_lock();
+	a = allocated;
+	allocated_unlock();
+
+	return a;
+}
+#endif
 #endif
 
 #if defined(LWS_WITH_ALLOC_SITES)
