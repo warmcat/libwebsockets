@@ -132,6 +132,20 @@ lws_plat_realloc_arena(void *ptr, size_t size, int arena);
 #error "lwIP must use the C library errno: in lwipopts.h, #undef LWIP_PROVIDE_ERRNO and #define LWIP_ERRNO_STDINCLUDE 1"
 #endif
 
+/*
+ * lwIP's defaults make the posix names function-like macros, eg,
+ * #define read(s,mem,len) lwip_read(s,mem,len).  lws has ops struct members
+ * with those names, transport->read(), io_ops->close(), netdev ops->connect()
+ * and so on: the preprocessor mangles every call through them.  The macros
+ * also send our read(), write() and close() of file fds to lwIP, which only
+ * knows about sockets.  Fix it in lwipopts.h, so the socket names are real
+ * functions and the io names are left to the C library:
+ * #define LWIP_COMPAT_SOCKETS 2, #define LWIP_POSIX_SOCKETS_IO_NAMES 0
+ */
+#if defined(read) || defined(write) || defined(close) || defined(connect)
+#error "lwIP must not provide the posix names as macros: in lwipopts.h, #define LWIP_COMPAT_SOCKETS 2 and #define LWIP_POSIX_SOCKETS_IO_NAMES 0"
+#endif
+
  #if defined(LWS_BUILTIN_GETIFADDRS)
   #include "./misc/getifaddrs.h"
  #endif
