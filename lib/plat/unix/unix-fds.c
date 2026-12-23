@@ -35,9 +35,10 @@
  * enter, once the kernel gave it out again after that.  The kernel orders
  * those, not a lock, so the entries are read and written whole, as relaxed
  * atomics where the compiler has them, which also tells a thread sanitizer
- * they are meant.
+ * they are meant.  The compilers with the __atomic builtins define
+ * __ATOMIC_RELAXED, gcc before 4.7 does not have them.
  */
-#if (defined(__GNUC__) || defined(__clang__))
+#if defined(__ATOMIC_RELAXED)
 #define lookup_get(_cx, _fd) __atomic_load_n(&(_cx)->lws_lookup[(_fd) - \
 			lws_plat_socket_offset()], __ATOMIC_RELAXED)
 #define lookup_set(_cx, _fd, _w) __atomic_store_n(&(_cx)->lws_lookup[(_fd) - \
