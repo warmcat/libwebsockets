@@ -123,7 +123,7 @@ typedef struct lws_hl_ops {
  * and requires no heap.  Fields below \p user are private to the driver in
  * use and must not be touched.
  */
-typedef struct lws_hl_ctx {
+struct lws_hl_ctx {
 	const lws_hl_ops_t	*ops;
 	lws_hl_token_cb		cb;
 	void			*user;
@@ -139,7 +139,7 @@ typedef struct lws_hl_ctx {
 	uint8_t			flags;		/* driver private */
 	uint8_t			tokcls;		/* driver private */
 	uint8_t			scratch[LHL_SCRATCH_SIZE];
-} lws_hl_ctx_t;
+};
 
 /**
  * lws_hl_construct() - prepare an lws_hl_ctx for use
