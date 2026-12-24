@@ -132,6 +132,10 @@ lws_smd_msg_free(void **payload);
  *
  * This is threadsafe to call from a non-service thread while the context
  * exists, see lws_context_destroy().
+ *
+ * It is not supported to call this concurrently with, or after the start of,
+ * lws_context_destroy() on the same context.  Stop and join any thread that
+ * may call it before destroying the context.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_smd_msg_send(struct lws_context *ctx, void *payload);
@@ -157,6 +161,10 @@ lws_smd_msg_send(struct lws_context *ctx, void *payload);
  *
  * This is threadsafe to call from a non-service thread while the context
  * exists, see lws_context_destroy().
+ *
+ * It is not supported to call this concurrently with, or after the start of,
+ * lws_context_destroy() on the same context.  Stop and join any thread that
+ * may call it before destroying the context.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_smd_msg_printf(struct lws_context *ctx, lws_smd_class_t _class,
