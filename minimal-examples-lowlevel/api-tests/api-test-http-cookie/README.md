@@ -37,7 +37,11 @@ the right purpose is found behind one with the wrong purpose, and
 several same-named session cookies, `lws_jwt_auth_create()` takes the live one
 that expires last, whichever order they come in, so a just-renewed token is
 not shadowed by an older one still alive in the other cookie scope; and a live
-one is taken over an expired one on either side of it.  It needs
+one is taken over an expired one on either side of it.  A session token's
+times and ids are what the issuer wrote or the token is refused: a negative
+`"exp"` or `"uid"`, a `"uid"` too big to fit, an `"exp"` inside an array, and
+a fractional `"nbf"` still in the future all refuse it, while live times with
+a fraction of a second are fine.  It needs
 `LWS_WITH_SERVER` and `LWS_WITH_CLIENT`, and `LWS_WITH_JOSE` for the JWT
 cases.
 

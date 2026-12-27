@@ -42,6 +42,12 @@
  *    one cookie scope is not shadowed by an older one still alive in the
  *    other, which kept the page asking for renewal after renewal.  A live
  *    one is taken over an expired one either side of it.
+ *
+ *  - a session token's times and ids are what the issuer wrote, or the token
+ *    is refused: an "exp" of -1 is not the end of time, a fractional "nbf"
+ *    still in the future is not skipped, a "uid" that doesn't fit is not
+ *    wrapped into somebody else's, and an array holding a time is not the
+ *    time.  A fraction of a second is fine.
  */
 
 #include <libwebsockets.h>
@@ -78,6 +84,12 @@ enum ckg_jwt {
 	CKG_J_PUR_LONGER, /* "pur":"ssox" */
 	CKG_J_RENEWED,	/* "renewed", expiring after victim's */
 	CKG_J_EXPIRED,	/* "expired", already expired */
+	CKG_J_EXP_NEG,	/* "exp":-1 */
+	CKG_J_NBF_FRAC_FUTURE, /* "nbf" ten minutes from now, and a half */
+	CKG_J_TIMES_FRAC, /* live "nbf" and "exp", each and a half */
+	CKG_J_EXP_ARRAY, /* "exp":[ten minutes from now] */
+	CKG_J_UID_WRAPS, /* "uid":4294967297 */
+	CKG_J_UID_NEG,	/* "uid":-1 */
 
 	CKG_J_COUNT
 };
@@ -300,6 +312,27 @@ static const struct ckg_case ckg_cases[] = {
 	{ .label = "jwt-auth update: no purpose refused", .hdr = { "s=" },
 	  .jwt = { CKG_J_SSO }, .kind = CKG_JWT_AUTH_UPDATE, .name = "s",
 	  .purpose = "sso", .upd = CKG_J_VICTIM, .want_rc = 1 },
+
+	/* times and ids are what the issuer wrote, or the token is refused */
+
+	{ .label = "jwt-auth: negative exp refused", .hdr = { "s=" },
+	  .jwt = { CKG_J_EXP_NEG }, .kind = CKG_JWT_AUTH, .name = "s",
+	  .want_rc = 1 },
+	{ .label = "jwt-auth: fractional nbf in the future refused",
+	  .hdr = { "s=" }, .jwt = { CKG_J_NBF_FRAC_FUTURE },
+	  .kind = CKG_JWT_AUTH, .name = "s", .want_rc = 1 },
+	{ .label = "jwt-auth: fractional live times", .hdr = { "s=" },
+	  .jwt = { CKG_J_TIMES_FRAC }, .kind = CKG_JWT_AUTH, .name = "s",
+	  .want = "victim" },
+	{ .label = "jwt-auth: exp in an array is not an exp",
+	  .hdr = { "s=" }, .jwt = { CKG_J_EXP_ARRAY }, .kind = CKG_JWT_AUTH,
+	  .name = "s", .want_rc = 1 },
+	{ .label = "jwt-auth: uid that doesn't fit refused", .hdr = { "s=" },
+	  .jwt = { CKG_J_UID_WRAPS }, .kind = CKG_JWT_AUTH, .name = "s",
+	  .want_rc = 1 },
+	{ .label = "jwt-auth: negative uid refused", .hdr = { "s=" },
+	  .jwt = { CKG_J_UID_NEG }, .kind = CKG_JWT_AUTH, .name = "s",
+	  .want_rc = 1 },
 #endif
 };
 
@@ -630,6 +663,62 @@ ckg_mint(enum ckg_jwt which, const char *sub, const char *pur, int life)
 				    (unsigned long long)((long long)now + life),
 				    sub);
 }
+
+/*
+ * As ckg_mint() for "victim", but with the nbf and exp members, and anything
+ * else that goes with them, as the caller spelled them
+ */
+static int
+ckg_mint_members(enum ckg_jwt which, const char *members)
+{
+	size_t out_len = sizeof(ckg_jwts[0]);
+	char temp[2048];
+
+	return lws_jwt_sign_compact(ckg_cx, &ckg_jwk, "ES256", ckg_jwts[which],
+				    &out_len, temp, (int)sizeof(temp),
+				    "{\"iss\":\"%s\",\"aud\":\"%s\",%s,"
+				    "\"sub\":\"victim\"}", CKG_ISS, CKG_ISS,
+				    members);
+}
+
+/* session tokens whose times or ids are not plain whole numbers */
+
+static int
+ckg_mint_odd_numbers(void)
+{
+	unsigned long long was = (unsigned long long)lws_now_secs() - 120,
+			   soon = was + 720, later = was + 1320;
+	char m[128];
+
+	lws_snprintf(m, sizeof(m), "\"nbf\":%llu,\"iat\":%llu,\"exp\":-1",
+		     was, was);
+	if (ckg_mint_members(CKG_J_EXP_NEG, m))
+		return 1;
+
+	lws_snprintf(m, sizeof(m), "\"nbf\":%llu.5,\"exp\":%llu", soon,
+		     later);
+	if (ckg_mint_members(CKG_J_NBF_FRAC_FUTURE, m))
+		return 1;
+
+	lws_snprintf(m, sizeof(m), "\"nbf\":%llu.5,\"exp\":%llu.5", was,
+		     soon);
+	if (ckg_mint_members(CKG_J_TIMES_FRAC, m))
+		return 1;
+
+	lws_snprintf(m, sizeof(m), "\"nbf\":%llu,\"exp\":[%llu]", was, soon);
+	if (ckg_mint_members(CKG_J_EXP_ARRAY, m))
+		return 1;
+
+	lws_snprintf(m, sizeof(m),
+		     "\"nbf\":%llu,\"exp\":%llu,\"uid\":4294967297", was, soon);
+	if (ckg_mint_members(CKG_J_UID_WRAPS, m))
+		return 1;
+
+	lws_snprintf(m, sizeof(m), "\"nbf\":%llu,\"exp\":%llu,\"uid\":-1",
+		     was, soon);
+
+	return ckg_mint_members(CKG_J_UID_NEG, m);
+}
 #endif
 
 int
@@ -683,7 +772,8 @@ ckg_test(const char *server)
 	    ckg_mint(CKG_J_PUR_NUM, "victim", "\"pur\":1,", 600) ||
 	    ckg_mint(CKG_J_PUR_LONGER, "victim", "\"pur\":\"ssox\",", 600) ||
 	    ckg_mint(CKG_J_RENEWED, "renewed", NULL, 1200) ||
-	    ckg_mint(CKG_J_EXPIRED, "expired", NULL, -60)) {
+	    ckg_mint(CKG_J_EXPIRED, "expired", NULL, -60) ||
+	    ckg_mint_odd_numbers()) {
 		lwsl_err("%s: jwt minting failed\n", __func__);
 		lws_jwk_destroy(&ckg_jwk);
 		goto bail;
