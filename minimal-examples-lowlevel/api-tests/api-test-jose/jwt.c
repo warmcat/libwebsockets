@@ -23,6 +23,12 @@
  *
  *  - nothing past in_len is read: every case is given as an exactly-sized
  *    heap copy with no terminating NUL, for the sanitizers to judge
+ *
+ * And a signed token has one spelling.  RFC7515 2 has each part as base64url
+ * with no padding, whitespace or other characters; a decoder that also takes
+ * those, and ignores the unused bits of a part's last character, accepts
+ * other texts as the same token, which matters to anyone telling tokens apart
+ * by their text, eg, to revoke one.
  */
 
 #include <libwebsockets.h>
@@ -375,6 +381,96 @@ jwt_signed(struct lws_context *context, struct lws_jwk *jwk,
 	return 0;
 }
 
+/* nonzero if the JWT's signature validates */
+
+static int
+jwt_validates(struct lws_context *context, struct lws_jwk *jwk,
+	      const char *jwt, size_t len)
+{
+	char temp[2048], out[1024];
+	size_t ol = sizeof(out);
+
+	return !lws_jwt_signed_validate(context, jwk, "HS256", jwt, len, temp,
+					sizeof(temp), out, &ol);
+}
+
+static int
+jwt_one_spelling(struct lws_context *context, struct lws_jwk *jwk)
+{
+	static const char b64url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+				     "abcdefghijklmnopqrstuvwxyz0123456789-_";
+	char jwt[512], alt[600], temp[2048], *dot1, *dot2;
+	size_t jl = sizeof(jwt), n, al;
+	int fail = 0, also = 0;
+
+	if (lws_jwt_sign_compact(context, jwk, "HS256", jwt, &jl, temp,
+				 sizeof(temp), "%s", CL(LIVE))) {
+		lwsl_err("%s: signing failed\n", __func__);
+		return 1;
+	}
+	jwt[jl] = '\0';
+
+	dot1 = strchr(jwt, '.');
+	dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+	if (!dot2 || !jwt_validates(context, jwk, jwt, jl)) {
+		lwsl_err("%s: the token as signed doesn't validate\n", __func__);
+		return 1;
+	}
+
+	/*
+	 * An HS256 signature is 32 bytes, 43 characters: the last one carries
+	 * 4 bits of it and 2 unused ones, so 3 other characters decode to the
+	 * same signature unless the unused bits are checked
+	 */
+
+	for (n = 0; n < sizeof(b64url) - 1; n++) {
+		memcpy(alt, jwt, jl + 1);
+		if (alt[jl - 1] == b64url[n])
+			continue;
+		alt[jl - 1] = b64url[n];
+		also += jwt_validates(context, jwk, alt, jl);
+	}
+	if (also) {
+		lwsl_err("%s: %d other last characters validate\n", __func__,
+			 also);
+		fail = 1;
+	}
+
+#define JWT_ALT_REFUSED(_what, ...) \
+	al = (size_t)lws_snprintf(alt, sizeof(alt), __VA_ARGS__); \
+	if (jwt_validates(context, jwk, alt, al)) { \
+		lwsl_err("%s: validates with %s\n", __func__, _what); \
+		fail = 1; \
+	}
+
+	JWT_ALT_REFUSED("'=' after the signature", "%s=", jwt);
+	JWT_ALT_REFUSED("a space after the signature", "%s ", jwt);
+	JWT_ALT_REFUSED("a newline after the signature", "%s\n", jwt);
+	JWT_ALT_REFUSED("a space inside the signature", "%.*s %s",
+			(int)jl - 5, jwt, jwt + jl - 5);
+	JWT_ALT_REFUSED("a space after the header", "%.*s %s",
+			(int)(dot1 - jwt), jwt, dot1);
+	JWT_ALT_REFUSED("'=' after the payload", "%.*s=%s",
+			(int)(dot2 - jwt), jwt, dot2);
+
+	/* the signature spelled in the original base64 alphabet */
+
+	memcpy(alt, jwt, jl + 1);
+	for (n = (size_t)(dot2 - jwt); n < jl; n++) {
+		if (alt[n] == '-')
+			alt[n] = '+';
+		if (alt[n] == '_')
+			alt[n] = '/';
+	}
+	if (strcmp(alt, jwt) && jwt_validates(context, jwk, alt, jl)) {
+		lwsl_err("%s: validates with + and / in the signature\n",
+			 __func__);
+		fail = 1;
+	}
+
+	return fail;
+}
+
 int
 test_jwt(struct lws_context *context)
 {
@@ -441,6 +537,8 @@ test_jwt(struct lws_context *context)
 	fail |= jwt_signed(context, &jwk, "{\"iss\":\"me\",\"aud\":\"you\","
 			   "\"sub\":\"alice\",\"nbf\":1,"
 			   "\"x\":{\"exp\":9999999999},\"exp\":100}", 1, 0);
+
+	fail |= jwt_one_spelling(context, &jwk);
 
 	lws_jwk_destroy(&jwk);
 

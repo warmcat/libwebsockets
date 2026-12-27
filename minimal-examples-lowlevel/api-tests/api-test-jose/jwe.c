@@ -2341,8 +2341,14 @@ test_ecdhes_malformed_epk(struct lws_context *context)
 			     "\"epk\":{\"kty\":\"EC\",\"crv\":\"P-256\","
 			     "\"x\":\"%s\",\"y\":\"%s\"}}", x_b64, y_b64);
 
-		if (lws_b64_encode_string_url(jose, (int)strlen(jose), jose_b64,
-					      (int)sizeof(jose_b64)) < 0) {
+		/*
+		 * As a JWE part, so without the '=' padding: with it the
+		 * tampered JWE is refused as a bad encoding, before it gets
+		 * anywhere near the epk
+		 */
+
+		if (lws_jws_base64_enc(jose, strlen(jose), jose_b64,
+				       sizeof(jose_b64)) < 0) {
 			lwsl_err("%s: b64 encode failed\n", __func__);
 			goto bail;
 		}

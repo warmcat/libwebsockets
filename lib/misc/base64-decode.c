@@ -280,6 +280,65 @@ lws_b64_decode_string_len(const char *in, int in_len, char *out, int out_size)
 	return !s ? -1 : (int)s;
 }
 
+/*
+ * RFC7515 2 base64url, and nothing else: only its 64 characters, so no '='
+ * padding, whitespace, or the '+' and '/' of the original alphabet; no length
+ * that can't be whole bytes; and RFC4648 3.5's unused bits at the end must be
+ * zero.  That leaves each byte string exactly one spelling, where the general
+ * decoder above takes many for the same bytes.
+ *
+ * Decoding in place (out == in) is OK: the output never overtakes the input.
+ */
+
+int
+lws_b64_decode_string_len_url_strict(const char *in, int in_len, char *out,
+				     int out_size)
+{
+	unsigned int acc = 0, v;
+	int bits = 0, done = 0;
+	unsigned char c;
+
+	if (in_len <= 0 || out_size <= 0 || (in_len & 3) == 1)
+		return -1;
+
+	while (in_len--) {
+		c = (unsigned char)*in++;
+
+		if (c >= 'A' && c <= 'Z')
+			v = (unsigned int)(c - 'A');
+		else if (c >= 'a' && c <= 'z')
+			v = (unsigned int)(c - 'a') + 26;
+		else if (c >= '0' && c <= '9')
+			v = (unsigned int)(c - '0') + 52;
+		else if (c == '-')
+			v = 62;
+		else if (c == '_')
+			v = 63;
+		else
+			return -1;
+
+		acc = (acc << 6) | v;
+		bits += 6;
+		if (bits < 8)
+			continue;
+
+		bits -= 8;
+		/* leave room for the NUL */
+		if (done >= out_size - 1)
+			return -1;
+		out[done++] = (char)(acc >> bits);
+		acc &= (1u << bits) - 1;
+	}
+
+	if (acc)
+		/* 2 or 4 leftover bits that aren't zero */
+		return -1;
+
+	out[done] = '\0';
+
+	return done;
+}
+
 static const char encode_b32[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 int

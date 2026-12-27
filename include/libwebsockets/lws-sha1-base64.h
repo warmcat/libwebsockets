@@ -96,6 +96,32 @@ LWS_VISIBLE LWS_EXTERN int
 lws_b64_decode_string_len(const char *in, int in_len, char *out, int out_size);
 
 /**
+ * lws_b64_decode_string_len_url_strict(): decode base64url, one spelling only
+ *
+ * \param in: incoming buffer
+ * \param in_len: length of incoming buffer
+ * \param out: result buffer, may be the same as in
+ * \param out_size: length of result buffer
+ *
+ * The other decoders take the original and the url alphabet, with or without
+ * padding, skip whitespace and ignore unused bits at the end, so many
+ * different strings decode to the same bytes.  This one accepts only what
+ * RFC7515 has for JWS and JWE: the url alphabet, no padding, nothing else, and
+ * zero in the unused bits of the last character, so the bytes have exactly one
+ * encoding.  Use it where the encoded text itself is told apart or compared,
+ * eg, a token that is revoked by its text.
+ *
+ * The result is NUL-terminated, so out_size must be at least one more than
+ * the decoded length.
+ *
+ * Returns the number of bytes decoded, or -1 if in is empty, is not strict
+ * base64url or doesn't fit.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_b64_decode_string_len_url_strict(const char *in, int in_len, char *out,
+				     int out_size);
+
+/**
  * lws_b32_encode_string(): encode a string into base 32
  *
  * \param in: incoming buffer

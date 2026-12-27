@@ -497,6 +497,14 @@ append_string:
 	if (reason == LEJPCB_VAL_STR_END &&
 	    (int)args->jose->e[ctx->path_match - 1].len &&
 	    !args->jose->edone[ctx->path_match - 1]) {
+		/*
+		 * Not the strict base64url decoder the parts of a JWS or JWE
+		 * get: x5c is the original base64 by definition, and
+		 * lws_jose_render() and the ECDH-ES code write the base64url
+		 * header members with '=' padding, so there are JWEs of ours
+		 * out there that need it.  A protected header's text is
+		 * covered by the signature or the AEAD tag anyway.
+		 */
 		n = lws_b64_decode_string_len(
 			(const char *)args->jose->e[ctx->path_match - 1].buf,
 			(int)args->jose->e[ctx->path_match - 1].len,

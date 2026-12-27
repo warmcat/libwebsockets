@@ -136,7 +136,7 @@ append_string:
 	args->jws->map_b64.len[m] += ctx->npos;
 
 	if (reason == LEJPCB_VAL_STR_END) {
-		n = lws_b64_decode_string_len(
+		n = lws_b64_decode_string_len_url_strict(
 			(const char *)args->jws->map_b64.buf[m],
 			(int)args->jws->map_b64.len[m],
 			(char *)args->temp, *args->temp_len);

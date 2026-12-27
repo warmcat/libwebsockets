@@ -14,6 +14,38 @@ struct tests {
 	const char *enc;
 };
 
+/*
+ * lws_b64_decode_string_len_url_strict() gives each byte string one spelling:
+ * what must decode, to what, and what must not although the general decoder
+ * takes it
+ */
+
+static const struct {
+	const char	*enc;
+	const char	*plain;	/* NULL: must be refused */
+	int		out_size; /* 0: plenty */
+} b64url_strict[] = {
+	{ .enc = "YQ",		.plain = "a" },
+	{ .enc = "YWI",		.plain = "ab" },
+	{ .enc = "YWJj",	.plain = "abc" },
+	{ .enc = "YWJjZA",	.plain = "abcd" },
+	{ .enc = "_-8",		.plain = "\xff\xef" },
+	{ .enc = "YWJj",	.plain = "abc", .out_size = 4 },
+	{ .enc = "YWJj",	.out_size = 3 },	/* no room for the NUL */
+	{ .enc = "" },
+	{ .enc = "Y" },				/* 6 bits is no byte */
+	{ .enc = "YWJjZ" },
+	{ .enc = "YQ==" },			/* padding */
+	{ .enc = "YWI=" },
+	{ .enc = "YR" },			/* 4 unused bits not zero */
+	{ .enc = "YWJ" },			/* 2 unused bits not zero */
+	{ .enc = "/+8" },			/* the original alphabet */
+	{ .enc = "YW Jj" },			/* whitespace */
+	{ .enc = "YWJj\n" },
+	{ .enc = "YWJj." },
+	{ .enc = "YW\xc3\xa9" },		/* not ascii */
+};
+
 static const struct tests tests[] = {
 	{ "any carnal pleasure.", "MFXHSIDDMFZG4YLMEBYGYZLBON2XEZJO" },
 	{ "any carnal pleasure",  "MFXHSIDDMFZG4YLMEBYGYZLBON2XEZI=" },
@@ -81,6 +113,42 @@ int main(int argc, const char **argv)
 			lwsl_err("%s: base64 padding-only done underflow test failed\n", __func__);
 			fails++;
 		}
+	}
+
+	for (n = 0; n < (int)LWS_ARRAY_SIZE(b64url_strict); n++) {
+		const char *e = b64url_strict[n].enc, *pl = b64url_strict[n].plain;
+		int os = b64url_strict[n].out_size;
+
+		memset(dec, 'x', sizeof(dec));
+		m = lws_b64_decode_string_len_url_strict(e, (int)strlen(e), dec,
+						os ? os : (int)sizeof(dec));
+		if (pl ? (m != (int)strlen(pl) || memcmp(dec, pl, (size_t)m + 1)) :
+			 m != -1) {
+			lwsl_err("%s: strict base64url '%s': %d\n", __func__,
+				 e, m);
+			fails++;
+		}
+
+		/* in place, as the JOSE code may use it */
+
+		lws_strncpy(dec, e, sizeof(dec));
+		m = lws_b64_decode_string_len_url_strict(dec, (int)strlen(e),
+						dec, os ? os : (int)sizeof(dec));
+		if (pl ? (m != (int)strlen(pl) || memcmp(dec, pl, (size_t)m + 1)) :
+			 m != -1) {
+			lwsl_err("%s: strict base64url '%s' in place: %d\n",
+				 __func__, e, m);
+			fails++;
+		}
+	}
+
+	/* a length that isn't there is refused */
+
+	if (lws_b64_decode_string_len_url_strict("YWJj", -1, dec, sizeof(dec)) != -1 ||
+	    lws_b64_decode_string_len_url_strict("YWJj", 4, dec, 0) != -1 ||
+	    lws_b64_decode_string_len_url_strict("YWJj", 4, dec, -1) != -1) {
+		lwsl_err("%s: strict base64url bounds test failed\n", __func__);
+		fails++;
 	}
 
 	if (fails) {

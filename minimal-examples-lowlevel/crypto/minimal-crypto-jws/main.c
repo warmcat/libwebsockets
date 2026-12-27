@@ -318,8 +318,17 @@ int main(int argc, const char **argv)
 				goto bail1;
 			}
 		} else {
-			if (lws_jws_sig_confirm_compact_b64(in,
-					lws_concat_used(temp, (unsigned int)temp_len),
+			/*
+			 * A compact JWS is base64url and dots, nothing else:
+			 * the newline that an editor or echo left after it is
+			 * not part of it
+			 */
+			while (n > 0 && (in[n - 1] == '\n' ||
+					 in[n - 1] == '\r' ||
+					 in[n - 1] == ' ' || in[n - 1] == '\t'))
+				n--;
+
+			if (lws_jws_sig_confirm_compact_b64(in, (size_t)n,
 					&map, &jwk, context,
 					lws_concat_temp(temp, temp_len),
 					&temp_len) < 0) {

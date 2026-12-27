@@ -57,6 +57,10 @@ Selftests for the JOSE apis: JWK, JWS and JWE
    - the payload is one whole JSON object, and nothing past its length is
      read
 
+   - a signed token has one spelling: another last character of the
+     signature, padding, whitespace or the original base64 alphabet in any
+     part doesn't validate
+
 ## build
 
 ```

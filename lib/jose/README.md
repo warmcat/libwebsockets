@@ -18,6 +18,12 @@ JWA is a set of recommendations for which combinations of algorithms
 are deemed desirable and secure, which implies what must be done for
 useful implementations of JWS, JWE and JWK.
 
+The base64url parts of a JWS or JWE are decoded strictly, as RFC7515 has
+them: no `=` padding, whitespace, `+` or `/`, and no stray bits in a part's
+last character.  A token then has exactly one spelling, which matters if you
+tell tokens apart by their text, eg, to revoke one.  JWK members are still
+decoded leniently.
+
 ## Supported algorithms
 
 ### Supported keys

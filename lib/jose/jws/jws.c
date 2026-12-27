@@ -138,7 +138,7 @@ append_string:
 	args->jws->map_b64.len[m] += ctx->npos;
 
 	if (reason == LEJPCB_VAL_STR_END) {
-		n = lws_b64_decode_string_len(
+		n = lws_b64_decode_string_len_url_strict(
 			(const char *)args->jws->map_b64.buf[m],
 			(int)args->jws->map_b64.len[m],
 			(char *)args->temp, *args->temp_len);
@@ -378,8 +378,17 @@ lws_jws_compact_decode(const char *in, int len, struct lws_jws_map *map,
 
 	while (m < blocks) {
 		if ((int)map_b64->len[m]) {
-			n = lws_b64_decode_string_len(map_b64->buf[m], (int)map_b64->len[m],
-						      out, *out_len);
+			/*
+			 * RFC7515 2: each part is base64url without padding,
+			 * whitespace or anything else.  The general decoder
+			 * takes all of those and ignores unused trailing bits,
+			 * so one signed token had many spellings, eg, three
+			 * other last characters for an HS256 signature: a
+			 * token revoked by its text came back as another.
+			 */
+			n = lws_b64_decode_string_len_url_strict(
+					map_b64->buf[m], (int)map_b64->len[m],
+					out, *out_len);
 			if (n < 0) {
 				lwsl_err("%s: b64 decode failed len %d\n",
 							__func__, (int)map_b64->len[m]);
@@ -413,7 +422,8 @@ lws_jws_compact_decode_map(struct lws_jws_map *map_b64, struct lws_jws_map *map,
 
 	for (n = 0; n < LWS_JWS_MAX_COMPACT_BLOCKS; n++) {
 		if ((int)map_b64->len[n]) {
-			dec = lws_b64_decode_string_len(map_b64->buf[n],
+			dec = lws_b64_decode_string_len_url_strict(
+							map_b64->buf[n],
 							(int)map_b64->len[n],
 							out, *out_len);
 			if (dec < 0) {
@@ -1145,8 +1155,10 @@ lws_jws_all_cb(struct lejp_ctx *ctx, char reason)
 		if (a->temp_left > INT_MAX)
 			break;
 
-		n = lws_b64_decode_string_len(*a->b64, (int)*a->b64_len,
-					      a->temp, (int)a->temp_left);
+		n = lws_b64_decode_string_len_url_strict(*a->b64,
+							 (int)*a->b64_len,
+							 a->temp,
+							 (int)a->temp_left);
 		if (n <= 0) {
 			lwsl_notice("%s: bad base64 in %s\n", __func__,
 				    ctx->path);

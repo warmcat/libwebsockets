@@ -262,7 +262,17 @@ int main(int argc, const char **argv)
 								 __func__);
 				goto bail1;
 			}
-		} else
+		} else {
+			/*
+			 * A compact JWE is base64url and dots, nothing else:
+			 * the newline that an editor or echo left after it is
+			 * not part of it
+			 */
+			while (n > 0 && (in[n - 1] == '\n' ||
+					 in[n - 1] == '\r' ||
+					 in[n - 1] == ' ' || in[n - 1] == '\t'))
+				n--;
+
 			/*
 			 * converts a compact serialization to b64 + decoded maps
 			 * held in jws
@@ -275,6 +285,7 @@ int main(int argc, const char **argv)
 					 __func__);
 				goto bail1;
 			}
+		}
 
 		/*
 		 * Do the crypto according to what we parsed into the jose
