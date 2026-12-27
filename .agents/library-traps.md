@@ -408,9 +408,22 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    auth server's tokens carry `"pur":"sso"` (`LWS_JWT_AUTH_PURPOSE_SSO`):
    tests minting session tokens for lws-login or the auth server must
    include it.  `lws_json_simple_find()` ignores JSON
-   structure, so a claim stays unforgeable only because the signer
-   purifies sub and refuses `"pur":` elsewhere: a new free-text claim in
-   `jwt_sign_cookie_value()` needs the same treatment.
+   structure (first textual `"name":` at any depth, even a top-level key
+   spelled `"\"name"`).  `lws_jwt_token_sanity()` no longer uses it: it
+   parses with lejp and takes only top-level members.  But the cookie
+   reader's `pur` and `ext`, the interceptor's `sub` / `iat` and the OTA
+   manifest reads still do, so those claims stay unforgeable only because
+   the signer purifies sub and refuses `"pur":` elsewhere: a new free-text
+   claim in `jwt_sign_cookie_value()` needs the same treatment.  Don't
+   use it on tokens an outside issuer shaped.
+ - **JWS / JWE parts decode with `lws_b64_decode_string_len_url_strict()`**
+   (one spelling per token).  JOSE header members (jose.c) and JWK members
+   must stay on the general decoder: `x5c` is plain base64, and
+   `lws_jose_render()` and the ECDH-ES code write `apu` / `apv` / `iv` /
+   `tag` with `=` padding.
+ - **JWT numbers go through `lws_jwt_json_u64()`**, never `atol()` /
+   `atoi()` on `ctx->buf`: those turn `-1` into the largest unsigned
+   value, stop at the `e` of `1e30`, and are undefined on overflow.
  - **A Location built from `WSI_TOKEN_*_URI` needs a backslash check:**
    the URI parser decodes `%5C` to `\` and keeps it while collapsing `//`,
    and browsers follow `/\host` as `//host` (G-173).
@@ -1009,7 +1022,11 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    (document 0, array 1, element 2); a string value adds one.  A middle
    `*` in a match pattern stops at `.` or `[`.  `path_match` is not
    cleared when nothing matches, so a stale match can survive into the
-   next key (policy-json.c checks depth for this, G-395).
+   next key (policy-json.c checks depth for this, G-395).  The same way,
+   the elements of `"x":[1,2]` arrive with `path_match` still at `x`
+   unless `x[]` is in the path list: a scalar claim's callback must check
+   `ctx->sp` (0 for the value of a top-level member; a number in an array
+   below it has 1).
 
 ## lws_struct
 
