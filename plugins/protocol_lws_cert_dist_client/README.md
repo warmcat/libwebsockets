@@ -11,6 +11,8 @@ This is the client-side protocol plugin for the certificate distribution system.
 - Implements a UDS (Unix Domain Socket) IPC mechanism (`lws-cert-dist-stub`) for secure communication between the unprivileged process and the privileged stub.
 - Atomic symlink updates when new certificates are received.
 
+The server can also issue a cert for a key its host made and keeps ([Certs whose private key the client holds](../protocol_lws_cert_dist_server/README-client-key.md)).  This client has no such mode; npro's `npro certdist` does.
+
 ## Configuration PVOs (Per-VHost Options)
 
 | Name | Meaning | Default |

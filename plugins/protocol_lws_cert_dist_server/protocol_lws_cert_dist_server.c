@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 
 struct vhd_cert_dist_server {
 	struct lws_context                  *cx;
@@ -97,6 +98,17 @@ struct pss_cert_dist_server {
 	char                                hash[65];
 
 	char                                *peer; /* client cert DER, hex */
+
+	/*
+	 * A client that holds its cert's private key sends its CSR: the last
+	 * one it sent on this link, and whether the ACME client was told that
+	 * it is waiting
+	 */
+	char                                *csr;
+	char                                csr_told;
+	/* the start of the stub's answer, for what it says about the CSR */
+	char                                head[256];
+	size_t                              head_len;
 };
 
 /* a client cert bigger than this is not one we issued */
@@ -178,6 +190,33 @@ cert_dist_valid_hash(const char *s, size_t len)
 		if (!((s[n] >= '0' && s[n] <= '9') ||
 		      (s[n] >= 'a' && s[n] <= 'f') ||
 		      (s[n] >= 'A' && s[n] <= 'F')))
+			return 0;
+
+	return 1;
+}
+
+/*
+ * A client that holds its cert's private key sends us its CSR, as the
+ * base64url of its DER, the way it goes on to the CA.  It is carried in JSON
+ * and filed under the pki root as it is, so it is only ever those characters,
+ * and no more of them than the ACME client can send on (its
+ * ACME_CSR_B64_MAX): enough for an RSA 4096 or EC key.
+ */
+#define CDS_CSR_MAX 2048
+
+static int
+cert_dist_valid_csr(const char *s, size_t len)
+{
+	size_t n;
+
+	if (!len || len > CDS_CSR_MAX)
+		return 0;
+
+	for (n = 0; n < len; n++)
+		if (!((s[n] >= 'A' && s[n] <= 'Z') ||
+		      (s[n] >= 'a' && s[n] <= 'z') ||
+		      (s[n] >= '0' && s[n] <= '9') ||
+		      s[n] == '-' || s[n] == '_'))
 			return 0;
 
 	return 1;
@@ -374,6 +413,7 @@ static const char * const stub_req_paths[] = {
 	"domain",
 	"hash",
 	"peer",
+	"csr",
 };
 
 enum stub_req_paths_enum {
@@ -382,6 +422,7 @@ enum stub_req_paths_enum {
 	STUB_DOMAIN,
 	STUB_HASH,
 	STUB_PEER,
+	STUB_CSR,
 };
 
 struct stub_req_args {
@@ -396,6 +437,10 @@ struct stub_req_args {
 	char                                peer[(2 * CDS_DER_MAX) + 1];
 	size_t                              peer_len;
 	char                                peer_overflow;
+	/* the CSR the client sent, if it sent one */
+	char                                csr[CDS_CSR_MAX + 1];
+	size_t                              csr_len;
+	char                                csr_overflow;
 };
 
 /*
@@ -458,6 +503,19 @@ stub_req_cb(struct lejp_ctx *ctx, char reason)
 		return 0;
 	}
 
+	/* and so is a CSR */
+	if ((reason == LEJPCB_VAL_STR_CHUNK || reason == LEJPCB_VAL_STR_END) &&
+	    ctx->path_match - 1 == STUB_CSR) {
+		if (a->csr_len + ctx->npos >= sizeof(a->csr)) {
+			a->csr_overflow = 1;
+			return 0;
+		}
+		memcpy(a->csr + a->csr_len, ctx->buf, ctx->npos);
+		a->csr_len += ctx->npos;
+		a->csr[a->csr_len] = '\0';
+		return 0;
+	}
+
 	if (reason == LEJPCB_VAL_STR_END) {
 		switch (ctx->path_match - 1) {
 		case STUB_SECRET:
@@ -514,6 +572,63 @@ cds_stub_req_release(struct pss_stub_server *pss)
 	lws_explicit_bzero(&pss->args, sizeof(pss->args));
 }
 
+/* PEM as the content of a JSON string.  Returns where it got to. */
+
+static char *
+cds_stub_reply_pem(char *p, char *end, const char *src)
+{
+	while (src && *src && p < end - 4) {
+		if (*src == '\n') { *p++ = '\\'; *p++ = 'n'; }
+		else if (*src == '\r') { *p++ = '\\'; *p++ = 'r'; }
+		else if (*src == '"') { *p++ = '\\'; *p++ = '"'; }
+		else *p++ = *src;
+		src++;
+	}
+
+	return p;
+}
+
+/*
+ * Answer a request: {"subdomain":"<name>",<extra>"fullchain":"<chain>",
+ * "privkey":"<key>"}.  chain and key may be NULL, for none.  extra is any
+ * members that go before them, each followed by a comma, or "": the parent
+ * looks for "csr" among them in the start of the answer.
+ */
+
+static int
+cds_stub_reply(struct pss_stub_server *pss, const char *extra,
+	       const char *chain, const char *key)
+{
+	size_t jlen = (chain ? strlen(chain) * 2 : 0) +
+		      (key ? strlen(key) * 2 : 0) + strlen(extra) + 512;
+	char *p, *end;
+
+	pss->response = malloc(LWS_PRE + jlen);
+	if (!pss->response)
+		return -1;
+
+	p = pss->response + LWS_PRE;
+	end = p + jlen;
+	p += lws_snprintf(p, lws_ptr_diff_size_t(end, p),
+			  "{\"subdomain\":\"%s\",%s\"fullchain\":\"",
+			  pss->args.subdomain, extra);
+	p = cds_stub_reply_pem(p, end, chain);
+	p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "\",\"privkey\":\"");
+	p = cds_stub_reply_pem(p, end, key);
+	p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "\"}");
+
+	pss->response_len = (int)(p - (pss->response + LWS_PRE));
+	pss->response_pos = 0;
+
+	/*
+	 * We are inside the writeable that generated it: ask for another one
+	 * to actually send it, or the requester never hears back
+	 */
+	lws_callback_on_writable(pss->args.wsi);
+
+	return 0;
+}
+
 /*
  * Answer a request with nothing: the same reply as for an unchanged cert,
  * which the client already treats as nothing to install.
@@ -529,22 +644,265 @@ cds_stub_req_release(struct pss_stub_server *pss)
 static int
 cds_stub_reply_nothing(struct pss_stub_server *pss)
 {
-	pss->response = malloc(LWS_PRE + 256);
-	if (!pss->response)
-		return -1;
+	return cds_stub_reply(pss, "", NULL, NULL);
+}
 
-	pss->response_len = lws_snprintf(pss->response + LWS_PRE, 256,
-			"{\"subdomain\":\"%s\",\"fullchain\":\"\",\"privkey\":\"\"}",
-			pss->args.subdomain);
-	pss->response_pos = 0;
+/* 1 if the client already has this chain, going by the hash it sent */
+
+static int
+cds_hash_is_of(const char *hash, const char *chain)
+{
+	unsigned char digest[20];
+	char current[41];
+
+	if (!hash[0])
+		return 0;
 
 	/*
-	 * We are inside the writeable that generated it: ask for another one
-	 * to actually send it, or the requester never hears back
+	 * The client hashes the fullchain.pem it installed from us, so it is
+	 * the same chain we hash here
 	 */
-	lws_callback_on_writable(pss->args.wsi);
+	lws_SHA1((unsigned char *)chain, strlen(chain), digest);
+	lws_hex_from_byte_array(digest, 20, current, sizeof(current));
+
+	return strlen(current) == strlen(hash) &&
+	       !lws_timingsafe_bcmp(current, hash, (uint32_t)strlen(current));
+}
+
+/*
+ * Certs whose private key their client holds
+ *
+ * The host a cert is for can keep the cert's private key to itself: it makes
+ * the key and a CSR for it, sends us the CSR, and is sent the cert chain once
+ * the ACME client has had it issued.  There is then no key of the cert's here
+ * to send, and we never look for one.
+ *
+ * The admin says so per cert, in the dnssec monitor, which notes it with
+ *
+ *   <pki_root>/domains/<domain>/conf.d/<name>.client-key
+ *
+ * and keeps what is going on with such a cert in files next to its certs
+ * (see plugins/protocol_lws_dht_dnssec_monitor/monitor-csr.c):
+ *
+ *   <pki_root>/domains/<domain>/certs/production/csr/<name>.csr
+ *	the CSR waiting to be issued, which is the client's latest: we file
+ *	it there
+ *   .../csr/<name>.issued
+ *	the CSR the cert was issued for.  The chain goes only to a client that
+ *	sent that CSR, so it is the cert for the key it holds.
+ *   .../csr/<name>.renew
+ *	the admin wants the cert reissued: only the client can start that,
+ *	with a new CSR, so we tell it
+ *
+ * A wildcard's key is good for every host in the domain: it is never one
+ * host's own, and stays ours.
+ */
+
+/* 1 if name's client holds its key, 0 if we do, -1 if we can't tell */
+
+static int
+cds_client_holds_key(const char *pki_root, const char *domain,
+		     const char *name)
+{
+	char path[512];
+	struct stat st;
+
+	if (cert_dist_is_wildcard(name))
+		return 0;
+
+	if ((size_t)lws_snprintf(path, sizeof(path), "%s/domains/%s/conf.d/"
+				 "%s.client-key", pki_root, domain, name) >=
+							sizeof(path) - 1)
+		return -1;
+
+	if (!stat(path, &st))
+		return 1;
+
+	/* only "it isn't there" says the key is ours */
+	return errno == ENOENT ? 0 : -1;
+}
+
+/* the path of name's file of that kind.  Nonzero if it doesn't fit. */
+
+static int
+cds_csr_path(const struct vhd_cert_dist_server *vhd,
+	     const struct stub_req_args *a, const char *kind, char *path,
+	     size_t len)
+{
+	return (size_t)lws_snprintf(path, len, "%s/domains/%s/certs/production/"
+				    "csr/%s.%s", vhd->pki_root, a->domain,
+				    a->subdomain, kind) >= len - 1;
+}
+
+/* 1 if the file of that kind holds exactly the CSR the client sent */
+
+static int
+cds_csr_filed_as(const struct vhd_cert_dist_server *vhd,
+		 const struct stub_req_args *a, const char *kind)
+{
+	char path[512], buf[CDS_CSR_MAX + 1];
+	ssize_t n;
+	int fd;
+
+	if (cds_csr_path(vhd, a, kind, path, sizeof(path)))
+		return 0;
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+
+	n = read(fd, buf, sizeof(buf));
+	close(fd);
+
+	return n > 0 && (size_t)n == a->csr_len && !memcmp(buf, a->csr, a->csr_len);
+}
+
+static int
+cds_csr_exists(const struct vhd_cert_dist_server *vhd,
+	       const struct stub_req_args *a, const char *kind)
+{
+	char path[512];
+	struct stat st;
+
+	return !cds_csr_path(vhd, a, kind, path, sizeof(path)) &&
+	       !lstat(path, &st);
+}
+
+/*
+ * File the CSR the client sent as the one waiting, in place of any that was.
+ * It goes into a sibling made O_EXCL | O_NOFOLLOW and renamed over the
+ * target, so nobody reads half of one, and a symlink at either path can't
+ * send the write elsewhere.  The dnssec monitor made the dir when the admin
+ * gave the key to the client.
+ */
+
+static int
+cds_csr_file(const struct vhd_cert_dist_server *vhd,
+	     const struct stub_req_args *a)
+{
+	char path[512], tmp[512];
+	ssize_t n;
+	int fd;
+
+	if (cds_csr_path(vhd, a, "csr", path, sizeof(path)) ||
+	    cds_csr_path(vhd, a, "csr.new", tmp, sizeof(tmp)))
+		return 1;
+
+	/* one left by a write that didn't finish */
+	unlink(tmp);
+
+	fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+	if (fd < 0) {
+		lwsl_err("%s: unable to create %s: errno %d\n", __func__, tmp,
+			 errno);
+		return 1;
+	}
+
+	n = write(fd, a->csr, a->csr_len);
+	if (close(fd) || n != (ssize_t)a->csr_len || rename(tmp, path)) {
+		lwsl_err("%s: unable to file %s: errno %d\n", __func__, path,
+			 errno);
+		unlink(tmp);
+		return 1;
+	}
 
 	return 0;
+}
+
+/*
+ * 1 if the cert that leads the chain is in the last quarter of its validity,
+ * which is when the ACME client renews the certs whose keys are ours (see
+ * plugins/protocol_lws_acme_client/acme-renew.c), or we can't tell
+ */
+
+static int
+cds_chain_is_aging(const char *chain)
+{
+	union lws_tls_cert_info_results from, to;
+	struct lws_x509_cert *x = NULL;
+	int ret = 1;
+
+	if (lws_x509_create(&x))
+		return 1;
+
+	if (!lws_x509_parse_from_pem(x, chain, strlen(chain) + 1) &&
+	    !lws_x509_info(x, LWS_TLS_CERT_INFO_VALIDITY_FROM, &from, 0) &&
+	    !lws_x509_info(x, LWS_TLS_CERT_INFO_VALIDITY_TO, &to, 0)) {
+		int left = (int)((to.time - time(NULL)) / (24 * 3600)),
+		    total = (int)((to.time - from.time) / (24 * 3600));
+
+		ret = total && left <= total / 4;
+	}
+
+	lws_x509_destroy(&x);
+
+	return ret;
+}
+
+/*
+ * Answer the client of a cert whose key it holds.  It says, each a member
+ * before the chain:
+ *
+ *   "csr"	if the client sent a CSR, what became of it: "issued", the
+ *		cert we have is for it, and the chain follows unless the
+ *		client has it; "waiting", it is filed for the ACME client; or
+ *		"refused", we couldn't file it
+ *   "key"	"client"
+ *   "renew"	true if the client should make a new key and send its CSR now:
+ *		there is no cert, or it is aging, or the admin wants it
+ *		reissued, and no CSR is waiting already
+ *
+ * and "privkey" is always empty.  A client that sent no CSR gets no chain: it
+ * may be one that doesn't know the key is its own to make, and would have
+ * nothing to use the cert with.
+ */
+
+static int
+cds_stub_reply_client_key(struct vhd_cert_dist_server *vhd,
+			  struct pss_stub_server *pss)
+{
+	struct stub_req_args *a = &pss->args;
+	const char *status = NULL;
+	char path[512], extra[96];
+	int renew, send = 0, ret;
+	char *chain;
+
+	lws_snprintf(path, sizeof(path), "%s/domains/%s/certs/production/crt/"
+		     "%s-latest-fullchain.crt", vhd->pki_root, a->domain,
+		     a->subdomain);
+	chain = read_pem_file(path);
+
+	if (a->csr_len) {
+		if (chain && cds_csr_filed_as(vhd, a, "issued")) {
+			status = "issued";
+			send = !cds_hash_is_of(a->hash, chain);
+		} else if (cds_csr_filed_as(vhd, a, "csr"))
+			status = "waiting";
+		else if (!cds_csr_file(vhd, a)) {
+			lwsl_notice("%s: filed the CSR from %s\n", __func__,
+				    a->subdomain);
+			status = "waiting";
+		} else
+			status = "refused";
+	}
+
+	renew = !cds_csr_exists(vhd, a, "csr") &&
+		(!chain || cds_chain_is_aging(chain) ||
+		 cds_csr_exists(vhd, a, "renew"));
+
+	lws_snprintf(extra, sizeof(extra), "%s%s%s\"key\":\"client\","
+		     "\"renew\":%s,", status ? "\"csr\":\"" : "",
+		     status ? status : "", status ? "\"," : "",
+		     renew ? "true" : "false");
+
+	if (send)
+		lwsl_notice("%s: distributing %s, for the key it holds\n",
+			    __func__, a->subdomain);
+
+	ret = cds_stub_reply(pss, extra, send ? chain : NULL, NULL);
+	free(chain);
+
+	return ret;
 }
 
 static int
@@ -619,6 +977,14 @@ callback_cert_dist_server_stub(struct lws *wsi, enum lws_callback_reasons reason
 			return -1;
 		}
 
+		/* our parent checked it before it sent it on, like the names */
+		if (pss->args.csr_overflow ||
+		    (pss->args.csr_len &&
+		     !cert_dist_valid_csr(pss->args.csr, pss->args.csr_len))) {
+			lwsl_err("%s: Bad CSR\n", __func__);
+			return -1;
+		}
+
 		/*
 		 * Authorisation: the peer authenticated with a cert its CN
 		 * says is for <subdomain>, but that alone must not be enough
@@ -633,8 +999,40 @@ callback_cert_dist_server_stub(struct lws *wsi, enum lws_callback_reasons reason
 					    &pss->args))
 			return cds_stub_reply_nothing(pss);
 
+		/*
+		 * Whose the cert's private key is.  If we can't tell, it gets
+		 * nothing: not a key that may no longer be the cert's, nor a
+		 * CSR filed for a cert the ACME client makes the key for.
+		 */
+		switch (cds_client_holds_key(vhd->pki_root, pss->args.domain,
+					     pss->args.subdomain)) {
+		case 0:
+			break;
+		case 1:
+			return cds_stub_reply_client_key(vhd, pss);
+		default:
+			lwsl_err("%s: unable to tell who holds the key of %s: "
+				 "errno %d\n", __func__, pss->args.subdomain,
+				 errno);
+			return cds_stub_reply_nothing(pss);
+		}
+
+		if (pss->args.csr_len) {
+			/*
+			 * The client thinks it holds the key, and we were told
+			 * that we do: it must not be sent ours, nor is its CSR
+			 * anything the ACME client would use
+			 */
+			lwsl_notice("%s: %s sent a CSR, but the key of its "
+				    "cert is ours\n", __func__,
+				    pss->args.subdomain);
+			return cds_stub_reply(pss, "\"csr\":\"refused\","
+					      "\"key\":\"server\",", NULL, NULL);
+		}
+
 		{
 			char *cert_buf = NULL, *key_buf = NULL;
+			int ret;
 
 			if (cds_read_domain_cert(lws_get_context(wsi),
 						 vhd->pki_root, pss->args.domain,
@@ -645,68 +1043,21 @@ callback_cert_dist_server_stub(struct lws *wsi, enum lws_callback_reasons reason
 				return cds_stub_reply_nothing(pss);
 			}
 
-			/*
-			 * The client hashes the fullchain.pem it installed
-			 * from us, so it is the same chain we hash here
-			 */
-			if (pss->args.hash[0]) {
-				unsigned char digest[20];
-				char current_hash[41];
-				lws_SHA1((unsigned char *)cert_buf, strlen(cert_buf), digest);
-				lws_hex_from_byte_array(digest, 20, current_hash, sizeof(current_hash));
-				if (strlen(current_hash) == strlen(pss->args.hash) && !lws_timingsafe_bcmp(current_hash, pss->args.hash, (uint32_t)strlen(current_hash))) {
-					lwsl_notice("%s: Hash matches %s, returning unchanged\n", __func__, pss->args.hash);
-					free(cert_buf);
-					lws_explicit_bzero(key_buf, strlen(key_buf));
-					free(key_buf);
-
-					return cds_stub_reply_nothing(pss);
-				}
-			}
-
-			{
-				size_t jlen = (strlen(cert_buf) * 2) + (strlen(key_buf) * 2) + 512;
-				char *p, *end, *src;
-
-				pss->response = malloc(LWS_PRE + jlen);
-				if (!pss->response) {
-					lws_explicit_bzero(key_buf, strlen(key_buf));
-					free(key_buf);
-					free(cert_buf);
-
-					return -1;
-				}
-
-				p = pss->response + LWS_PRE;
-				end = pss->response + LWS_PRE + jlen;
-				p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "{\"subdomain\":\"%s\",\"fullchain\":\"", pss->args.subdomain);
-				src = cert_buf;
-				while (*src && p < end - 4) {
-					if (*src == '\n') { *p++ = '\\'; *p++ = 'n'; }
-					else if (*src == '\r') { *p++ = '\\'; *p++ = 'r'; }
-					else if (*src == '"') { *p++ = '\\'; *p++ = '"'; }
-					else *p++ = *src;
-					src++;
-				}
-				p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "\",\"privkey\":\"");
-				src = key_buf;
-				while (*src && p < end - 4) {
-					if (*src == '\n') { *p++ = '\\'; *p++ = 'n'; }
-					else if (*src == '\r') { *p++ = '\\'; *p++ = 'r'; }
-					else if (*src == '"') { *p++ = '\\'; *p++ = '"'; }
-					else *p++ = *src;
-					src++;
-				}
-				p += lws_snprintf(p, lws_ptr_diff_size_t(end, p), "\"}");
-				pss->response_len = (int)(p - (pss->response + LWS_PRE));
-				pss->response_pos = 0;
-				lwsl_notice("%s: Stub JSON response built (%d bytes), requesting write\n", __func__, pss->response_len);
-				lws_callback_on_writable(wsi);
+			if (cds_hash_is_of(pss->args.hash, cert_buf)) {
+				lwsl_notice("%s: Hash matches %s, returning unchanged\n", __func__, pss->args.hash);
+				ret = cds_stub_reply_nothing(pss);
+			} else {
+				ret = cds_stub_reply(pss, "", cert_buf, key_buf);
+				if (!ret)
+					lwsl_notice("%s: Stub JSON response built (%d bytes), requesting write\n", __func__, pss->response_len);
 			}
 
 			lws_explicit_bzero(key_buf, strlen(key_buf));
 			free(key_buf);
 			free(cert_buf);
+
+			if (ret)
+				return -1;
 		}
 		break;
 
@@ -735,8 +1086,48 @@ static const struct lws_protocols stub_protocols[] = {
 
 
 /*
- * We take the stub reply verbatim and have no interest in its contents, we
- * just forward it to the ws client that asked for it.
+ * How often a link whose client's CSR is waiting asks our stub again whether
+ * it is issued.  The cert appearing has us ask too, see cds_watch, but the
+ * CSR is only noted as issued a moment after that, and the cert's dir can be
+ * one that wasn't there to watch when we started.
+ */
+#define CDS_CSR_WAITING_US	(15 * LWS_US_PER_SEC)
+
+/*
+ * The stub has answered a request for a link.  If its client sent a CSR and
+ * the answer is that it is waiting, the ACME client is who it waits for: tell
+ * it, once for each CSR on the link, on the SMD class it takes its other
+ * requests on.  That reaches it when it runs in this process, as it does
+ * under lwsws; otherwise it finds the CSR at its next look at its certs,
+ * which is hourly.  And while it waits, ask the stub again now and then.
+ */
+
+static void
+cds_csr_answered(struct pss_cert_dist_server *pss)
+{
+	size_t alen = 0;
+	const char *v = pss->head_len ?
+		lws_json_simple_find(pss->head, pss->head_len, "\"csr\":",
+				     &alen) : NULL;
+
+	if (!pss->csr || !v || alen != 7 || strncmp(v, "waiting", 7))
+		return;
+
+#if defined(LWS_WITH_SYS_SMD)
+	if (!pss->csr_told &&
+	    !lws_smd_msg_printf(lws_get_context(pss->wsi), LWSSMDCL_CERTS,
+				"{\"acme\":\"csr-waiting\",\"domain\":\"%s\","
+				"\"common-name\":\"%s\"}", pss->domain,
+				pss->subdomain))
+		pss->csr_told = 1;
+#endif
+
+	lws_set_timer_usecs(pss->wsi, CDS_CSR_WAITING_US);
+}
+
+/*
+ * We take the stub reply verbatim and forward it to the ws client that asked
+ * for it.  All we look at in it is what it says about a CSR, at its start.
  *
  * The stub layer calls us with NULL / 0 exactly once when the request is
  * over, however it ended, which is where our handle for it dies.  The pss
@@ -752,10 +1143,20 @@ cert_dist_server_raw_cb(const char *in, size_t len, void *user)
 
 	if (!in) {
 		pss->stub_req = 0;
+		cds_csr_answered(pss);
 		/* the cert changed again while we were asking */
 		if (pss->needs_cert_update)
 			lws_callback_on_writable(pss->wsi);
 		return;
+	}
+
+	if (pss->head_len < sizeof(pss->head)) {
+		size_t n = sizeof(pss->head) - pss->head_len;
+
+		if (n > len)
+			n = len;
+		memcpy(pss->head + pss->head_len, in, n);
+		pss->head_len += n;
 	}
 
 	if (!pss->uds_rx) {
@@ -1148,19 +1549,29 @@ callback_cert_dist_server(struct lws *wsi, enum lws_callback_reasons reason,
 
 	case LWS_CALLBACK_TIMER:
 		if (vhd && pss->established && !pss->stub_req && !pss->needs_cert_update) {
-			/* Timer expired without getting a hash, fetch anyway */
+			/*
+			 * The client didn't send its hash in time: fetch
+			 * anyway.  Or its CSR is waiting: see if it is issued.
+			 */
 			pss->needs_cert_update = 1;
 			lws_callback_on_writable(wsi);
 		}
 		break;
 
 	case LWS_CALLBACK_RECEIVE:
-		if (vhd && pss->established && !pss->needs_cert_update) {
+		if (vhd && pss->established) {
 			/*
-			 * Expecting {"hash":"..."}.  lws only NUL-terminates
-			 * the ws rx buffer if the frame had a payload, so the
-			 * parse must be bounded by len; and we must not write
-			 * into the rx buffer either.
+			 * Expecting {"hash":"..."}, and from a client that
+			 * holds its cert's private key, also "csr":"...".
+			 * lws only NUL-terminates the ws rx buffer if the
+			 * frame had a payload, so the parse must be bounded
+			 * by len; and we must not write into the rx buffer
+			 * either.
+			 *
+			 * A client may send more than once on a link, eg, the
+			 * CSR for a new key once it hears the cert wants
+			 * renewing: what it sent last is what we ask our stub
+			 * about from then on.
 			 */
 			size_t alen = 0;
 			const char *h = in && len ?
@@ -1172,6 +1583,41 @@ callback_cert_dist_server(struct lws *wsi, enum lws_callback_reasons reason,
 					     sizeof(pss->hash));
 				lwsl_notice("%s: Received hash from client: %s\n", __func__, pss->hash);
 			}
+
+			h = in && len ?
+				lws_json_simple_find((const char *)in, len,
+						     "\"csr\":", &alen) : NULL;
+			if (h) {
+				char *csr;
+
+				/*
+				 * Not something to drop and answer as if it
+				 * had sent none: it would wait for a cert
+				 * nobody is getting it.  Nor is the start of
+				 * one, from a message that came in pieces.
+				 */
+				if (!cert_dist_valid_csr(h, alen) ||
+				    h + alen >= (const char *)in + len ||
+				    h[alen] != '"') {
+					lwsl_wsi_warn(wsi, "%s: bad CSR from "
+						      "%s\n", __func__,
+						      pss->subdomain);
+					lws_close_reason(wsi,
+						LWS_CLOSE_STATUS_POLICY_VIOLATION,
+						(unsigned char *)"Bad CSR", 7);
+					return -1;
+				}
+
+				csr = malloc(alen + 1);
+				if (!csr)
+					return -1;
+				memcpy(csr, h, alen);
+				csr[alen] = '\0';
+				free(pss->csr);
+				pss->csr = csr;
+				pss->csr_told = 0;
+			}
+
 			/* Cancel timer and fetch */
 			lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
 			pss->needs_cert_update = 1;
@@ -1183,6 +1629,8 @@ callback_cert_dist_server(struct lws *wsi, enum lws_callback_reasons reason,
 		if (pss) {
 			free(pss->peer);
 			pss->peer = NULL;
+			free(pss->csr);
+			pss->csr = NULL;
 		}
 		if (vhd && pss && pss->established) {
 			lws_dll2_remove(&pss->list);
@@ -1244,7 +1692,8 @@ callback_cert_dist_server(struct lws *wsi, enum lws_callback_reasons reason,
 			}
 
 			const char *sec = lws_stub_get_secret(vhd->stub_mgr);
-			size_t txl = 512 + strlen(pss->peer);
+			size_t txl = 512 + strlen(pss->peer) +
+				     (pss->csr ? strlen(pss->csr) + 16 : 0);
 			char *tx = malloc(txl);
 
 			if (!tx)
@@ -1253,17 +1702,20 @@ callback_cert_dist_server(struct lws *wsi, enum lws_callback_reasons reason,
 			/*
 			 * subdomain and domain came from the client cert CN
 			 * and passed cert_dist_valid_name(), hash passed
-			 * cert_dist_valid_hash(), and peer is our own hex, so
-			 * none of them can contain anything needing JSON
-			 * escaping here
+			 * cert_dist_valid_hash(), csr cert_dist_valid_csr(),
+			 * and peer is our own hex, so none of them can
+			 * contain anything needing JSON escaping here
 			 */
 			lwsl_notice("%s: Requesting cert for %s from server UDS stub\n", __func__, pss->subdomain);
 			lws_snprintf(tx, txl,
 				"{\"secret\":\"%s\",\"subdomain\":\"%s\","
-				"\"domain\":\"%s\",\"peer\":\"%s\"%s%s%s}",
+				"\"domain\":\"%s\",\"peer\":\"%s\"%s%s%s%s%s%s}",
 				sec ? sec : "", pss->subdomain, pss->domain,
 				pss->peer, pss->hash[0] ? ",\"hash\":\"" : "",
-				pss->hash, pss->hash[0] ? "\"" : "");
+				pss->hash, pss->hash[0] ? "\"" : "",
+				pss->csr ? ",\"csr\":\"" : "",
+				pss->csr ? pss->csr : "", pss->csr ? "\"" : "");
+			pss->head_len = 0;
 
 			pss->stub_req = lws_stub_request_h(vhd->stub_mgr, tx,
 							   NULL, 0, NULL,

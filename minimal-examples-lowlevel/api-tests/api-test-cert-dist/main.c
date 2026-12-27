@@ -47,6 +47,20 @@
  *  - wild: trusted, and provisioned for the wildcard itself, _.example.com.
  *    It must get the wildcard's cert and key.
  *
+ * Once those are through, node4's cert becomes one whose private key its
+ * client holds, and a sixth link plays that client: we speak the protocol on
+ * it ourselves, with node4's client cert, since the lws client has no such
+ * mode.  Before the server is told the key is the client's, its CSR must be
+ * refused.  After, the CSR must be filed for the ACME client, which must be
+ * told; the cert must only be sent once that CSR is noted as the one it was
+ * issued for, and never with a key, though one is lying there; a client that
+ * has the cert must not be sent it again; the client must be told when the
+ * admin wants a reissue; a new CSR must replace the one waiting; a CSR that
+ * can't be one must end the link; a client that sends no CSR must get no
+ * cert; and when the server can't tell whose the key is, nobody gets
+ * anything.  The lws client's own node4 link is up all the while, and must
+ * still end with nothing.
+ *
  * A tls server vhost, node1-svc, serves node1's installed fullchain.pem and
  * privkey.pem.  The stub writes those as files the vhost may not be able to
  * read, eg, after lwsws dropped its privileges, so once a pair is installed
@@ -85,6 +99,10 @@ extern const lws_plugin_protocol_t * const composed_cds, * const composed_cdc;
  */
 static const lws_plugin_protocol_t *composed_plugins[3];
 static const struct lws_protocols *pprotocols[3];
+
+/* the server and port the links are made to */
+static const char *server = "localhost";
+static int port = 7681;
 
 static void
 compose_plugins(void)
@@ -515,6 +533,362 @@ check_install_layout(void)
 	       !stat(path, &s) && S_ISDIR(s.st_mode) && !(s.st_mode & 077));
 }
 
+/*
+ * The client for node4 that holds its cert's private key: what it sends is
+ * {"hash":"<of the chain it has>","csr":"<base64url of the CSR's DER>"}, and
+ * every answer is kept for the phases to look at.
+ */
+
+#define NODE4_CSR1	"MIIBCzCBsgIBADAeMRwwGgYDVQQDDBNub2RlNC5leGFtcGxlLmNvbTBZ_-1"
+#define NODE4_CSR2	"MIIBCzCBsgIBADAeMRwwGgYDVQQDDBNub2RlNC5leGFtcGxlLmNvbTBZ_-2"
+#define NODE4_MARK	"pki/domains/example.com/conf.d/" NODE4_NAME ".client-key"
+#define NODE4_CSR_DIR	"pki/domains/example.com/certs/production/csr"
+#define NODE4_VER	0
+
+static struct lws_vhost *sc_vh;
+static struct lws *sc_wsi;
+static char sc_tx[LWS_PRE + 512], sc_rx[PEM_MAX * 2];
+static size_t sc_tx_len, sc_rx_len;
+static int sc_answers, sc_wanted, sc_closes, sc_told, sc_up;
+
+static int
+sc_callback(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+	    void *in, size_t len)
+{
+	switch (reason) {
+	case LWS_CALLBACK_CLIENT_ESTABLISHED:
+		sc_up = 1;
+		lws_callback_on_writable(wsi);
+		break;
+
+	case LWS_CALLBACK_CLIENT_WRITEABLE:
+		if (!sc_tx_len)
+			break;
+		if (lws_write(wsi, (unsigned char *)sc_tx + LWS_PRE, sc_tx_len,
+			      LWS_WRITE_TEXT) < 0)
+			return -1;
+		sc_tx_len = 0;
+		break;
+
+	case LWS_CALLBACK_CLIENT_RECEIVE:
+		if (lws_is_first_fragment(wsi))
+			sc_rx_len = 0;
+		if (sc_rx_len + len >= sizeof(sc_rx))
+			return -1;
+		memcpy(sc_rx + sc_rx_len, in, len);
+		sc_rx_len += len;
+		sc_rx[sc_rx_len] = '\0';
+		if (lws_is_final_fragment(wsi) &&
+		    !lws_remaining_packet_payload(wsi))
+			sc_answers++;
+		break;
+
+	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+	case LWS_CALLBACK_CLIENT_CLOSED:
+		sc_wsi = NULL;
+		sc_up = 0;
+		sc_closes++;
+		break;
+
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+static const struct lws_protocols sc_protocols[] = {
+	{ "sc", sc_callback, 0, 4096, 0, NULL, 0 },
+	LWS_PROTOCOL_LIST_TERM
+};
+
+/* a link of its own, presenting node4's client cert */
+static int
+sc_connect(void)
+{
+	struct lws_client_connect_info i;
+
+	memset(&i, 0, sizeof(i));
+	i.context		= context;
+	i.vhost			= sc_vh;
+	i.address		= server;
+	i.host			= server;
+	i.origin		= server;
+	i.port			= port;
+	i.path			= "/";
+	i.protocol		= "lws-cert-dist-server";
+	i.local_protocol_name	= "sc";
+	i.ssl_connection	= LCCSCF_USE_SSL;
+	i.alpn			= "http/1.1";
+	i.pwsi			= &sc_wsi;
+
+	return !lws_client_connect_via_info(&i);
+}
+
+/* send msg, on the link there is or the one being made, and await an answer */
+static void
+sc_send(const char *msg)
+{
+	sc_tx_len = (size_t)lws_snprintf(sc_tx + LWS_PRE,
+					 sizeof(sc_tx) - LWS_PRE, "%s", msg);
+	sc_wanted = sc_answers + 1;
+	sc_rx_len = 0;
+	sc_rx[0] = '\0';
+	if (sc_up)
+		lws_callback_on_writable(sc_wsi);
+}
+
+/* 1 if the last answer has member name with that value */
+static int
+sc_says(const char *name, const char *value)
+{
+	char key[32];
+
+	lws_snprintf(key, sizeof(key), "\"%s\":", name);
+
+	return !lws_json_simple_strcmp(sc_rx, sc_rx_len, key, value);
+}
+
+static int
+sc_has(const char *name)
+{
+	char key[32];
+	size_t alen;
+
+	lws_snprintf(key, sizeof(key), "\"%s\":", name);
+
+	return !!lws_json_simple_find(sc_rx, sc_rx_len, key, &alen);
+}
+
+/* 1 if the last answer carries neither a chain nor a key */
+static int
+sc_empty(void)
+{
+	return !!strstr(sc_rx, "\"fullchain\":\"\",\"privkey\":\"\"}");
+}
+
+/* 1 if the last answer carries exactly that chain, and no key */
+static int
+sc_chain_is(const char *pem)
+{
+	const char *p = strstr(sc_rx, "\"fullchain\":\"");
+
+	if (!p)
+		return 0;
+	p += 13;
+
+	while (*pem) {
+		if (p[0] == '\\' && p[1] == 'n' && *pem == '\n')
+			p += 2;
+		else if (*p == *pem && *p != '\\' && *p != '"')
+			p++;
+		else
+			return 0;
+		pem++;
+	}
+
+	return !strcmp(p, "\",\"privkey\":\"\"}");
+}
+
+static int
+sc_filed(const char *kind, const char *csr)
+{
+	char path[256];
+
+	lws_snprintf(path, sizeof(path), "%s/" NODE4_CSR_DIR "/" NODE4_NAME
+		     ".%s", work, kind);
+
+	return csr ? file_is(path, csr) : exists(path);
+}
+
+/* what the cert distribution server tells the ACME client */
+static int
+sc_smd_cb(void *opaque, lws_smd_class_t c, lws_usec_t ts, void *buf,
+	  size_t len)
+{
+	if (!lws_json_simple_strcmp((const char *)buf, len, "\"acme\":",
+				    "csr-waiting") &&
+	    !lws_json_simple_strcmp((const char *)buf, len, "\"domain\":",
+				    APEX_NAME) &&
+	    !lws_json_simple_strcmp((const char *)buf, len, "\"common-name\":",
+				    NODE4_NAME))
+		sc_told++;
+
+	return 0;
+}
+
+/* the hash a client sends for the chain it has */
+static void
+sc_hash(const char *pem, char *hex, size_t len)
+{
+	unsigned char digest[20];
+
+	lws_SHA1((const unsigned char *)pem, strlen(pem), digest);
+	lws_hex_from_byte_array(digest, sizeof(digest), hex, len);
+}
+
+/*
+ * The phases after the lws client's: 1 once the phase is through, 0 while it
+ * waits, -1 if it failed
+ */
+static int
+sc_phase(void)
+{
+	char path[256], to[256], msg[256], hash[41];
+
+	/* each but the hold waits for the answer to what was last sent */
+	if (phase != 9 && phase != 14 && sc_answers < sc_wanted)
+		return 0;
+
+	switch (phase) {
+	case 7:
+		/* the server was not told the key is node4's own */
+		expect("CSR refused for a cert whose key is the server's",
+		       sc_says("csr", "refused") && sc_says("key", "server") &&
+		       sc_empty() && !sc_filed("csr", NULL));
+
+		/* the admin gives node4 its key, as the dnssec monitor does */
+		lws_snprintf(path, sizeof(path), "%s/" NODE4_CSR_DIR, work);
+		lws_snprintf(to, sizeof(to), "%s/" NODE4_MARK, work);
+		if (mkdir(path, 0700) || write_file(to, ""))
+			return -1;
+		sc_send("{\"csr\":\"" NODE4_CSR1 "\"}");
+		return 1;
+
+	case 8:
+		expect("CSR filed for the ACME client, nothing to send yet",
+		       sc_says("csr", "waiting") && sc_says("key", "client") &&
+		       sc_says("renew", "false") && sc_empty() &&
+		       sc_filed("csr", NODE4_CSR1));
+
+		/*
+		 * The ACME client has the cert stored... with a key beside
+		 * it, which it would not store, to see that it is never sent.
+		 * The CSR is not yet noted as the one it was issued for.
+		 */
+		if (publish_as(NODE4_NAME, NODE4_VER, 0, PUB_ALL))
+			return -1;
+		hold_until = lws_now_usecs() + HOLD_US;
+		return 1;
+
+	case 9:
+		if (strstr(sc_rx, "-----BEGIN") || !sc_up) {
+			expect("cert not sent before its CSR is noted as "
+			       "issued", 0);
+			return -1;
+		}
+		if (lws_now_usecs() < hold_until)
+			return 0;
+		expect("cert not sent before its CSR is noted as issued", 1);
+#if defined(LWS_WITH_SYS_SMD)
+		expect("the ACME client was told of the CSR, once",
+		       sc_told == 1);
+#endif
+
+		/* the dnssec monitor notes it: nothing else changes on disk */
+		lws_snprintf(path, sizeof(path), "%s/" NODE4_CSR_DIR "/"
+			     NODE4_NAME ".csr", work);
+		lws_snprintf(to, sizeof(to), "%s/" NODE4_CSR_DIR "/"
+			     NODE4_NAME ".issued", work);
+		if (rename(path, to))
+			return -1;
+		sc_wanted = sc_answers + 1;
+		return 1;
+
+	case 10:
+		/* the link that is up asks again by itself */
+		if (!sc_says("csr", "issued"))
+			return 0;
+		expect("cert pushed for the CSR it was issued for, no key",
+		       sc_chain_is(ver_cert[NODE4_VER]) &&
+		       sc_says("key", "client") && sc_says("renew", "false") &&
+		       !strstr(sc_rx, "PRIVATE KEY"));
+
+		sc_hash(ver_cert[NODE4_VER], hash, sizeof(hash));
+		lws_snprintf(msg, sizeof(msg), "{\"hash\":\"%s\",\"csr\":\""
+			     NODE4_CSR1 "\"}", hash);
+		sc_send(msg);
+		return 1;
+
+	case 11:
+		expect("cert the client has is not sent again",
+		       sc_says("csr", "issued") && sc_says("renew", "false") &&
+		       sc_empty());
+
+		/* the admin forces a reissue: only the client can start it */
+		lws_snprintf(path, sizeof(path), "%s/" NODE4_CSR_DIR "/"
+			     NODE4_NAME ".renew", work);
+		sc_hash(ver_cert[NODE4_VER], hash, sizeof(hash));
+		lws_snprintf(msg, sizeof(msg), "{\"hash\":\"%s\",\"csr\":\""
+			     NODE4_CSR1 "\"}", hash);
+		if (write_file(path, ""))
+			return -1;
+		sc_send(msg);
+		return 1;
+
+	case 12:
+		expect("client told the cert is to be reissued",
+		       sc_says("csr", "issued") && sc_says("renew", "true") &&
+		       sc_empty());
+
+		/* so it makes a new key, and sends the CSR for that */
+		sc_hash(ver_cert[NODE4_VER], hash, sizeof(hash));
+		lws_snprintf(msg, sizeof(msg), "{\"hash\":\"%s\",\"csr\":\""
+			     NODE4_CSR2 "\"}", hash);
+		sc_send(msg);
+		return 1;
+
+	case 13:
+		expect("new CSR filed, the cert still noted as the old one's",
+		       sc_says("csr", "waiting") && sc_says("renew", "false") &&
+		       sc_empty() && sc_filed("csr", NODE4_CSR2) &&
+		       sc_filed("issued", NODE4_CSR1));
+
+		/* what can't be a CSR is not taken for none */
+		sc_closes = 0;
+		sc_send("{\"csr\":\"../" NODE4_CSR1 "\"}");
+		return 1;
+
+	case 14:
+		if (!sc_closes)
+			return 0;
+		expect("a CSR that can't be one ends the link",
+		       sc_answers < sc_wanted && sc_filed("csr", NODE4_CSR2));
+
+		/* a client that doesn't know the key is its own to make */
+		if (sc_connect())
+			return -1;
+		sc_send("{\"hash\":\"0000000000000000000000000000000000000000\"}");
+		return 1;
+
+	case 15:
+#if defined(LWS_WITH_SYS_SMD)
+		expect("the ACME client was told of the new CSR, once",
+		       sc_told == 2);
+#endif
+		expect("no cert for a client that sends no CSR",
+		       !sc_has("csr") && sc_says("key", "client") &&
+		       sc_says("renew", "false") && sc_empty());
+
+		/* something that is neither "the client's" nor "ours" */
+		lws_snprintf(path, sizeof(path), "%s/" NODE4_MARK, work);
+		if (unlink(path) || symlink(NODE4_NAME ".client-key", path))
+			return -1;
+		sc_send("{\"csr\":\"" NODE4_CSR1 "\"}");
+		return 1;
+
+	case 16:
+		expect("nothing when whose the key is can't be told",
+		       !sc_has("csr") && !sc_has("key") && sc_empty() &&
+		       sc_filed("csr", NODE4_CSR2));
+		return 1;
+	}
+
+	return -1;
+}
+
+#define PHASES		17
+
 static void
 arm_deadline(int secs)
 {
@@ -729,10 +1103,40 @@ sul_check_cb(lws_sorted_usec_list_t *sul)
 
 		expect("junk renewal refused, nothing installed under its name",
 		       1);
+
+		/* node4's own client turns up, with a CSR */
+		if (sc_connect()) {
+			expect("connect the client that holds its key", 0);
+			done = 1;
+			lws_cancel_service(context);
+			return;
+		}
+		sc_send("{\"csr\":\"" NODE4_CSR1 "\"}");
 		phase++;
-		done = 1;
-		lws_cancel_service(context);
-		return;
+		arm_phase_deadline();
+		break;
+
+	default:
+		switch (sc_phase()) {
+		case 0:
+			break;
+		case 1:
+			phase++;
+			/* a link whose CSR waits asks again every 15s */
+			arm_deadline(phase == 10 ? RETRY_TIMEOUT_SECS :
+						   PHASE_TIMEOUT_SECS);
+			if (phase < PHASES)
+				break;
+			done = 1;
+			lws_cancel_service(context);
+			return;
+		default:
+			expect("the client that holds its key", 0);
+			done = 1;
+			lws_cancel_service(context);
+			return;
+		}
+		break;
 	}
 
 	if (lws_now_usecs() > phase_deadline) {
@@ -747,6 +1151,16 @@ sul_check_cb(lws_sorted_usec_list_t *sul)
 				"serving it was handed it",
 			"client cert that is not the one issued gets nothing",
 			"junk renewal refused, nothing installed under its name",
+			"CSR refused for a cert whose key is the server's",
+			"CSR filed for the ACME client",
+			"cert not sent before its CSR is noted as issued",
+			"cert pushed for the CSR it was issued for",
+			"cert the client has is not sent again",
+			"client told the cert is to be reissued",
+			"new CSR filed",
+			"a CSR that can't be one ends the link",
+			"no cert for a client that sends no CSR",
+			"nothing when whose the key is can't be told",
 		};
 
 		expect(phase >= 0 && phase < (int)LWS_ARRAY_SIZE(waited_for) ?
@@ -885,6 +1299,7 @@ write_pki(void)
 		"conf.d", "run", "install", "pki", "pki/domains",
 		"pki/domains/example.com",
 		"pki/domains/example.com/dist-client",
+		"pki/domains/example.com/conf.d",
 		"pki/domains/example.com/certs",
 		"pki/domains/example.com/certs/production",
 		"pki/domains/example.com/certs/production/crt",
@@ -938,11 +1353,11 @@ run_stub(struct lws_context_creation_info *info)
 int
 main(int argc, const char **argv)
 {
-	struct lws_context_creation_info info;
-	const char *p, *server = "localhost";
+	struct lws_context_creation_info info, vi;
 	static char arena[16384];
-	char *cs = arena, path[256];
-	int n = 0, port = 7681, len = (int)sizeof(arena), have_work = 0;
+	char *cs = arena, path[256], crt[256], key[256], ca[256];
+	int n = 0, len = (int)sizeof(arena), have_work = 0;
+	const char *p;
 
 	signal(SIGINT, sigint_handler);
 
@@ -1012,6 +1427,31 @@ main(int argc, const char **argv)
 		goto bail;
 	}
 
+	/* the vhost the client that holds node4's key connects from */
+	lws_snprintf(crt, sizeof(crt), "%s/node4.crt", certs);
+	lws_snprintf(key, sizeof(key), "%s/node4.key", certs);
+	lws_snprintf(ca, sizeof(ca), "%s/localhost-100y.cert", certs);
+	memset(&vi, 0, sizeof(vi));
+	vi.vhost_name = "sc";
+	vi.port = CONTEXT_PORT_NO_LISTEN;
+	vi.protocols = sc_protocols;
+	vi.client_ssl_cert_filepath = crt;
+	vi.client_ssl_private_key_filepath = key;
+	vi.client_ssl_ca_filepath = ca;
+	vi.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+	sc_vh = lws_create_vhost(context, &vi);
+	if (!sc_vh) {
+		lwsl_err("unable to create the key-holding client's vhost\n");
+		goto bail;
+	}
+
+#if defined(LWS_WITH_SYS_SMD)
+	if (!lws_smd_register(context, NULL, 0, LWSSMDCL_CERTS, sc_smd_cb)) {
+		lwsl_err("unable to listen for what the ACME client is told\n");
+		goto bail;
+	}
+#endif
+
 	arm_phase_deadline();
 	lws_sul_schedule(context, 0, &sul_check, sul_check_cb,
 			 100 * LWS_US_PER_MS);
@@ -1019,7 +1459,7 @@ main(int argc, const char **argv)
 	while (n >= 0 && !done)
 		n = lws_service(context, 0);
 
-	expect("every phase ran", done && phase == 7);
+	expect("every phase ran", done && phase == PHASES);
 
 	/*
 	 * The refused links had as long as the whole run to get something
@@ -1031,8 +1471,8 @@ main(int argc, const char **argv)
 	expect("node3 with an untrusted client cert got nothing",
 	       !exists(path));
 	lws_snprintf(path, sizeof(path), "%s/install/node4", work);
-	expect("node4, with no cert of its own, did not get the wildcard",
-	       !exists(path));
+	expect("node4's lws client got neither the wildcard, nor the cert "
+	       "whose key is its other client's", !exists(path));
 	expect("wild, provisioned for the wildcard, got the wildcard",
 	       installed("wild", WILD_VER));
 

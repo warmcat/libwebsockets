@@ -7,6 +7,7 @@ This is the server-side protocol plugin for the certificate distribution system.
 - Distributes certificates directly to verified clients over a secure WebSocket connection.
 - Relies on Mutual TLS (mTLS) to authenticate clients. The Common Name (CN) of the client certificate is used to identify the subdomain.
 - Watches the cert and key dirs of each provisioned domain (if `LWS_WITH_DIR` is enabled) and pushes renewed certificates to the connected clients for that domain when they change on disk.
+- For a cert set up that way, lets its host keep the private key: the host sends a CSR and gets only the chain back.  See [Certs whose private key the client holds](README-client-key.md).
 
 ## Configuration PVOs (Per-VHost Options)
 
@@ -50,6 +51,12 @@ A host that should have the domain's wildcard cert is provisioned for the wildca
 ```
 
 like any other name.  Since the wildcard's key can serve every name one label under `<domain>`, a host only gets it when it was explicitly provisioned for it; a host provisioned for its own name never falls back to it.  The dirs also hold the timestamped files the links point to, leaf-only certs and the outgoing pair linked as `-previous`; none of those is ever sent.  The pair is only sent if the key belongs to the cert (with `LWS_WITH_JOSE`), since for a moment during a renewal the links can point to the new key and the old cert; the change that completes the renewal sends it then.  A client may send `{"hash":"<sha1-hex>"}` first (bounded to 40 hex digits, anything else is ignored); if it matches the hash of the current cert, an empty payload is returned instead.
+
+### Certs whose key the client holds
+
+If `<pki-root>/domains/<domain>/conf.d/<subdomain>.client-key` exists, the stub never reads or sends a key for `<subdomain>`.  Its client sends `"csr"` along with `"hash"`; the stub files the CSR for the ACME client and sends the chain once that CSR is the one the cert was issued for.  A client may connect only when it wants to, or stay connected and be sent the chain when it is issued.  The messages, files and rules are in [README-client-key.md](README-client-key.md).
+
+If the stub can't tell whether that file is there (anything but "no such file"), the client gets nothing.
 
 ### Renewals
 

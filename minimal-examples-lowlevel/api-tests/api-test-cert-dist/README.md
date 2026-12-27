@@ -74,6 +74,16 @@ wildcard, `_.example.com`, with `wild.crt`.
    client's privileged stub, followed by a second `"subdomain"` naming a
    sibling install dir) is refused: `node1` keeps the pair it has and nothing
    appears under the other name
+ - once `node1`'s phases are through, a sixth link, made by the test itself
+   with `node4`'s client cert, plays a client that holds its cert's private
+   key (see `plugins/protocol_lws_cert_dist_server/README-client-key.md`): its
+   CSR is refused until the server is told the key is the client's; then it
+   is filed and the ACME client told, once per CSR; the chain is only sent
+   once the CSR is noted as the one the cert was issued for, never with the
+   key lying beside it, and not again to a client that has it; the client is
+   told when a reissue is wanted; a new CSR replaces the one waiting; a CSR
+   that can't be one ends the link; a client that sends no CSR gets no chain;
+   and when the marker can't be read, nobody gets anything
  - each time `node1` installs a new pair, the client hands `node1-svc` copies
    of it, and the vhost serves its cert.  The stub writes the files where the
    vhost may not be able to read them, eg, after lwsws dropped its

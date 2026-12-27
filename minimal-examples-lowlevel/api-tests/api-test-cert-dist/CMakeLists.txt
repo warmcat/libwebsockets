@@ -42,7 +42,7 @@ if (requirements AND NOT WIN32)
 			 -p ${PORT_CERT_DIST}
 			 -s ${LWS_CTEST_SERVER_RESOLVE}
 			 --certs ${CMAKE_CURRENT_SOURCE_DIR})
-	set_tests_properties(api-test-cert-dist PROPERTIES TIMEOUT 90)
+	set_tests_properties(api-test-cert-dist PROPERTIES TIMEOUT 150)
 
 	if (websockets_shared)
 		target_link_libraries(${SAMP} websockets_shared ${LIBWEBSOCKETS_DEP_LIBS})
