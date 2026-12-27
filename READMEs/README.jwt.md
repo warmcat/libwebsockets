@@ -123,6 +123,28 @@ lws_jwt_signed_validate(struct lws_context *ctx, struct lws_jwk *jwk,
 			char *temp, int tl, char *out, size_t *out_len);
 ```
 
+### Checking the claims of a validated JWT
+
+A good signature only says who signed the token.  Pass the payload it gave you
+on to this, to check the token is from the issuer you expect, for you, and
+current:
+
+```
+int
+lws_jwt_token_sanity(const char *in, size_t in_len,
+		     const char *iss, const char *aud, const char *csrf_in,
+		     char *sub, size_t sub_len, unsigned long *expiry_unix_time);
+```
+
+ - only members of the payload object itself count as claims, a nested object
+   with an `exp` or `sub` of its own changes nothing
+ - `iss`, `aud`, `nbf` and `exp` are required; `aud` may be an array with you
+   in it
+ - a checked claim that appears twice, or has the wrong JSON type (eg, a
+   negative `exp`, or one with an exponent), refuses the token
+ - the subject is returned as the issuer was given it, JSON escapes decoded;
+   one too long for `sub` refuses the token rather than being cut short
+
 ### Composing and signing JWT
 
 ```

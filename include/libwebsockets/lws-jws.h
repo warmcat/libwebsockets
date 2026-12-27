@@ -530,11 +530,24 @@ lws_jwt_sign_via_info(struct lws_context *ctx, struct lws_jwk *jwk,
  * This performs some generic sanity tests on validated JWT payload...
  *
  *  - the issuer is as expected
- *  - the audience is us
+ *  - the audience is us, or one of them is if "aud" is an array
  *  - current time is OK for nbf ("not before") in the token
  *  - current time is OK for exp ("expiry") in the token
  *  - if csrf_in is not NULL, that the JWK has a csrf and it matches it
  *  - if sub is not NULL, that the JWK provides a subject (and copies it to sub)
+ *
+ * \p in must be exactly one JSON object, it does not need a terminating NUL.
+ * Only the members of that object itself are taken as claims, the same name
+ * inside a nested object or array is ignored.  A token is refused if one of
+ * the claims being checked appears more than once, is not the JSON type
+ * RFC7519 gives it (strings for iss, sub and csrf, a string or an array of
+ * strings for aud, a nonnegative number without an exponent for nbf and exp),
+ * or is missing: nbf and exp are both required.
+ *
+ * The subject is copied to \p sub with any JSON escapes decoded, so it is the
+ * string the issuer was given.  One that doesn't fit in \p sub_len including
+ * its NUL refuses the token, rather than being truncated into a different
+ * subject.  \p sub is left as an empty string if the token is refused.
  *
  * If the tests pass, *expiry_unix_time is set to the token's expiry
  * time as an absolute unix time.

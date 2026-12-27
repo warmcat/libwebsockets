@@ -25,3 +25,12 @@
  * to specify its JOSE JSON object.  So it lives in ./lib/jose/jws/jose.c.
  */
 
+
+/*
+ * Convert a nonnegative JSON number from a JWT's claims, NUL-terminated as
+ * lejp presents it in ctx->buf, to a uint64.  Returns nonzero, leaving *u
+ * alone, if it has a sign, an exponent or a leading zero, or doesn't fit.  A
+ * fraction is dropped, or rounded up to the next whole number if up is set.
+ */
+int
+lws_jwt_json_u64(const char *num, int up, uint64_t *u);

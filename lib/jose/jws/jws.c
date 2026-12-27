@@ -1514,66 +1514,348 @@ lws_jwt_sign_compact(struct lws_context *ctx, struct lws_jwk *jwk,
 	return r;
 }
 
+/*
+ * A nonnegative JSON number, as lejp collected it into ctx->buf, as a uint64.
+ * Anything with a sign, an exponent or a leading zero, or that doesn't fit, is
+ * refused: atol() and friends turn "-1" into the largest unsigned value there
+ * is, stop quietly at the 'e' of "1e30", and are undefined on overflow.  A
+ * fraction is dropped, or with \p up set, rounded up to the next whole number.
+ */
+
+int
+lws_jwt_json_u64(const char *num, int up, uint64_t *u)
+{
+	uint64_t v = 0;
+	int frac = 0;
+
+	if (*num < '0' || *num > '9' ||
+	    (*num == '0' && num[1] >= '0' && num[1] <= '9'))
+		return 1;
+
+	while (*num >= '0' && *num <= '9') {
+		unsigned int d = (unsigned int)(*num++ - '0');
+
+		if (v > (UINT64_MAX - d) / 10)
+			return 1;
+		v = (v * 10) + d;
+	}
+
+	if (*num == '.') {
+		num++;
+		if (*num < '0' || *num > '9')
+			return 1;
+		while (*num >= '0' && *num <= '9')
+			if (*num++ != '0')
+				frac = 1;
+	}
+
+	if (*num)
+		return 1;
+
+	if (up && frac) {
+		if (v == UINT64_MAX)
+			return 1;
+		v++;
+	}
+
+	*u = v;
+
+	return 0;
+}
+
+/*
+ * The claims lws_jwt_token_sanity() judges.  These are matched against the
+ * names of the members of the claims object itself only, so the order must
+ * follow the enum.
+ */
+
+static const char * const jwt_sanity_paths[] = {
+	"iss",
+	"aud",
+	"nbf",
+	"exp",
+	"sub",
+	"csrf",
+};
+
+enum {
+	LJTS_NONE,	/* path_match is 1 + the index in jwt_sanity_paths */
+	LJTS_ISS,
+	LJTS_AUD,
+	LJTS_NBF,
+	LJTS_EXP,
+	LJTS_SUB,
+	LJTS_CSRF,
+
+	LJTS_COUNT
+};
+
+struct jwt_sanity {
+	const char	*want[LJTS_COUNT]; /* what a string claim must be */
+	char		*sub;
+	size_t		sub_len;
+	size_t		pos;	/* length so far of the string being read */
+	uint64_t	nbf;
+	uint64_t	exp;
+	uint8_t		cur;	/* LJTS_ of the member being read, or 0 */
+	uint8_t		seen;	/* b(LJTS_): the claim appeared */
+	uint8_t		ok;	/* b(LJTS_): the claim is acceptable */
+	uint8_t		in_aud_array;
+	uint8_t		differs; /* the string being read isn't what we want */
+};
+
+static signed char
+jwt_sanity_cb(struct lejp_ctx *ctx, char reason)
+{
+	struct jwt_sanity *js = (struct jwt_sanity *)ctx->user;
+	size_t wl;
+
+	if (reason == LEJPCB_PAIR_NAME) {
+		/*
+		 * Only the members of the claims object itself are claims:
+		 * ctx->sp is 0 only for those.  A same-named member of some
+		 * nested object or array is somebody else's business, and
+		 * must not be able to stand in for the claim.
+		 */
+		if (ctx->sp)
+			return 0;
+
+		js->cur = LJTS_NONE;
+
+		/* claims the caller didn't ask about are not judged */
+
+		if (!ctx->path_match ||
+		    (ctx->path_match == LJTS_SUB && !js->sub) ||
+		    (ctx->path_match == LJTS_CSRF && !js->want[LJTS_CSRF]))
+			return 0;
+
+		/*
+		 * RFC7519 4: claim names must be unique.  Taking either the
+		 * first or the last lets member order decide what we judge,
+		 * and another party reading the same token may take the other.
+		 */
+		if (js->seen & (1 << ctx->path_match))
+			return -1;
+
+		js->seen = (uint8_t)(js->seen | (1 << ctx->path_match));
+		js->cur = ctx->path_match;
+
+		return 0;
+	}
+
+	if (js->cur == LJTS_NONE)
+		/* part of a member we don't judge, at whatever depth */
+		return 0;
+
+	/*
+	 * This is the value of a claim we judge.  Each has exactly one JSON
+	 * type that is acceptable (aud, two): any other refuses the token, so
+	 * nothing below ever sees inside a nested object.
+	 */
+
+	switch (reason) {
+	case LEJPCB_VAL_STR_START:
+		if (js->cur == LJTS_NBF || js->cur == LJTS_EXP)
+			return -1;
+		js->pos = 0;
+		js->differs = 0;
+		break;
+
+	case LEJPCB_VAL_STR_CHUNK:
+	case LEJPCB_VAL_STR_END:
+		/*
+		 * lejp hands us a long string in pieces, with any JSON escapes
+		 * already decoded (and refuses \u0000, so there are no
+		 * embedded NULs to end a comparison early)
+		 */
+		if (js->cur == LJTS_SUB) {
+			/*
+			 * A subject that doesn't fit is refused, not
+			 * truncated: two different subjects must not be able
+			 * to become the same one
+			 */
+			if (js->pos + ctx->npos >= js->sub_len)
+				return -1;
+			memcpy(js->sub + js->pos, ctx->buf, ctx->npos);
+			js->pos += ctx->npos;
+			js->sub[js->pos] = '\0';
+			if (reason == LEJPCB_VAL_STR_END && js->pos)
+				js->ok = (uint8_t)(js->ok | (1 << LJTS_SUB));
+			break;
+		}
+
+		wl = strlen(js->want[js->cur]);
+		if (js->pos + ctx->npos > wl ||
+		    lws_timingsafe_bcmp(js->want[js->cur] + js->pos, ctx->buf,
+					ctx->npos))
+			js->differs = 1;
+		js->pos += ctx->npos;
+
+		/* for an aud array, any one of the elements may be us */
+
+		if (reason == LEJPCB_VAL_STR_END && !js->differs &&
+		    js->pos == wl)
+			js->ok = (uint8_t)(js->ok | (1 << js->cur));
+		break;
+
+	case LEJPCB_VAL_NUM_INT:
+	case LEJPCB_VAL_NUM_FLOAT:
+		/*
+		 * RFC7519 2: a NumericDate is a JSON number, and may have a
+		 * fraction.  Rounding nbf up and exp down means part of a
+		 * second can only ever shorten the token's life.
+		 */
+		if (js->cur == LJTS_NBF) {
+			if (lws_jwt_json_u64(ctx->buf, 1, &js->nbf))
+				return -1;
+		} else {
+			if (js->cur != LJTS_EXP ||
+			    lws_jwt_json_u64(ctx->buf, 0, &js->exp))
+				return -1;
+		}
+		js->ok = (uint8_t)(js->ok | (1 << js->cur));
+		break;
+
+	case LEJPCB_ARRAY_START:
+		/* RFC7519 4.1.3: aud may be an array of strings */
+		if (js->cur != LJTS_AUD || js->in_aud_array)
+			return -1;
+		js->in_aud_array = 1;
+		break;
+
+	case LEJPCB_ARRAY_END:
+		js->in_aud_array = 0;
+		break;
+
+	case LEJPCB_VAL_TRUE:
+	case LEJPCB_VAL_FALSE:
+	case LEJPCB_VAL_NULL:
+	case LEJPCB_OBJECT_START:
+		return -1;
+
+	default:
+		break;
+	}
+
+	return 0;
+}
+
 int
 lws_jwt_token_sanity(const char *in, size_t in_len,
 		     const char *iss, const char *aud,
 		     const char *csrf_in,
 		     char *sub, size_t sub_len, unsigned long *expiry_unix_time)
 {
-	unsigned long now = lws_now_secs(), exp;
-	const char *cp;
-	size_t len;
+	uint64_t now = (uint64_t)lws_now_secs();
+	struct jwt_sanity js;
+	struct lejp_ctx *ctx;
+	unsigned long exp;
+	int m;
+
+	if (sub && sub_len)
+		sub[0] = '\0';
+
+	if (!in || !iss || !aud || in_len > INT_MAX || (sub && !sub_len))
+		return 1;
+
+	memset(&js, 0, sizeof(js));
+	js.want[LJTS_ISS]	= iss;
+	js.want[LJTS_AUD]	= aud;
+	js.want[LJTS_CSRF]	= csrf_in;
+	js.sub			= sub;
+	js.sub_len		= sub_len;
+
+	/*
+	 * The claims are read with a real JSON parser.  Looking for the text
+	 * "name": instead finds it at any depth and takes the first one, so
+	 * anything that puts a nested object ahead of the real claim, eg, an
+	 * issuer copying user-controlled data into the token, got to choose
+	 * what we judged.
+	 *
+	 * The lejp_ctx is too big for small targets' stacks.
+	 */
+
+	ctx = lws_malloc(sizeof(*ctx), __func__);
+	if (!ctx)
+		return 1;
+
+	lejp_construct(ctx, jwt_sanity_cb, &js, jwt_sanity_paths,
+		       LWS_ARRAY_SIZE(jwt_sanity_paths));
+	m = lejp_parse(ctx, (const unsigned char *)in, (int)in_len);
+	lejp_destruct(ctx);
+	lws_free(ctx);
+
+	/*
+	 * The payload must be one whole JSON object, and nothing else... lejp
+	 * tells us how much of in was left over once the object closed.
+	 */
+
+	if (m < 0) {
+		lwsl_notice("%s: unusable claims: %s\n", __func__,
+			    m == LEJP_CONTINUE ? "incomplete" :
+			    m == LEJP_REJECT_CALLBACK ? "refused" :
+						lejp_error_to_string(m));
+		goto bail;
+	}
+
+	while (m) {
+		char c = in[in_len - (size_t)m];
+
+		if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+			lwsl_notice("%s: junk after claims\n", __func__);
+			goto bail;
+		}
+		m--;
+	}
 
 	/*
 	 * It has our issuer?
 	 */
 
-	if (lws_json_simple_strcmp(in, in_len, "\"iss\":", iss)) {
+	if (!(js.ok & (1 << LJTS_ISS))) {
 		lwsl_notice("%s: iss mismatch\n", __func__);
-		return 1;
+		goto bail;
 	}
 
 	/*
 	 * ... it is indended for us to consume? (this is set
 	 * to the public base url for this sai instance)
 	 */
-	if (lws_json_simple_strcmp(in, in_len, "\"aud\":", aud)) {
+
+	if (!(js.ok & (1 << LJTS_AUD))) {
 		lwsl_notice("%s: aud mismatch\n", __func__);
-		return 1;
+		goto bail;
 	}
 
 	/*
 	 * ...it's not too early for it?
 	 */
-	cp = lws_json_simple_find(in, in_len, "\"nbf\":", &len);
-	if (!cp || (unsigned long)atol(cp) > now) {
+
+	if (!(js.ok & (1 << LJTS_NBF)) || js.nbf > now) {
 		lwsl_notice("%s: nbf fail\n", __func__);
-		return 1;
+		goto bail;
 	}
 
 	/*
-	 * ... and not too late for it?
+	 * ... and not too late for it?  RFC7519 4.1.4: it must not be accepted
+	 * "on or after" its exp.
 	 */
-	cp = lws_json_simple_find(in, in_len, "\"exp\":", &len);
-	if (!cp || (unsigned long)atol(cp) < now) {
-		lwsl_notice("%s: exp fail %lu vs %lu\n", __func__,
-				cp ? (unsigned long)atol(cp) : 0, now);
-		return 1;
+
+	if (!(js.ok & (1 << LJTS_EXP)) || js.exp <= now) {
+		lwsl_notice("%s: exp fail %llu vs %llu\n", __func__,
+			    (unsigned long long)js.exp,
+			    (unsigned long long)now);
+		goto bail;
 	}
-	exp = (unsigned long)atol(cp);
 
 	/*
 	 * Caller cares about subject?  Then we must have it, and it can't be
 	 * empty.
 	 */
 
-	if (sub) {
-		cp = lws_json_simple_find(in, in_len, "\"sub\":", &len);
-		if (!cp || !len) {
-			lwsl_notice("%s: missing subject\n", __func__);
-			return 1;
-		}
-		lws_strnncpy(sub, cp, len, sub_len);
+	if (sub && !(js.ok & (1 << LJTS_SUB))) {
+		lwsl_notice("%s: missing subject\n", __func__);
+		goto bail;
 	}
 
 	/*
@@ -1589,14 +1871,25 @@ lws_jwt_token_sanity(const char *in, size_t in_len,
 	 * must log in again).
 	 */
 
-	if (csrf_in &&
-	    lws_json_simple_strcmp(in, in_len, "\"csrf\":", csrf_in)) {
+	if (csrf_in && !(js.ok & (1 << LJTS_CSRF))) {
 		lwsl_notice("%s: csrf mismatch\n", __func__);
-		return 1;
+		goto bail;
 	}
 
-	if (expiry_unix_time)
+	if (expiry_unix_time) {
+		/* where unsigned long is 32-bit, a later exp saturates */
+		exp = (unsigned long)js.exp;
+		if ((uint64_t)exp != js.exp)
+			exp = ~0ul;
 		*expiry_unix_time = exp;
+	}
 
 	return 0;
+
+bail:
+	/* a refused token leaves no subject behind */
+	if (sub && sub_len)
+		sub[0] = '\0';
+
+	return 1;
 }
