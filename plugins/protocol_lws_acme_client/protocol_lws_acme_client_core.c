@@ -268,6 +268,43 @@ acme_ipc_get_auth_key(struct per_vhost_data__lws_acme_client *vhd)
 	return 0;
 }
 
+/*
+ * Ask the root daemon for the CSR waiting for the active cert, whose key its
+ * client holds: the cert distribution server's stub filed it under the pki
+ * root, where only the daemon can read it
+ */
+
+static int
+acme_ipc_get_csr(struct per_vhost_data__lws_acme_client *vhd)
+{
+	const char *domain = acme_cert_zone(vhd->active_cert),
+		   *cn = vhd->active_cert->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME];
+	char req[3072], jwt[2048], esc_domain[512], esc_cn[512];
+	int n;
+
+	if (!vhd->ipc || !domain || !cn)
+		return 1;
+
+	acme_ipc_sign_jwt(vhd, jwt, sizeof(jwt));
+
+	/* config-derived, so escaped before it enters the IPC JSON */
+	lws_json_purify(esc_domain, domain, (int)sizeof(esc_domain), NULL);
+	lws_json_purify(esc_cn, cn, (int)sizeof(esc_cn), NULL);
+
+	n = lws_snprintf(req, sizeof(req), "{\"req\":\"get_csr\","
+			 "\"jwt\":\"%s\",\"domain\":\"%s\","
+			 "\"subdomain\":\"%s\"}\n", jwt, esc_domain, esc_cn);
+	if ((size_t)n >= sizeof(req) - 1 ||
+	    lws_async_ipc_queue_payload(vhd->ipc, req, (size_t)n))
+		return 1;
+
+	/* answered by exactly one line, see acme_ipc_line() */
+	vhd->ipc_csr_pending = 1;
+	acme_ipc_arm(vhd);
+
+	return 0;
+}
+
 #else
 static int
 acme_ipc_save_payload(struct per_vhost_data__lws_acme_client *vhd, const char *req, const char *domain, const char *filename, const char *payload, size_t payload_len)
@@ -282,6 +319,12 @@ lws_acme_core_trigger_resign(struct per_vhost_data__lws_acme_client *vhd)
 
 static int
 acme_ipc_get_auth_key(struct per_vhost_data__lws_acme_client *vhd)
+{
+	return 1;
+}
+
+static int
+acme_ipc_get_csr(struct per_vhost_data__lws_acme_client *vhd)
 {
 	return 1;
 }
@@ -650,6 +693,7 @@ acme_connection_free(struct acme_connection *ac)
 {
 	acme_privkey_discard(ac);
 	acme_cert_rx_free(&ac->crx);
+	free(ac->csr);
 	free(ac);
 }
 
@@ -783,7 +827,7 @@ acme_ipc_arm(struct per_vhost_data__lws_acme_client *vhd)
 		return; /* the failure handling is already scheduled */
 
 	if (vhd->ipc_pending_saves || vhd->ipc_key_pending ||
-	    vhd->aging_current_cert)
+	    vhd->ipc_csr_pending || vhd->aging_current_cert)
 		lws_sul_schedule(vhd->context, 0, &vhd->sul_ipc,
 				 acme_ipc_fail_cb, ACME_IPC_REPLY_TIMEOUT_US);
 	else
@@ -808,7 +852,7 @@ acme_ipc_fail(struct per_vhost_data__lws_acme_client *vhd)
  * Drop the connection and everything outstanding on it.  An aging validity
  * check that was waiting counts as failed, and aging moves on to the next
  * cert, on a new connection.  The caller deals with an acquisition that was
- * waiting for its account key.
+ * waiting for its account key, or its client's CSR.
  */
 
 static void
@@ -818,6 +862,7 @@ acme_ipc_abandon(struct per_vhost_data__lws_acme_client *vhd)
 	vhd->ipc_failing = 0;
 	vhd->ipc_pending_saves = 0;
 	vhd->ipc_key_pending = 0;
+	vhd->ipc_csr_pending = 0;
 	vhd->ipc_rx.len = 0;
 	lws_explicit_bzero(vhd->ipc_rx.buf, sizeof(vhd->ipc_rx.buf));
 
@@ -837,20 +882,22 @@ acme_ipc_fail_cb(lws_sorted_usec_list_t *sul)
 {
 	struct per_vhost_data__lws_acme_client *vhd = lws_container_of(sul,
 			struct per_vhost_data__lws_acme_client, sul_ipc);
-	int had_saves = vhd->ipc_pending_saves, had_key = vhd->ipc_key_pending;
+	int had_saves = vhd->ipc_pending_saves, had_key = vhd->ipc_key_pending,
+	    had_csr = vhd->ipc_csr_pending;
 
 	lwsl_vhost_warn(vhd->vhost, "acme: IPC with the root daemon failed or "
-			"stalled with %d save(s)%s%s outstanding", had_saves,
+			"stalled with %d save(s)%s%s%s outstanding", had_saves,
 			had_key ? ", the account key" : "",
+			had_csr ? ", the client's CSR" : "",
 			vhd->aging_current_cert ? " and a validity check" : "");
 
 	acme_ipc_abandon(vhd);
 
 	/*
 	 * what this acquisition asked the daemon to store may not be stored,
-	 * or it can't go on without the account key it was waiting for
+	 * or it can't go on without the account key or CSR it was waiting for
 	 */
-	if ((had_saves || had_key) && vhd->ac)
+	if ((had_saves || had_key || had_csr) && vhd->ac)
 		acme_fail_acquisition(vhd, "IPC with the root daemon failed");
 }
 
@@ -883,7 +930,8 @@ lws_acme_watchdog_cb(lws_sorted_usec_list_t *sul)
 	 * Answers still owed to this attempt must not be counted against
 	 * anything later, so they go with it
 	 */
-	if (vhd->ipc_pending_saves || vhd->ipc_key_pending)
+	if (vhd->ipc_pending_saves || vhd->ipc_key_pending ||
+	    vhd->ipc_csr_pending)
 		acme_ipc_abandon(vhd);
 
 	acme_fail_acquisition(vhd, "ACME transaction watchdog timeout");
@@ -1071,6 +1119,71 @@ acme_ipc_auth_key(struct per_vhost_data__lws_acme_client *vhd,
 	acme_acquisition_connect(vhd);
 }
 
+/*
+ * Get the account key, then go on to the CA.  Returns nonzero if the
+ * acquisition failed here, which has then already been dealt with.
+ */
+
+static int
+acme_acquisition_auth_key(struct per_vhost_data__lws_acme_client *vhd)
+{
+	const char *auth_path = vhd->active_cert->pvop[LWS_TLS_SET_AUTH_PATH];
+
+	lws_acme_report_status(vhd->vhost, LWS_CUS_CREATE_KEYS,
+			"Getting the account key");
+
+	if (!lws_jwk_load(&vhd->jwk, auth_path, NULL, NULL)) {
+		if (!acme_auth_key_usable(vhd, auth_path)) {
+			acme_fail_acquisition(vhd, "no usable account key");
+			return 1;
+		}
+		acme_acquisition_connect(vhd);
+		return 0;
+	}
+
+	/* it goes on in acme_ipc_auth_key() when the daemon answers */
+	if (!acme_ipc_get_auth_key(vhd))
+		return 0;
+
+	/* there's no daemon to ask: it's ours to make */
+	if (acme_auth_key_create(vhd)) {
+		acme_fail_acquisition(vhd, "unable to make an account key");
+		return 1;
+	}
+	acme_acquisition_connect(vhd);
+
+	return 0;
+}
+
+/*
+ * The root daemon's answer to get_csr, for a cert whose key its client holds.
+ * Without the CSR there is nothing to ask the CA to sign, so the attempt ends
+ * before anything is asked of the CA.
+ */
+
+static void
+acme_ipc_csr(struct per_vhost_data__lws_acme_client *vhd, const char *line,
+	     size_t len, int ok)
+{
+	if (ok)
+		vhd->ac->csr = acme_ipc_csr_dup(line, len);
+
+	if (!vhd->ac->csr) {
+		lwsl_vhost_warn(vhd->vhost, "acme: %s: root daemon gave us no "
+				"usable CSR from its client: %.*s",
+				vhd->active_cert->pvop[
+					LWS_TLS_REQ_ELEMENT_COMMON_NAME],
+				(int)len, line);
+		acme_fail_acquisition(vhd, "no CSR from the cert's client");
+		return;
+	}
+
+	lwsl_vhost_notice(vhd->vhost, "acme: %s: issuing for its client's CSR",
+			  vhd->active_cert->pvop[
+				LWS_TLS_REQ_ELEMENT_COMMON_NAME]);
+	acme_acquisition_auth_key(vhd);
+}
+
 static int
 lws_acme_start_acquisition(struct per_vhost_data__lws_acme_client *vhd,
 		struct lws_vhost *v);
@@ -1091,8 +1204,6 @@ static int
 lws_acme_start_acquisition(struct per_vhost_data__lws_acme_client *vhd,
 		struct lws_vhost *v)
 {
-	const char *auth_path;
-
 	/* ...and we were given enough info to do the update? */
 
 	if (!vhd->active_cert || !vhd->active_cert->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME])
@@ -1129,31 +1240,21 @@ lws_acme_start_acquisition(struct per_vhost_data__lws_acme_client *vhd,
 
 	lws_acme_report_status(vhd->vhost, LWS_CUS_STARTING, NULL);
 
-	lws_acme_report_status(vhd->vhost, LWS_CUS_CREATE_KEYS,
-			"Getting the account key");
+	if (!vhd->active_cert->client_key)
+		return acme_acquisition_auth_key(vhd);
 
-	auth_path = vhd->active_cert->pvop[LWS_TLS_SET_AUTH_PATH];
-	if (!lws_jwk_load(&vhd->jwk, auth_path, NULL, NULL)) {
-		if (!acme_auth_key_usable(vhd, auth_path)) {
-			acme_fail_acquisition(vhd, "no usable account key");
-			return 1;
-		}
-		acme_acquisition_connect(vhd);
-		return 0;
-	}
-
-	/* it goes on in acme_ipc_auth_key() when the daemon answers */
-	if (!acme_ipc_get_auth_key(vhd))
+	/*
+	 * Its client holds the key, so the CSR is the client's: we have it
+	 * before we ask anything of the CA, rather than find at the finalize
+	 * that there is none.  It goes on in acme_ipc_csr() when the daemon
+	 * answers; only the daemon can read where it was filed.
+	 */
+	if (!acme_ipc_get_csr(vhd))
 		return 0;
 
-	/* there's no daemon to ask: it's ours to make */
-	if (acme_auth_key_create(vhd)) {
-		acme_fail_acquisition(vhd, "unable to make an account key");
-		return 1;
-	}
-	acme_acquisition_connect(vhd);
+	acme_fail_acquisition(vhd, "no root daemon to get the client's CSR from");
 
-	return 0;
+	return 1;
 }
 
 LWS_VISIBLE int
@@ -1220,6 +1321,15 @@ acme_configs_rescan(struct per_vhost_data__lws_acme_client *vhd)
  *  "common-name":"www.example.com","status":"ok"}
  *
  * or "status":"error" with a "msg" saying why.
+ *
+ * A cert whose key its client holds can't be issued until the client sends a
+ * CSR, so forcing its reissue leaves the request with the root daemon for the
+ * client to be told of, see acme_client_key_not_due().
+ *
+ * {"acme":"csr-waiting","domain":"example.com",
+ *  "common-name":"www.example.com"} is from the cert distribution server: such
+ * a client's CSR is waiting.  It brings the evaluation forward too, so the
+ * client is not kept waiting until the next hourly one.
  */
 
 #define ACME_FORCED_MAX 16
@@ -1345,8 +1455,23 @@ acme_smd_cb(void *opaque, lws_smd_class_t _class, lws_usec_t timestamp,
 	m = lejp_parse(&ctx, (const uint8_t *)buf, (int)len);
 	lejp_destruct(&ctx);
 
+	if (m < 0)
+		return 0;
+
+	if (!strcmp(r.acme, "csr-waiting")) {
+		/*
+		 * The cert distribution server filed a CSR from a client that
+		 * holds its cert's key.  Which cert it is for, and whether it
+		 * is issued, is for the evaluation to find out from the root
+		 * daemon: this only brings it forward, as below.
+		 */
+		lws_sul_schedule(vhd->context, 0, &vhd->sul_aging,
+				 lws_acme_timer_cb, 1);
+		return 0;
+	}
+
 	/* our own results come here too */
-	if (m < 0 || strcmp(r.acme, "force-reissue"))
+	if (strcmp(r.acme, "force-reissue"))
 		return 0;
 
 	/* nothing that isn't a hostname gets as far as being logged */
@@ -1436,6 +1561,8 @@ acme_cert_note_validity(struct per_vhost_data__lws_acme_client *vhd,
 static void
 acme_acquisition_succeeded(struct per_vhost_data__lws_acme_client *vhd)
 {
+	int superseded = vhd->ac && vhd->ac->csr_superseded;
+
 	if (vhd->active_cert)
 		lwsl_vhost_notice(vhd->vhost, "acme: %s: renewed, the new cert "
 				  "is stored, valid for %lld more days",
@@ -1451,6 +1578,23 @@ acme_acquisition_succeeded(struct per_vhost_data__lws_acme_client *vhd)
 	if (vhd->active_cert)
 		acme_renew_succeeded(vhd->active_cert);
 
+	/*
+	 * Its client sent another CSR while this one was being issued, so the
+	 * cert just stored is for a key the client may no longer have.  The
+	 * newer CSR is issued without waiting for this cert to age, but no
+	 * sooner than after a failure: a client that keeps replacing its CSR
+	 * must not have us ask the CA for cert after cert.
+	 */
+	if (superseded && vhd->active_cert) {
+		vhd->active_cert->reissue_owed = 1;
+		lwsl_vhost_warn(vhd->vhost, "acme: %s: its client sent another "
+				"CSR meanwhile, issuing that in %llds",
+				vhd->active_cert->pvop[
+					LWS_TLS_REQ_ELEMENT_COMMON_NAME],
+				(long long)(acme_renew_failed(vhd->active_cert,
+					lws_now_usecs()) / LWS_USEC_PER_SEC));
+	}
+
 	acme_evaluate_again(vhd);
 }
 
@@ -1459,12 +1603,98 @@ acme_acquisition_succeeded(struct per_vhost_data__lws_acme_client *vhd)
 static void
 acme_ipc_saves_done(struct per_vhost_data__lws_acme_client *vhd)
 {
-	if (vhd->ac->save_refused) {
-		acme_fail_acquisition(vhd, "root daemon could not store the cert");
+	struct acme_connection *ac = vhd->ac;
+
+	if (ac->save_refused) {
+		/*
+		 * If it was only noting the CSR as issued that failed, the
+		 * cert is stored but its client is never told so: issue its
+		 * CSR again once the backoff allows, rather than when the new
+		 * cert is old enough
+		 */
+		if (ac->csr_marked && vhd->active_cert)
+			vhd->active_cert->reissue_owed = 1;
+		acme_fail_acquisition(vhd, ac->csr_marked ?
+			"root daemon could not note the CSR as issued" :
+			"root daemon could not store the cert");
+		return;
+	}
+
+	/*
+	 * The cert was for its client's CSR: only now that it is stored, have
+	 * the daemon note that CSR as issued, so it stops waiting, and the
+	 * cert distribution server knows the cert is the one for it.  Its
+	 * answer brings us back here.
+	 */
+	if (ac->csr && !ac->csr_marked) {
+		ac->csr_marked = 1;
+		if (!acme_ipc_save_payload(vhd, "csr_issued",
+				acme_cert_zone(vhd->active_cert),
+				vhd->active_cert->pvop[
+					LWS_TLS_REQ_ELEMENT_COMMON_NAME],
+				ac->csr, strlen(ac->csr)))
+			return;
+
+		if (vhd->active_cert)
+			vhd->active_cert->reissue_owed = 1;
+		acme_fail_acquisition(vhd, "unable to tell the root daemon the "
+					   "CSR is issued");
 		return;
 	}
 
 	acme_acquisition_succeeded(vhd);
+}
+
+/*
+ * A cert whose key its client holds is not being issued on this evaluation:
+ * say why, since it can be for want of its client, however little life the
+ * cert has left.  A reissue that was forced can't happen without a CSR either,
+ * so it is left with the root daemon as a request the client is told of when
+ * it next asks the cert distribution server, and the CSR it then sends is
+ * issued whatever life the cert has left.
+ */
+
+static void
+acme_client_key_not_due(struct per_vhost_data__lws_acme_client *vhd,
+			struct lws_acme_cert_config *cfg,
+			const struct acme_ipc_reply *r)
+{
+	const char *cn = cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME];
+
+	if (r->csr_waiting) {
+		lwsl_vhost_notice(vhd->vhost, "acme: cert %s: its client's CSR "
+				  "is waiting, but the cert is only %d days "
+				  "old (%d left): too soon to reissue it "
+				  "unforced", cn,
+				  r->total_days - r->days_left, r->days_left);
+		return;
+	}
+
+	if (cfg->force_reissue) {
+		cfg->force_reissue = 0;
+		if (acme_ipc_save_payload(vhd, "csr_renew", acme_cert_zone(cfg),
+					  cn, "", 0))
+			lwsl_vhost_warn(vhd->vhost, "acme: cert %s: unable to "
+					"leave the forced reissue for its "
+					"client", cn);
+		else
+			lwsl_vhost_notice(vhd->vhost, "acme: cert %s: its "
+					  "client holds the key, the forced "
+					  "reissue waits for its CSR", cn);
+		return;
+	}
+
+	if (!r->ok)
+		lwsl_vhost_notice(vhd->vhost, "acme: cert %s: no cert yet, "
+				  "waiting for its client's CSR", cn);
+	else if (r->total_days && r->days_left <= (r->total_days / 4))
+		lwsl_vhost_warn(vhd->vhost, "acme: cert %s: %d days left, total "
+				"%d, and still no CSR from its client", cn,
+				r->days_left, r->total_days);
+	else
+		lwsl_vhost_notice(vhd->vhost, "acme: cert %s: %d days left, "
+				  "total %d (its client holds the key)", cn,
+				  r->days_left, r->total_days);
 }
 
 /* the answer to the aging validity check for vhd->aging_current_cert */
@@ -1479,7 +1709,10 @@ acme_ipc_validity(struct per_vhost_data__lws_acme_client *vhd,
 
 	switch (acme_renew_verdict(cfg, r, now)) {
 	case ACME_RENEW_NOT_DUE:
-		lwsl_vhost_notice(vhd->vhost, "acme: cert %s: %d days left, total %d (skip renewal)", cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME], r->days_left, r->total_days);
+		if (cfg->client_key)
+			acme_client_key_not_due(vhd, cfg, r);
+		else
+			lwsl_vhost_notice(vhd->vhost, "acme: cert %s: %d days left, total %d (skip renewal)", cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME], r->days_left, r->total_days);
 		vhd->aging_current_cert = lws_dll2_get_next(vhd->aging_current_cert);
 		acme_aging_next_cert(vhd);
 		return;
@@ -1503,6 +1736,8 @@ acme_ipc_validity(struct per_vhost_data__lws_acme_client *vhd,
 
 	if (cfg->force_reissue)
 		lwsl_vhost_notice(vhd->vhost, "acme_aging: cert %s has %d days left (total %d). Forced reissue!", cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME], r->days_left, r->total_days);
+	else if (cfg->client_key && r->ok)
+		lwsl_vhost_notice(vhd->vhost, "acme_aging: cert %s has %d days left (total %d). Issuing for its client's CSR!", cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME], r->days_left, r->total_days);
 	else if (!r->ok)
 		lwsl_notice("acme_aging: triggering acquisition for %s: root daemon could not read cert\n", cfg->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME]);
 	else
@@ -1545,7 +1780,8 @@ acme_ipc_line(void *opaque, const char *line, size_t len)
 					"a save: %.*s", (int)len, line);
 			if (r.stores_cert && vhd->ac)
 				vhd->ac->save_refused = 1;
-		}
+		} else if (r.superseded && vhd->ac)
+			vhd->ac->csr_superseded = 1;
 
 		acme_ipc_arm(vhd);
 
@@ -1574,9 +1810,19 @@ acme_ipc_line(void *opaque, const char *line, size_t len)
 		lws_explicit_bzero(vhd->ipc_rx.buf, sizeof(vhd->ipc_rx.buf));
 		break;
 
+	case ACME_IPC_LINE_CSR:
+		if (!vhd->ipc_csr_pending)
+			break; /* not ours */
+		vhd->ipc_csr_pending = 0;
+		acme_ipc_arm(vhd);
+
+		if (vhd->ac)
+			acme_ipc_csr(vhd, line, len, r.ok);
+		break;
+
 	case ACME_IPC_LINE_REFUSED:
 		if (!vhd->ipc_pending_saves && !vhd->ipc_key_pending &&
-		    !vhd->aging_current_cert)
+		    !vhd->ipc_csr_pending && !vhd->aging_current_cert)
 			break;
 
 		/* it was one of ours, but which?  Everything outstanding fails */
@@ -1975,6 +2221,19 @@ pkt_add_hdrs:
 		case ACME_STATE_POLLING_CSR:
 			if (ac->goes_around) {
 				lws_strncpy(ac->active_url, ac->order_url, sizeof(ac->active_url));
+				goto pkt_add_hdrs;
+			}
+			if (ac->csr) {
+				/*
+				 * Its client made the key and the CSR: the CA
+				 * gets that, checked to be base64url and to
+				 * fit when it came.  The CA refuses it unless
+				 * it asks for exactly the order's name, which
+				 * we chose, and is signed with its own key.
+				 */
+				p += lws_snprintf(p, lws_ptr_diff_size_t(end, p),
+						  "{\"csr\":\"%s\"}", ac->csr);
+				lws_strncpy(ac->active_url, ac->finalize_url, sizeof(ac->active_url));
 				goto pkt_add_hdrs;
 			}
 			lwsl_vhost_notice(vhd->vhost, "Generating ACME CSR... may take a little while");
@@ -2528,12 +2787,18 @@ poll_again:
 					}
 				}
 
-				fd_key = lws_open(key_ts, LWS_O_WRONLY | LWS_O_CREAT | LWS_O_TRUNC
+				if (ac->csr) {
+					/*
+					 * A cert issued for its client's CSR
+					 * has no key here: the client has it,
+					 * and it is not ours to store, or to
+					 * hand to any vhost
+					 */
+				} else if ((fd_key = lws_open(key_ts, LWS_O_WRONLY | LWS_O_CREAT | LWS_O_TRUNC
 #ifdef WIN32
 					| O_BINARY
 #endif
-					, 0600);
-				if (fd_key < 0) {
+					, 0600)) < 0) {
 					lwsl_vhost_notice(vhd->vhost, "falling back to IPC footprint to save %s", key_ts);
 					const char *fn = strrchr(key_ts, '/');
 					if (fn) fn++; else fn = key_ts;
@@ -2591,7 +2856,7 @@ poll_again:
 						"to %s and %s",
 					vhd->active_cert->pvop[LWS_TLS_REQ_ELEMENT_COMMON_NAME],
 					cert_ts,
-					key_ts);
+					ac->csr ? "its client's own key" : key_ts);
 #else
 				n = lws_plat_write_cert(vhd->vhost, 0, 0, ac->crx.pem, leaf_len);
 				if (n) {
@@ -2616,7 +2881,8 @@ poll_again:
 			 * serving the leaf -latest.crt sees its file renewed.
 			 */
 
-			if (lws_tls_cert_updated(vhd->context, full_latest,
+			if (!ac->csr &&
+			    lws_tls_cert_updated(vhd->context, full_latest,
 					vhd->active_cert->pvop[LWS_TLS_SET_KEY_PATH],
 						ac->crx.pem, ac->crx.len,
 						ac->alloc_privkey_pem,
@@ -2627,12 +2893,12 @@ poll_again:
 					vhd->active_cert->pvop[
 					LWS_TLS_REQ_ELEMENT_COMMON_NAME]);
 
-			if (vhd->ipc_pending_saves > 0) {
+			/* the last answer finishes it, acme_ipc_line() */
+			ac->saves_awaited = 1;
+			if (vhd->ipc_pending_saves > 0)
 				lwsl_vhost_notice(vhd->vhost, "Waiting for %d IPC saves to complete...", vhd->ipc_pending_saves);
-				/* the last answer finishes it, acme_ipc_line() */
-				ac->saves_awaited = 1;
-			} else
-				acme_acquisition_succeeded(vhd);
+			else
+				acme_ipc_saves_done(vhd);
 
 			return -1;
 

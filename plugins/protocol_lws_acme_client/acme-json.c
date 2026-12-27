@@ -432,12 +432,14 @@ acme_ipc_int(const char *line, size_t len, const char *name)
 }
 
 static const char * const acme_ipc_save_reqs[] = {
-	"save_cert",			/* the first two store the cert */
+	"save_cert",			/* the first three store the cert */
 	"save_key",
+	"csr_issued",			/* ...for the CSR of its client's */
 	"save_auth_key",
 	"save_dns_challenge",
 	"cleanup_dns_challenge",
 	"trigger_resign",
+	"csr_renew",			/* its client is to be asked for a CSR */
 };
 
 void
@@ -469,10 +471,21 @@ acme_ipc_classify(const char *line, size_t len, struct acme_ipc_reply *r)
 		return;
 	}
 
+	if (rl == 7 && !strncmp(req, "get_csr", 7)) {
+		r->type = ACME_IPC_LINE_CSR;
+
+		return;
+	}
+
 	if (rl == 17 && !strncmp(req, "get_cert_validity", 17)) {
 		r->type = ACME_IPC_LINE_VALIDITY;
 		r->days_left = acme_ipc_int(line, len, "\"days_left\":");
 		r->total_days = acme_ipc_int(line, len, "\"total_days\":");
+		/* said whether or not the cert itself could be read */
+		r->csr_waiting = !lws_json_simple_strcmp(line, len,
+						"\"csr_waiting\":", "true");
+		r->renew = !lws_json_simple_strcmp(line, len, "\"renew\":",
+						   "true");
 
 		return;
 	}
@@ -481,7 +494,10 @@ acme_ipc_classify(const char *line, size_t len, struct acme_ipc_reply *r)
 		if (rl == strlen(acme_ipc_save_reqs[n]) &&
 		    !strncmp(req, acme_ipc_save_reqs[n], rl)) {
 			r->type = ACME_IPC_LINE_SAVE;
-			r->stores_cert = n < 2;
+			r->stores_cert = n < 3;
+			/* csr_issued: another CSR is waiting by now */
+			r->superseded = !lws_json_simple_strcmp(line, len,
+						"\"superseded\":", "true");
 
 			return;
 		}
@@ -513,6 +529,45 @@ acme_ipc_auth_key_import(const char *line, size_t len, struct lws_jwk *jwk)
 	free(dec);
 
 	return r;
+}
+
+int
+acme_csr_valid(const char *csr, size_t len)
+{
+	size_t n;
+
+	if (!len || len > ACME_CSR_B64_MAX)
+		return 0;
+
+	for (n = 0; n < len; n++)
+		if (!((csr[n] >= 'A' && csr[n] <= 'Z') ||
+		      (csr[n] >= 'a' && csr[n] <= 'z') ||
+		      (csr[n] >= '0' && csr[n] <= '9') ||
+		      csr[n] == '-' || csr[n] == '_'))
+			return 0;
+
+	return 1;
+}
+
+char *
+acme_ipc_csr_dup(const char *line, size_t len)
+{
+	const char *p;
+	size_t al;
+	char *csr;
+
+	p = lws_json_simple_find(line, len, "\"csr\":", &al);
+	if (!p || !acme_csr_valid(p, al))
+		return NULL;
+
+	csr = malloc(al + 1);
+	if (!csr)
+		return NULL;
+
+	memcpy(csr, p, al);
+	csr[al] = '\0';
+
+	return csr;
 }
 
 /* the issued cert's PEM body */

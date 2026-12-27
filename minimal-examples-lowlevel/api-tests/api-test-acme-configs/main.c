@@ -22,6 +22,10 @@
  *  - a sync for one zone leaves the other zones alone
  *  - a domains dir that can't be listed, and a config that can't be read,
  *    are not taken to be empty or gone: what was loaded is kept
+ *  - a cert's private key is its client's when its config has a
+ *    <fqdn>.client-key next to it: that is noticed, both ways, without the
+ *    config changing or being reloaded, and when we can't tell whether it is
+ *    there, a cert we have keeps what it was and a new one is not loaded
  */
 
 #include <libwebsockets.h>
@@ -103,6 +107,20 @@ t_rename(const char *from, const char *to)
 	lws_snprintf(p1, sizeof(p1), "%s/%s", base, to);
 
 	return rename(p, p1);
+}
+
+/* a link to itself: looking at it fails, but not because it isn't there */
+
+static int
+t_loop(const char *rel)
+{
+	const char *name = strrchr(rel, '/');
+	char p[512];
+
+	lws_snprintf(p, sizeof(p), "%s/%s", base, rel);
+
+	/* the target is taken relative to the directory the link is in */
+	return symlink(name ? name + 1 : rel, p);
 }
 
 static void
@@ -319,6 +337,51 @@ main(int argc, const char **argv)
 				"unreadable config is kept");
 		bad |= chmod(path, 0600);
 	}
+
+	/*
+	 * whose the cert's private key is, from the marker by its config
+	 * (a.com alone, b.com's removed config is still to go, below)
+	 */
+
+	bad |= t_expect(!www->client_key, "the key is ours by default");
+	bad |= t_write("domains/a.com/conf.d/www.a.com.client-key", "");
+	t_sync(&s, &owner, "a.com", 0);
+	bad |= t_expect(!s.added && !s.removed && www->client_key &&
+			acme_configs_find(&owner, "a.com", "www.a.com") == www,
+			"the key becomes its client's, config left in place");
+	bad |= t_unlink("domains/a.com/conf.d/www.a.com.client-key");
+	t_sync(&s, &owner, "a.com", 0);
+	bad |= t_expect(!s.added && !www->client_key,
+			"the key becomes ours again");
+
+	bad |= t_write("domains/a.com/conf.d/ck.a.com.json",
+		       t_conf("ck.a.com", NULL));
+	bad |= t_write("domains/a.com/conf.d/ck.a.com.client-key", "");
+	t_sync(&s, &owner, "a.com", 1);
+	c = acme_configs_find(&owner, "a.com", "ck.a.com");
+	bad |= t_expect(s.added == 1 && c && c->client_key,
+			"a new cert whose key is its client's");
+
+	/* unable to tell: the one we have stays as it is, a new one waits */
+
+	bad |= t_loop("domains/a.com/conf.d/www.a.com.client-key");
+	bad |= t_write("domains/a.com/conf.d/new.a.com.json",
+		       t_conf("new.a.com", NULL));
+	bad |= t_loop("domains/a.com/conf.d/new.a.com.client-key");
+	t_sync(&s, &owner, "a.com", 1);
+	bad |= t_expect(!s.added && !s.removed && !www->client_key &&
+			acme_configs_find(&owner, "a.com", "www.a.com") == www,
+			"unknown key holder keeps the cert as it was");
+	bad |= t_expect(!acme_configs_find(&owner, "a.com", "new.a.com"),
+			"unknown key holder doesn't load a new cert");
+	bad |= t_unlink("domains/a.com/conf.d/www.a.com.client-key");
+	bad |= t_unlink("domains/a.com/conf.d/new.a.com.client-key");
+	bad |= t_unlink("domains/a.com/conf.d/new.a.com.json");
+	bad |= t_unlink("domains/a.com/conf.d/ck.a.com.client-key");
+	bad |= t_unlink("domains/a.com/conf.d/ck.a.com.json");
+	t_sync(&s, &owner, "a.com", 1);
+	bad |= t_expect(s.removed == 1 && lws_dll2_count(&owner) == 4,
+			"and they go with their configs");
 
 	/* a disabled zone's certs go */
 

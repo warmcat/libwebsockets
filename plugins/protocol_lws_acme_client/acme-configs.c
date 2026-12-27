@@ -350,6 +350,33 @@ bail:
 	return NULL;
 }
 
+/*
+ * Whether the cert configured by conf, a <fqdn>.json in the conf.d at dirpath,
+ * is one whose private key its client holds: the monitor says so with a
+ * <fqdn>.client-key next to it, as it says a domain is disabled with an
+ * acme_disabled.  Returns 1 or 0, or -1 if we can't tell, eg, we may not look:
+ * that must not be taken for "no", since then we would make and store a key
+ * for a cert whose key was never meant to be here.
+ */
+
+static int
+acme_conf_client_key(const char *dirpath, const char *conf)
+{
+	size_t nl = strlen(conf);
+	char path[512];
+	struct stat st;
+
+	if (nl < 6 || (size_t)lws_snprintf(path, sizeof(path),
+				"%s/%.*s.client-key", dirpath, (int)(nl - 5),
+				conf) >= sizeof(path) - 1)
+		return -1;
+
+	if (!stat(path, &st))
+		return 1;
+
+	return errno == ENOENT ? 0 : -1;
+}
+
 static int
 acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 {
@@ -358,8 +385,8 @@ acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 	struct lws_acme_cert_config *old, *cfg;
 	char path[512], buf[ACME_CONF_MAX];
 	size_t nl = strlen(lde->name);
+	int fd, client_key;
 	ssize_t n;
-	int fd;
 
 	if (!lde->name[0]) {
 		/* the toplevel callback: we only get it if it was listed */
@@ -376,6 +403,17 @@ acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 		return 0;
 
 	old = acme_configs_find_conf(s->owner, sz->zone, lde->name);
+
+	client_key = acme_conf_client_key(dirpath, lde->name);
+	if (client_key < 0) {
+		/* as for a config we can't read: what we knew stands */
+		if (old)
+			old->seen = 1;
+		else
+			lwsl_warn("acme: %s: unable to tell who holds its "
+				  "key: errno %d\n", path, errno);
+		return 0;
+	}
 
 	fd = lws_open(path, O_RDONLY);
 	if (fd < 0) {
@@ -399,7 +437,12 @@ acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 
 	if (old && old->conf_json_len == (size_t)n &&
 	    !memcmp(old->conf_json, buf, (size_t)n)) {
-		/* what we already have */
+		/* what we already have, but its key may have changed hands */
+		if (old->client_key != (char)client_key)
+			lwsl_notice("acme: cert %s: its key is now held by %s\n",
+				    old->common_name, client_key ?
+				    "its client" : "us");
+		old->client_key = (char)client_key;
 		old->seen = 1;
 		return 0;
 	}
@@ -414,6 +457,7 @@ acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 	}
 
 	cfg->seen = 1;
+	cfg->client_key = (char)client_key;
 
 	if (old) {
 		if (!s->may_free) {
@@ -426,6 +470,7 @@ acme_sync_conf_cb(const char *dirpath, void *user, struct lws_dir_entry *lde)
 		/* the same cert, rewritten, keeps where it had got to */
 		if (!strcmp(old->common_name, cfg->common_name)) {
 			cfg->force_reissue = old->force_reissue;
+			cfg->reissue_owed = old->reissue_owed;
 			cfg->retry_not_before = old->retry_not_before;
 			cfg->fail_count = old->fail_count;
 		}

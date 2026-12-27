@@ -34,6 +34,12 @@
  *  - a refusal with no "req" (eg, authentication failed) is told apart
  *  - a validity answer gives its days, and a refused save that stores the
  *    cert is flagged
+ *  - for a cert whose key its client holds: a validity answer says whether
+ *    the client's CSR is waiting and whether a reissue was asked for, also
+ *    when the cert itself could not be read; the CSR's answer is told apart;
+ *    noting the CSR as issued is a save the acquisition needs, leaving a
+ *    reissue for the client is not; and a CSR is taken from its answer only
+ *    if it is base64url and no bigger than the finalize can carry
  *  - an answer to get_auth_key is told apart
  *  - an overlong line is dropped without losing the line after it
  *
@@ -68,6 +74,7 @@
 #include <libwebsockets.h>
 
 #include <string.h>
+#include <stdlib.h>
 
 #include "private-acme-client.h"
 
@@ -158,9 +165,15 @@ static const char *ajt_authz_error =
 	"  \"status\": 403\n"
 	"}";
 
+/* the shape of a CSR as its client sends it: the base64url of its DER */
+
+#define AJT_CSR "MIHxMIGYAgEAMBIxEDAOBgNVBAMMB25wcm8ucnMwWTATBgcqhkjOPQIBBggq" \
+		"hkjOPQMBBwNCAAQ_x-9Zr7"
+
 /*
  * The daemon's answers to a cert fetch saved over IPC, with a line for every
- * client in between, then the answer to an aging check, and a refusal
+ * client in between, then the answer to an aging check, the answers about a
+ * cert whose key its client holds, and a refusal
  */
 
 static const char *ajt_ipc_lines =
@@ -170,16 +183,39 @@ static const char *ajt_ipc_lines =
 	"{\"req\":\"save_cert\",\"status\":\"ok\"}\n"
 	"{\"req\":\"get_cert_validity\",\"status\":\"ok\",\"days_left\":4,\"total_days\":6}\n"
 	"{\"req\":\"get_auth_key\",\"status\":\"error\",\"none\":true,\"msg\":\"No account key\"}\n"
+	"{\"req\":\"get_cert_validity\",\"status\":\"ok\",\"days_left\":5,\"total_days\":6,\"csr_waiting\":true,\"renew\":false}\n"
+	"{\"req\":\"get_cert_validity\",\"status\":\"ok\",\"days_left\":5,\"total_days\":6,\"csr_waiting\":false,\"renew\":true}\n"
+	"{\"req\":\"get_cert_validity\",\"status\":\"error\",\"msg\":\"Could not read certificate\",\"csr_waiting\":true,\"renew\":false}\n"
+	"{\"req\":\"get_csr\",\"status\":\"ok\",\"csr\":\"" AJT_CSR "\"}\n"
+	"{\"req\":\"get_csr\",\"status\":\"error\",\"none\":true,\"msg\":\"No CSR waiting\"}\n"
+	"{\"req\":\"csr_issued\",\"status\":\"error\",\"msg\":\"Unable to rename into place\"}\n"
+	"{\"req\":\"csr_issued\",\"status\":\"ok\"}\n"
+	"{\"req\":\"csr_issued\",\"status\":\"ok\",\"superseded\":true}\n"
+	"{\"req\":\"csr_renew\",\"status\":\"ok\"}\n"
 	"{\"status\":\"error\",\"msg\":\"Authentication Failed\"}\n";
 
+/*
+ * type, days left, total days, ok, stores the cert, CSR waiting, renew,
+ * superseded
+ */
+
 static const struct acme_ipc_reply ajt_ipc_want[] = {
-	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1 },
-	{ ACME_IPC_LINE_SAVE,		0, 0, 0, 1 },
-	{ ACME_IPC_LINE_UNRELATED,	0, 0, 1, 0 },
-	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1 },
-	{ ACME_IPC_LINE_VALIDITY,	4, 6, 1, 0 },
-	{ ACME_IPC_LINE_AUTH_KEY,	0, 0, 0, 0 },
-	{ ACME_IPC_LINE_REFUSED,	0, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 0, 1, 0, 0, 0 },
+	{ ACME_IPC_LINE_UNRELATED,	0, 0, 1, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1, 0, 0, 0 },
+	{ ACME_IPC_LINE_VALIDITY,	4, 6, 1, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_AUTH_KEY,	0, 0, 0, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_VALIDITY,	5, 6, 1, 0, 1, 0, 0 },
+	{ ACME_IPC_LINE_VALIDITY,	5, 6, 1, 0, 0, 1, 0 },
+	{ ACME_IPC_LINE_VALIDITY,	0, 0, 0, 0, 1, 0, 0 },
+	{ ACME_IPC_LINE_CSR,		0, 0, 1, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_CSR,		0, 0, 0, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 0, 1, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1, 0, 0, 0 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 1, 0, 0, 1 },
+	{ ACME_IPC_LINE_SAVE,		0, 0, 1, 0, 0, 0, 0 },
+	{ ACME_IPC_LINE_REFUSED,	0, 0, 0, 0, 0, 0, 0 },
 };
 
 struct ajt_ipc_got {
@@ -560,15 +596,73 @@ ajt_ipc(int bw)
 		if (r->type != w->type || r->ok != w->ok ||
 		    r->stores_cert != w->stores_cert ||
 		    r->days_left != w->days_left ||
-		    r->total_days != w->total_days) {
+		    r->total_days != w->total_days ||
+		    r->csr_waiting != w->csr_waiting || r->renew != w->renew ||
+		    r->superseded != w->superseded) {
 			lwsl_err("ipc (%d): line %d: type %d ok %d cert %d "
-				 "days %d/%d, want %d %d %d %d/%d\n", bw, (int)n,
+				 "days %d/%d csr %d renew %d superseded %d, "
+				 "want %d %d %d %d/%d %d %d %d\n", bw, (int)n,
 				 r->type, r->ok, r->stores_cert, r->days_left,
-				 r->total_days, w->type, w->ok, w->stores_cert,
-				 w->days_left, w->total_days);
+				 r->total_days, r->csr_waiting, r->renew,
+				 r->superseded,
+				 w->type, w->ok, w->stores_cert,
+				 w->days_left, w->total_days, w->csr_waiting,
+				 w->renew, w->superseded);
 			bad = 1;
 		}
 	}
+
+	return bad;
+}
+
+/* the CSR in the daemon's answer to get_csr, or nothing if it isn't one */
+
+static int
+ajt_csr_answer(const char *what, const char *csr, size_t csr_len, int usable)
+{
+	size_t al = csr_len + 64;
+	char *line = malloc(al), *got;
+	int n, bad = 0;
+
+	if (!line)
+		return 1;
+
+	n = lws_snprintf(line, al, "{\"req\":\"get_csr\",\"status\":\"ok\","
+			 "\"csr\":\"%.*s\"}", (int)csr_len, csr);
+	got = acme_ipc_csr_dup(line, (size_t)n);
+
+	if (!!got != usable) {
+		lwsl_err("csr: %s: %s, but it is %susable\n", what,
+			 got ? "taken" : "refused", usable ? "" : "not ");
+		bad = 1;
+	} else if (got && (strlen(got) != csr_len ||
+			   memcmp(got, csr, csr_len))) {
+		lwsl_err("csr: %s: not what was sent\n", what);
+		bad = 1;
+	}
+
+	free(got);
+	free(line);
+
+	return bad;
+}
+
+static int
+ajt_csr(void)
+{
+	char big[ACME_CSR_B64_MAX + 2];
+	int bad;
+
+	memset(big, 'A', sizeof(big));
+
+	bad = ajt_csr_answer("a CSR", AJT_CSR, strlen(AJT_CSR), 1);
+	bad |= ajt_csr_answer("the biggest", big, ACME_CSR_B64_MAX, 1);
+	bad |= ajt_csr_answer("too big", big, ACME_CSR_B64_MAX + 1, 0);
+	bad |= ajt_csr_answer("empty", "", 0, 0);
+	/* base64, PEM armour, or anything that could leave a JSON string */
+	bad |= ajt_csr_answer("base64", "MIHx+MIG/YAg=", 13, 0);
+	bad |= ajt_csr_answer("PEM", "-----BEGIN CERTIFICATE REQUEST-----", 35, 0);
+	bad |= ajt_csr_answer("escaped", "MIHx\\nMIGY", 10, 0);
 
 	return bad;
 }
@@ -775,6 +869,7 @@ main(int argc, const char **argv)
 		ajt_result("cert", ajt_cert(bw));
 	}
 	ajt_result("auth key", ajt_auth_key());
+	ajt_result("csr", ajt_csr());
 	ajt_result("dns-01 name", ajt_dns01_name());
 
 	lwsl_user("Completed: PASS: %d, FAIL: %d\n", oks, fails);

@@ -19,6 +19,14 @@
  *  - after a failed acquisition the cert backs off, 2h then doubling up to
  *    24h, and is due again once that has passed
  *  - a success ends the backoff
+ *  - a cert whose key its client holds is never due without a CSR from the
+ *    client, however little life it has left, or none, and even if forced
+ *  - with a CSR waiting it is due when it would be anyway, when the root
+ *    daemon holds a request to reissue it, or once it is two days old; a
+ *    younger one is not, unless forced
+ *  - one whose stored cert was not issued for the CSR waiting now is due
+ *    however new that cert is, until an acquisition for it succeeds
+ *  - it backs off after failures like any other, unless forced
  *  - the backoff is the cert's own: with two certs due, the first failing
  *    every time it is tried, the second is still tried, and renewed, while
  *    the first backs off... the backoff was once shared by every cert, so
@@ -162,6 +170,139 @@ ar_backoff(void)
 	return bad;
 }
 
+/* a cert whose private key its client holds */
+
+static struct acme_ipc_reply
+ar_client_validity(int ok, int days_left, int total_days, int csr, int renew)
+{
+	struct acme_ipc_reply r = ar_validity(ok, days_left, total_days);
+
+	r.csr_waiting = !!csr;
+	r.renew = !!renew;
+
+	return r;
+}
+
+static int
+ar_client_key(void)
+{
+	struct lws_acme_cert_config cfg;
+	struct acme_ipc_reply r;
+	lws_usec_t now = 1000 * AR_HOUR;
+	int bad = 0;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.client_key = 1;
+
+	/* no CSR: nothing to issue it with, whatever else is true */
+
+	r = ar_client_validity(1, 1, 6, 0, 0);
+	bad |= ar_expect("aging, no CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(1, -2, 6, 0, 0);
+	bad |= ar_expect("expired, no CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(0, 0, 0, 0, 0);
+	bad |= ar_expect("no cert, no CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(1, 5, 6, 0, 1);
+	bad |= ar_expect("reissue asked, no CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_NOT_DUE);
+	cfg.force_reissue = 1;
+	r = ar_client_validity(1, 1, 6, 0, 0);
+	bad |= ar_expect("forced, no CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	cfg.force_reissue = 0;
+
+	/* a CSR is waiting */
+
+	r = ar_client_validity(0, 0, 0, 1, 0);
+	bad |= ar_expect("no cert, CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_DUE);
+	r = ar_client_validity(1, 1, 6, 1, 0);
+	bad |= ar_expect("aging, CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_DUE);
+	r = ar_client_validity(1, 22, 90, 1, 0);
+	bad |= ar_expect("aging 90, CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_DUE);
+
+	/* ...early: not for a cert only just issued, unless that was asked */
+
+	r = ar_client_validity(1, 6, 6, 1, 0);
+	bad |= ar_expect("new, CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(1, 5, 6, 1, 0);
+	bad |= ar_expect("a day old, CSR", acme_renew_verdict(&cfg, &r, now),
+			 ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(1, 4, 6, 1, 0);
+	bad |= ar_expect("two days old, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_DUE);
+	r = ar_client_validity(1, 89, 90, 1, 0);
+	bad |= ar_expect("a day old of 90, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_NOT_DUE);
+	r = ar_client_validity(1, 88, 90, 1, 0);
+	bad |= ar_expect("two days old of 90, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_DUE);
+	r = ar_client_validity(1, 6, 6, 1, 1);
+	bad |= ar_expect("new, reissue asked, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_DUE);
+	cfg.force_reissue = 1;
+	r = ar_client_validity(1, 6, 6, 1, 0);
+	bad |= ar_expect("new, forced, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_DUE);
+	cfg.force_reissue = 0;
+
+	/*
+	 * the cert we stored wasn't for the CSR waiting now: that one is
+	 * issued however new the cert is, until an acquisition succeeds
+	 */
+
+	cfg.reissue_owed = 1;
+	r = ar_client_validity(1, 6, 6, 1, 0);
+	bad |= ar_expect("new, reissue owed, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_DUE);
+	r = ar_client_validity(1, 6, 6, 0, 0);
+	bad |= ar_expect("new, reissue owed, no CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_NOT_DUE);
+	acme_renew_failed(&cfg, now);
+	r = ar_client_validity(1, 6, 6, 1, 0);
+	bad |= ar_expect("reissue owed, CSR, backing off",
+			 acme_renew_verdict(&cfg, &r, now + 1),
+			 ACME_RENEW_BACKOFF);
+	bad |= ar_expect("reissue owed, CSR, backed off",
+			 acme_renew_verdict(&cfg, &r, now + 2 * AR_HOUR),
+			 ACME_RENEW_DUE);
+	acme_renew_succeeded(&cfg);
+	bad |= ar_expect("new, reissue done, CSR",
+			 acme_renew_verdict(&cfg, &r, now), ACME_RENEW_NOT_DUE);
+
+	/* after a failure it backs off, also when the reissue was asked for */
+
+	acme_renew_failed(&cfg, now);
+	r = ar_client_validity(1, 1, 6, 1, 0);
+	bad |= ar_expect("aging, CSR, backing off",
+			 acme_renew_verdict(&cfg, &r, now + 1),
+			 ACME_RENEW_BACKOFF);
+	r = ar_client_validity(1, 6, 6, 1, 1);
+	bad |= ar_expect("reissue asked, CSR, backing off",
+			 acme_renew_verdict(&cfg, &r, now + 1),
+			 ACME_RENEW_BACKOFF);
+	r = ar_client_validity(1, 6, 6, 1, 0);
+	bad |= ar_expect("new, CSR, backing off",
+			 acme_renew_verdict(&cfg, &r, now + 1),
+			 ACME_RENEW_NOT_DUE);
+	cfg.force_reissue = 1;
+	bad |= ar_expect("forced, CSR, backing off",
+			 acme_renew_verdict(&cfg, &r, now + 1), ACME_RENEW_DUE);
+	cfg.force_reissue = 0;
+	r = ar_client_validity(1, 1, 6, 1, 0);
+	bad |= ar_expect("aging, CSR, backed off",
+			 acme_renew_verdict(&cfg, &r, now + 2 * AR_HOUR),
+			 ACME_RENEW_DUE);
+
+	return bad;
+}
+
 /*
  * The case that let selfdns.org expire: npro.rs first in the list, both
  * nearly expired, and every acquisition for npro.rs failing.  Each hour, as
@@ -254,6 +395,7 @@ main(int argc, const char **argv)
 
 	ar_result("due", ar_due());
 	ar_result("backoff", ar_backoff());
+	ar_result("client key", ar_client_key());
 	ar_result("starvation", ar_starvation());
 
 	lwsl_user("Completed: PASS: %d, FAIL: %d\n", oks, fails);

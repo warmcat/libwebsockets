@@ -59,6 +59,20 @@ struct lws_acme_cert_config {
 	const char *profile;
 	struct lws_acme_cert_config_acme *acme;
 
+	/*
+	 * The host the cert is for keeps its private key, and hands us a CSR
+	 * through the cert distribution server when it wants the cert issued:
+	 * its <fqdn>.json has a <fqdn>.client-key next to it.  We have no key
+	 * to renew it with, so it is only ever issued for a CSR that is
+	 * waiting: see acme-renew.c
+	 */
+	char client_key;
+
+	/* a cert whose key its client holds was stored, but a CSR from its
+	 * client is still waiting that it was not issued for: issue that one
+	 * however new the cert is, after the backoff: see acme-renew.c */
+	char reissue_owed;
+
 	/* reissue on the next evaluation however much validity is left: set
 	 * by an LWSSMDCL_CERTS force-reissue, cleared as acquisition starts */
 	char force_reissue;

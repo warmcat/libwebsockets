@@ -161,6 +161,26 @@ the log says how that went.  The `lws-dht-dnssec-monitor`
 UI sends the request from the "Force reissue" button on each row of its TLS
 certificates table, and shows the result.
 
+### Certs whose key their client holds
+
+A cert with a `<common-name>.client-key` file next to its config in `conf.d`
+is one whose host makes and keeps the private key.  The ACME client makes no
+key for it and **never renews it by itself**, however little validity is left:
+it issues it when a CSR from its host is waiting, finalizing the order with
+that CSR, and stores only the cert.  A forced reissue of one with no CSR
+waiting is left as a note for its host, which is told to send one.
+
+The CSR reaches the root daemon through `lws-cert-dist-server`; the ACME
+client asks the daemon for it (`get_csr`) and tells it when the cert is stored
+(`csr_issued`).  It is told a CSR arrived with
+
+```json
+{"acme":"csr-waiting","domain":"example.com","common-name":"www.example.com"}
+```
+
+on `LWSSMDCL_CERTS`, which brings the next evaluation forward to now.  See
+[Certs whose private key the client holds](../protocol_lws_cert_dist_server/README-client-key.md).
+
 ## How a dns-01 challenge is put in place
 
 The DNS plugin hands the challenge TXT to the `lws-dht-dnssec-monitor` root

@@ -66,6 +66,7 @@ typedef enum {
 	ACME_IPC_LINE_SAVE,		/* answers one of our save-type requests */
 	ACME_IPC_LINE_VALIDITY,		/* answers get_cert_validity */
 	ACME_IPC_LINE_AUTH_KEY,		/* answers get_auth_key */
+	ACME_IPC_LINE_CSR,		/* answers get_csr */
 	ACME_IPC_LINE_REFUSED,		/* refuses a request of ours, unknown which */
 } acme_ipc_line_t;
 
@@ -74,7 +75,19 @@ struct acme_ipc_reply {
 	int			days_left;	/* VALIDITY */
 	int			total_days;	/* VALIDITY */
 	unsigned int		ok:1;		/* "status":"ok" */
-	unsigned int		stores_cert:1;	/* SAVE of the cert or its key */
+	unsigned int		stores_cert:1;	/* SAVE the acquisition needs */
+	/*
+	 * VALIDITY, of a cert whose key its client holds: a CSR from the
+	 * client is waiting to be issued, and somebody asked for the cert to
+	 * be reissued, which the client is told when it next asks
+	 */
+	unsigned int		csr_waiting:1;
+	unsigned int		renew:1;
+	/*
+	 * SAVE, of csr_issued: the cert is stored, but the CSR waiting by
+	 * then was another one, which stays waiting
+	 */
+	unsigned int		superseded:1;
 };
 
 /*
@@ -135,6 +148,12 @@ struct acme_connection {
 
 	char *alloc_privkey_pem;
 
+	/*
+	 * A cert whose key its client holds: the client's CSR, base64url, which
+	 * the finalize sends as it is.  There is no key of ours then.
+	 */
+	char *csr;
+
 	struct acme_cert_rx crx;	/* the issued cert + chain, as PEM */
 
 	char *dest;
@@ -153,6 +172,8 @@ struct acme_connection {
 	unsigned int saves_awaited:1;	/* cert fetched, waiting on IPC saves */
 	time_t not_after;		/* of the cert the CA issued, or 0 */
 	unsigned int save_refused:1;	/* the daemon refused to store cert / key */
+	unsigned int csr_marked:1;	/* the daemon was told the CSR is issued */
+	unsigned int csr_superseded:1;	/* ...and another was waiting by then */
 };
 
 struct per_vhost_data__lws_acme_client {
@@ -210,10 +231,12 @@ struct per_vhost_data__lws_acme_client {
 	 * Save-type requests on the current IPC connection still waiting for
 	 * their answer line.  An aging validity request is outstanding while
 	 * aging_current_cert is set, and the acquisition's get_auth_key while
-	 * ipc_key_pending is.  All go when the connection does.
+	 * ipc_key_pending is, or its get_csr while ipc_csr_pending is.  All go
+	 * when the connection does.
 	 */
 	int ipc_pending_saves;
 	char ipc_key_pending;
+	char ipc_csr_pending;
 	char ipc_failing;
 
 	struct lws_dll2 *aging_current_cert;
@@ -278,6 +301,35 @@ acme_ipc_classify(const char *line, size_t len, struct acme_ipc_reply *r);
 
 int
 acme_ipc_auth_key_import(const char *line, size_t len, struct lws_jwk *jwk);
+
+/*
+ * A CSR from the client that holds a cert's key reaches us as the base64url
+ * of its DER, which is how the CA's finalize takes it.  The most we carry is
+ * what still fits in the finalize's JWS with the largest keys the CA issues
+ * for (an RSA-4096 CSR is about 1600 chars); the cert distribution server and
+ * the root daemon refuse anything bigger before it gets here.
+ */
+#define ACME_CSR_B64_MAX		2048
+
+/* nonzero if the len chars at csr can be a CSR as base64url */
+int
+acme_csr_valid(const char *csr, size_t len);
+
+/*
+ * The waiting CSR from the daemon's ok answer to get_csr, as a NUL-terminated
+ * heap copy the caller frees, or NULL if the answer doesn't hold a usable one.
+ */
+char *
+acme_ipc_csr_dup(const char *line, size_t len);
+
+/*
+ * A cert whose key its client holds can only be reissued early, ie, with
+ * more than a quarter of its life left and without anybody forcing it, once
+ * it is this old.  A client that lost its key needs a new cert straight away,
+ * but one that kept asking would use up the CA's allowance of identical certs
+ * (Let's Encrypt: 5 in 7 days), which the renewals come out of too.
+ */
+#define ACME_CLIENT_KEY_EARLY_MIN_AGE_DAYS	2
 
 /*
  * Append len bytes of the cert body as it arrives.  Returns 1 if the body

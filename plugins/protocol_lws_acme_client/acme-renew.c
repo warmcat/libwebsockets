@@ -36,6 +36,17 @@
  * acquisition for, a cert that kept failing early in the list took the only
  * attempt every time the backoff ran out: the certs after it were never
  * tried, and expired.
+ *
+ * A cert whose private key its client holds (lws_acme_cert_config.client_key) is
+ * different: we have no key to make a CSR with, so nothing here can renew it.
+ * It is issued only when a CSR from its client is waiting, and then when it is
+ * due as above, or the root daemon holds a request to reissue it, or the CSR
+ * is one the cert we last stored was not issued for (reissue_owed), or the
+ * cert is at least ACME_CLIENT_KEY_EARLY_MIN_AGE_DAYS old.  A client only
+ * sends a CSR early when it has no key for the cert it has, so it can't wait
+ * for the cert to become due; but a client must not be able to have us ask
+ * the CA for a cert as often as it likes.  Without a CSR it is never due,
+ * however little life it has left: it waits for its client.
  */
 
 #if !defined(LWS_PLUGIN_STATIC)
@@ -69,10 +80,24 @@ acme_renew_t
 acme_renew_verdict(const struct lws_acme_cert_config *cfg,
 		   const struct acme_ipc_reply *r, lws_usec_t now)
 {
+	int aging = !r->ok ||
+		    (r->total_days && r->days_left <= (r->total_days / 4));
+
+	if (cfg->client_key) {
+		if (!r->csr_waiting)
+			return ACME_RENEW_NOT_DUE;
+
+		if (!cfg->force_reissue && !aging && !r->renew &&
+		    !cfg->reissue_owed &&
+		    r->total_days - r->days_left <
+					ACME_CLIENT_KEY_EARLY_MIN_AGE_DAYS)
+			return ACME_RENEW_NOT_DUE;
+	}
+
 	if (cfg->force_reissue)
 		return ACME_RENEW_DUE;
 
-	if (r->ok && !(r->total_days && r->days_left <= (r->total_days / 4)))
+	if (!cfg->client_key && !aging)
 		return ACME_RENEW_NOT_DUE;
 
 	if (now < cfg->retry_not_before)
@@ -100,4 +125,5 @@ acme_renew_succeeded(struct lws_acme_cert_config *cfg)
 {
 	cfg->fail_count = 0;
 	cfg->retry_not_before = 0;
+	cfg->reissue_owed = 0;
 }
