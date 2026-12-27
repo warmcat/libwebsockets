@@ -291,6 +291,71 @@ json_escape(char *esc, size_t esc_len, const char *s)
 #define MON_SIGN_VALIDITY_MIN_SECS	(24 * 3600)
 #define MON_SIGN_VALIDITY_MAX_DAYS	365
 
+/* monitor-csr.c */
+
+/*
+ * The most a CSR from the client that holds a cert's key may be, as the
+ * base64url of its DER: what the ACME client can carry to the CA, its
+ * ACME_CSR_B64_MAX
+ */
+#define MON_CSR_B64_MAX		2048
+
+/*
+ * A cert whose private key its client holds: where what is kept about it is.
+ * domain and fqdn must already be known to be DNS names, the request handling
+ * refuses anything else.
+ */
+struct monitor_csr {
+	const char	*base_dir;
+	const char	*env;		/* "production" or "staging" */
+	const char	*domain;
+	const char	*fqdn;
+};
+
+/* nonzero if the len chars at csr can be a CSR as base64url */
+int
+monitor_csr_valid(const char *csr, size_t len);
+
+/*
+ * The path of the cert's file of that kind, "csr", "issued" or "renew".
+ * Returns nonzero if it doesn't fit.
+ */
+int
+monitor_csr_path(const struct monitor_csr *c, const char *kind, char *path,
+		 size_t len);
+
+/*
+ * The CSR filed at path, into buf, which has room for MON_CSR_B64_MAX + 1.
+ * Returns its length, 0 if there is none, or -1 if what is there can't be
+ * read or isn't one: the stub that files them is the only other writer, but
+ * what we hand on goes to the CA.
+ */
+int
+monitor_csr_read(const char *path, char *buf);
+
+/* whether a CSR is waiting to be issued, and whether a reissue is wanted */
+void
+monitor_csr_state(const struct monitor_csr *c, int *waiting, int *renew);
+
+#define MON_CSR_ISSUED		0
+#define MON_CSR_SUPERSEDED	1
+
+/*
+ * The cert for the CSR given was stored.  If it is the one waiting, it
+ * becomes the one the cert was issued for, and a reissue that was wanted is
+ * over: MON_CSR_ISSUED.  If another is waiting by now, nothing changes:
+ * MON_CSR_SUPERSEDED.  Otherwise -1, with errno set.
+ */
+int
+monitor_csr_issued(const struct monitor_csr *c, const char *csr, size_t len);
+
+/*
+ * Note that the cert is to be reissued, for its client to be told.  The csr
+ * dir must be there.  Returns 0, or -1 with errno set.
+ */
+int
+monitor_csr_renew(const struct monitor_csr *c);
+
 /* monitor-ipc-auth.c */
 
 /*

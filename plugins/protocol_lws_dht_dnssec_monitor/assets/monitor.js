@@ -390,6 +390,9 @@ function handleResponse(data) {
             window.ipInventory = [];
             window.ipInventoryMore = false;
         }
+        /* the checkbox goes back to showing who holds the key */
+        if (data.req === 'set_tls_client_key')
+            sendReq({ req: 'get_all_tls' });
         if (data.req === 'dht_serials') {
             if (data.domain && data.domain !== dhtSerials.domain)
                 return; /* about a domain we left */
@@ -632,9 +635,25 @@ function handleResponse(data) {
             else
                 showToast('Certificate reissue failed: ' + data.msg, true);
             break;
-        case 'force_cert_reissue_result':
-            /* the ACME client took the request up (if not, see above) */
-            showToast('The ACME client is reissuing ' + data.fqdn);
+        case 'force_cert_reissue_result': {
+            /*
+             * the ACME client took the request up (if not, see above).  It
+             * can't reissue a cert whose host holds the key until the host
+             * sends a CSR: it leaves that with the root process a moment
+             * later, which the row then shows
+             */
+            const held = Object.values(window.allTlsCache).some(a =>
+                Array.isArray(a) && a.some(t => t.fqdn === data.fqdn && t.client_key));
+            if (held) {
+                showToast('The host of ' + data.fqdn + ' is asked for a CSR when it next connects');
+                setTimeout(() => sendReq({ req: 'get_all_tls' }), 3000);
+            } else
+                showToast('The ACME client is reissuing ' + data.fqdn);
+            break;
+        }
+        case 'set_tls_client_key':
+            showToast('Private key holder saved');
+            sendReq({ req: 'get_all_tls' });
             break;
         case 'get_acme_log':
             if (data.log) {
@@ -1842,7 +1861,7 @@ function updateGlobalTlsTable() {
     }
 
     if (allTlsList.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="loading">No TLS subdomains configured across any domain.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="loading">No TLS subdomains configured across any domain.</td></tr>';
 
         const row = document.getElementById('tls-summary-row');
         if (row) row.classList.add('hide');
@@ -1874,13 +1893,41 @@ function updateGlobalTlsTable() {
             }
         }
 
+        /*
+         * Whose the cert's private key is: ours, sent to its host with the
+         * cert, or its host's own, which then sends us a CSR.  Such a cert
+         * can't be renewed here, so say what it is waiting for.
+         */
+        let keyNote = '';
+        if (t.client_key && t.csr_waiting)
+            keyNote = ' <span class="text-orange">CSR waiting</span>';
+        else if (t.client_key && t.renew)
+            keyNote = ' <span class="text-orange">awaiting its CSR</span>';
+        const keyTd = t.acme === false ? '<td>-</td>' :
+            `<td class="tls-key"><label title="Its host keeps the private key, and sends a CSR when the certificate is to be issued"><input type="checkbox" class="tls-client-key"${t.client_key ? ' checked' : ''}> held by its host</label>${keyNote}</td>`;
+
         tr.innerHTML = `
             <td>${escapeHtml(t.fqdn)}${t.port ? ':' + escapeHtml(t.port) : ''}</td>
             <td>${locExp}</td>
             <td>${remExp}</td>
             <td>${issuer}</td>
+            ${keyTd}
             <td class="tls-actions"><button class="btn btn-sm secondary btn-provision">Provision</button><button class="btn btn-sm secondary btn-reissue" title="Have the ACME client reissue this certificate now, however long it has left">Force reissue</button></td>
         `;
+        const cbKey = tr.querySelector('.tls-client-key');
+        if (cbKey) cbKey.addEventListener('change', () => {
+            const msg = cbKey.checked ?
+                'Have the host of ' + t.fqdn + ' keep its private key?\n\n' +
+                'No key is made or kept here for it any more, and its ' +
+                'certificate is only issued when its host sends a CSR.' :
+                'Keep the private key of ' + t.fqdn + ' here again?\n\n' +
+                'Its host is sent the key with the certificate, from the ' +
+                'next time it is issued.';
+            if (confirm(msg))
+                sendReq({ req: 'set_tls_client_key', domain: t.domain, subdomain: t.fqdn, enabled: cbKey.checked });
+            else
+                cbKey.checked = !cbKey.checked;
+        });
         const btn = tr.querySelector('.btn-provision');
         if (btn) btn.addEventListener('click', () => document.getElementById('tab-btn-dist').click());
 
@@ -1893,9 +1940,12 @@ function updateGlobalTlsTable() {
         btnReissue.disabled = !(domObj && domObj.acme_enabled === true) || t.acme === false;
         if (t.acme === false)
             btnReissue.title = 'There is no ACME config for this certificate: set its port again in the zone to make one';
+        if (t.client_key)
+            btnReissue.title = 'Have its host asked for a new CSR when it next connects, and the certificate reissued for it, however long it has left';
         btnReissue.addEventListener('click', () => {
             if (confirm('Reissue the certificate for ' + t.fqdn +
-                        ' now, however long it has left?\n\n' +
+                        (t.client_key ? ' when its host next sends a CSR' : ' now') +
+                        ', however long it has left?\n\n' +
                         'Let\'s Encrypt allows only 5 identical certificates per week.'))
                 sendReq({ req: 'force_cert_reissue', domain: t.domain, fqdn: t.fqdn });
         });

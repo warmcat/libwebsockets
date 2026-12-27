@@ -15,10 +15,11 @@
  *    is accepted
  *  - what the proxy forwards for a browser ("sub":"ui") is accepted for
  *    the requests the UI makes...
- *  - ...but not for saving keys, certs or dns-01 challenges, or asking for
- *    a resign, which only the ACME client may, nor for update_whois, which
- *    only the whois lookups may... a browser could once have the proxy
- *    overwrite a domain's TLS key and cert
+ *  - ...but not for saving keys, certs or dns-01 challenges, asking for a
+ *    resign, or fetching, marking issued or asking for the CSR of a cert
+ *    whose key its client holds, which only the ACME client may, nor for
+ *    update_whois, which only the whois lookups may... a browser could once
+ *    have the proxy overwrite a domain's TLS key and cert
  *  - the ACME client and the whois lookups each get theirs, and not the
  *    other's
  */
@@ -81,12 +82,14 @@ mia_expect(struct lws_jwk *secret, const char *jwt, const char *req,
 static const char * const mia_ui_reqs[] = {
 	"get_domains", "get_zone", "update_zone", "get_all_tls", "create_tls",
 	"set_acme_config", "regen_keys", "get_cert_validity",
+	"set_tls_client_key",
 };
 
 static const char * const mia_acme_reqs[] = {
 	"save_auth_key", "get_auth_key", "save_cert", "save_key",
 	"save_dns_challenge",
 	"cleanup_dns_challenge", "trigger_resign",
+	"get_csr", "csr_issued", "csr_renew",
 };
 
 static int

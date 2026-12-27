@@ -54,6 +54,9 @@ static const struct {
 	{ "save_dns_challenge",		MON_IPC_SUB_ACME },
 	{ "cleanup_dns_challenge",	MON_IPC_SUB_ACME },
 	{ "trigger_resign",		MON_IPC_SUB_ACME },
+	{ "get_csr",			MON_IPC_SUB_ACME },
+	{ "csr_issued",			MON_IPC_SUB_ACME },
+	{ "csr_renew",			MON_IPC_SUB_ACME },
 	{ "update_whois",		MON_IPC_SUB_WHOIS },
 };
 

@@ -1850,6 +1850,11 @@ get_dane_hash(const char *base_dir, const char *domain, const char *certs_dir, c
  * but as one the ACME client knows nothing about ("acme":false): it once
  * looked like a cert the ACME client looked after, but its reissue could not
  * be forced and it was never renewed.
+ *
+ * "client_key" says the cert's client holds its private key, and then
+ * "csr_waiting" that a CSR from it is waiting to be issued, and "renew" that
+ * the cert is to be reissued, for which a CSR is awaited: see
+ * handle_req_get_csr().
  */
 
 static char *
@@ -1858,8 +1863,10 @@ tls_row(struct vhd *vhd, const char *domain, const char *conf_d,
 {
 	char path[1024], fqdn[256], esc_fqdn[MON_ESC_DOMAIN_SZ], buf[16];
 	char dane0[128] = { 0 }, dane1[128] = { 0 };
+	int port = 0, acme = 1, fd, client_key, csr_waiting, renew;
+	const char *env = vhd->acme_production ? "production" : "staging";
 	size_t nl = strlen(name), sl;
-	int port = 0, acme = 1, fd;
+	struct monitor_csr c;
 	struct stat st;
 	ssize_t n;
 
@@ -1894,18 +1901,31 @@ tls_row(struct vhd *vhd, const char *domain, const char *conf_d,
 		}
 	}
 
-	get_dane_hash(vhd->base_dir, domain, vhd->acme_production ?
-		      "production" : "staging", fqdn, 0, dane0, sizeof(dane0));
-	get_dane_hash(vhd->base_dir, domain, vhd->acme_production ?
-		      "production" : "staging", fqdn, 1, dane1, sizeof(dane1));
+	get_dane_hash(vhd->base_dir, domain, env, fqdn, 0, dane0, sizeof(dane0));
+	get_dane_hash(vhd->base_dir, domain, env, fqdn, 1, dane1, sizeof(dane1));
+
+	lws_snprintf(path, sizeof(path), "%s/%s.client-key", conf_d, fqdn);
+	client_key = acme && !stat(path, &st);
+	c.base_dir = vhd->base_dir;
+	c.env = env;
+	c.domain = domain;
+	c.fqdn = fqdn;
+	monitor_csr_state(&c, &csr_waiting, &renew);
+	csr_waiting &= client_key;
+	renew &= client_key;
 
 	if (!*first)
 		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), ",");
 	tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx),
 			   "{\"fqdn\":\"%s\",\"port\":%d,\"acme\":%s,"
+			   "\"client_key\":%s,\"csr_waiting\":%s,"
+			   "\"renew\":%s,"
 			   "\"dane0\":\"%s\",\"dane1\":\"%s\"}",
 			   json_escape(esc_fqdn, sizeof(esc_fqdn), fqdn), port,
-			   acme ? "true" : "false", dane0, dane1);
+			   acme ? "true" : "false",
+			   client_key ? "true" : "false",
+			   csr_waiting ? "true" : "false",
+			   renew ? "true" : "false", dane0, dane1);
 	*first = 0;
 
 	return tx;
@@ -2014,6 +2034,9 @@ handle_req_delete_tls(struct vhd *vhd, struct pss *root_pss, struct monitor_req_
 	lws_snprintf(d_path, sizeof(d_path), "%s/domains/%s/conf.d/%s.json", vhd->base_dir, a->domain, a->subdomain);
 	unlink(d_path);
 	lws_snprintf(d_path, sizeof(d_path), "%s/domains/%s/conf.d/%s.port", vhd->base_dir, a->domain, a->subdomain);
+	unlink(d_path);
+	/* whose its key was goes with it: a new config starts as ours */
+	lws_snprintf(d_path, sizeof(d_path), "%s/domains/%s/conf.d/%s.client-key", vhd->base_dir, a->domain, a->subdomain);
 	unlink(d_path);
 	tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\"}\n", a->req);
 	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
@@ -2391,7 +2414,8 @@ handle_req_get_cert_validity(struct vhd *vhd, struct pss *root_pss, struct monit
 	char *tx = (char *)&root_pss->tx[LWS_PRE + root_pss->tx_len];
 	char *tx_end = (char *)root_pss->tx + sizeof(root_pss->tx);
 	char cert_path[512];
-	int days_left = 0, total_days = 0;
+	int days_left = 0, total_days = 0, csr_waiting, renew;
+	struct monitor_csr c;
 
 	refresh_acme_production(vhd);
 
@@ -2406,14 +2430,237 @@ handle_req_get_cert_validity(struct vhd *vhd, struct pss *root_pss, struct monit
 		goto done;
 	}
 
+	/*
+	 * For a cert whose key its client holds, the ACME client goes by
+	 * whether a CSR from the client is waiting, and whether a reissue was
+	 * asked for, as well as by how long the cert has left: see
+	 * handle_req_get_csr().  They are there or not whether or not there
+	 * is a cert yet.
+	 */
+	monitor_csr_for(vhd, a, &c);
+	monitor_csr_state(&c, &csr_waiting, &renew);
+
 	lws_snprintf(cert_path, sizeof(cert_path), "%s/domains/%s/certs/%s/crt/%s-latest.crt",
 			vhd->base_dir, a->domain, vhd->acme_production ? "production" : "staging", a->subdomain);
 
 	if (!lws_tls_cert_get_x509_remaining(vhd->context, cert_path, &days_left, &total_days)) {
-		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\",\"days_left\":%d,\"total_days\":%d}\n", a->req, days_left, total_days);
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\",\"days_left\":%d,\"total_days\":%d,\"csr_waiting\":%s,\"renew\":%s}\n", a->req, days_left, total_days, csr_waiting ? "true" : "false", renew ? "true" : "false");
 	} else {
-		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Could not read certificate\"}\n", a->req);
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Could not read certificate\",\"csr_waiting\":%s,\"renew\":%s}\n", a->req, csr_waiting ? "true" : "false", renew ? "true" : "false");
 	}
+
+done:
+	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
+}
+
+/*
+ * Certs whose private key their client holds, see monitor-csr.c for what is
+ * kept about them and where
+ */
+
+static void
+monitor_csr_for(struct vhd *vhd, const struct monitor_req_args *a,
+		struct monitor_csr *c)
+{
+	refresh_acme_production(vhd);
+
+	c->base_dir	= vhd->base_dir;
+	c->env		= vhd->acme_production ? "production" : "staging";
+	c->domain	= a->domain;
+	c->fqdn		= a->subdomain;
+}
+
+/* the csr dir for the domain's certs, made if it isn't there */
+
+static void
+monitor_csr_mkdir(struct vhd *vhd, const struct monitor_csr *c)
+{
+	const char *part[] = { "", "/certs", "/", c->env, "/csr" };
+	char path[1024];
+	size_t n, m;
+
+	m = (size_t)lws_snprintf(path, sizeof(path), "%s/domains/%s",
+				 c->base_dir, c->domain);
+
+	for (n = 0; n < LWS_ARRAY_SIZE(part); n++) {
+		m += (size_t)lws_snprintf(path + m, sizeof(path) - m, "%s",
+					  part[n]);
+		/* the "/" before the env is not a directory of its own */
+		if (part[n][0] == '/' && !part[n][1])
+			continue;
+		if (monitor_mkdir_domain(vhd, path))
+			lwsl_notice("%s: mkdir %s failed: %d\n", __func__, path,
+				    errno);
+	}
+}
+
+/*
+ * The ACME client can't read the CSR its cert's client filed, so it asks for
+ * it as an acquisition for that cert starts.  Only the ACME client may ask
+ * (see monitor-ipc-auth.c).  The answer is the CSR as it was filed, or "none"
+ * when none is waiting.
+ */
+
+static void
+handle_req_get_csr(struct vhd *vhd, struct pss *root_pss, struct monitor_req_args *a)
+{
+	char *tx = (char *)&root_pss->tx[LWS_PRE + root_pss->tx_len];
+	char *tx_end = (char *)root_pss->tx + sizeof(root_pss->tx);
+	char path[1024], csr[MON_CSR_B64_MAX + 1];
+	struct monitor_csr c;
+	int n;
+
+	monitor_csr_for(vhd, a, &c);
+
+	if (!a->subdomain[0] ||
+	    monitor_csr_path(&c, "csr", path, sizeof(path))) {
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Missing or overlong name\"}\n", a->req);
+		goto done;
+	}
+
+	n = monitor_csr_read(path, csr);
+	if (!n)
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"none\":true,\"msg\":\"No CSR waiting\"}\n", a->req);
+	else if (n < 0 || (size_t)n + 128 > lws_ptr_diff_size_t(tx_end, tx))
+		/* the whole line, or none of it */
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Unable to send the CSR\"}\n", a->req);
+	else
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\",\"csr\":\"%s\"}\n", a->req, csr);
+
+done:
+	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
+}
+
+/*
+ * The ACME client had the cert for a client's CSR stored, and says which CSR
+ * that was, see monitor_csr_issued()
+ */
+
+static void
+handle_req_csr_issued(struct vhd *vhd, struct pss *root_pss, struct monitor_req_args *a)
+{
+	char *tx = (char *)&root_pss->tx[LWS_PRE + root_pss->tx_len];
+	char *tx_end = (char *)root_pss->tx + sizeof(root_pss->tx);
+	struct monitor_csr c;
+
+	monitor_csr_for(vhd, a, &c);
+
+	if (!a->subdomain[0] || !a->zone_buf || a->zone_len <= 0) {
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Missing name or CSR\"}\n", a->req);
+		goto done;
+	}
+
+	switch (monitor_csr_issued(&c, a->zone_buf, (size_t)a->zone_len)) {
+	case MON_CSR_ISSUED:
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\"}\n", a->req);
+		break;
+	case MON_CSR_SUPERSEDED:
+		lwsl_notice("%s: %s: the CSR issued is no longer the one "
+			    "waiting\n", __func__, a->subdomain);
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\",\"superseded\":true}\n", a->req);
+		break;
+	default:
+		tx += monitor_reply_save_err(tx, tx_end, a->req,
+				"Unable to note the CSR as issued",
+				a->subdomain, errno);
+		break;
+	}
+
+done:
+	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
+}
+
+/*
+ * The cert is to be reissued, but its client holds its key: leave that for
+ * the client to be told, see monitor_csr_renew()
+ */
+
+static void
+handle_req_csr_renew(struct vhd *vhd, struct pss *root_pss, struct monitor_req_args *a)
+{
+	char *tx = (char *)&root_pss->tx[LWS_PRE + root_pss->tx_len];
+	char *tx_end = (char *)root_pss->tx + sizeof(root_pss->tx);
+	struct monitor_csr c;
+
+	monitor_csr_for(vhd, a, &c);
+
+	if (!a->subdomain[0]) {
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"Missing name\"}\n", a->req);
+		goto done;
+	}
+
+	monitor_csr_mkdir(vhd, &c);
+
+	if (monitor_csr_renew(&c))
+		tx += monitor_reply_save_err(tx, tx_end, a->req,
+				"Unable to leave the reissue for the client",
+				a->subdomain, errno);
+	else
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\"}\n", a->req);
+
+done:
+	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
+}
+
+/*
+ * The admin says whether the cert's client holds its private key: a->enabled
+ * if so.  The ACME client then never makes a key for the cert, and the cert
+ * distribution server never sends one, so a cert that changes hands either
+ * way is only served again once it is reissued for the new holder's key.
+ */
+
+static void
+handle_req_set_tls_client_key(struct vhd *vhd, struct pss *root_pss, struct monitor_req_args *a)
+{
+	char *tx = (char *)&root_pss->tx[LWS_PRE + root_pss->tx_len];
+	char *tx_end = (char *)root_pss->tx + sizeof(root_pss->tx);
+	struct monitor_csr c;
+	char path[1024];
+	struct stat st;
+	int fd;
+
+	monitor_csr_for(vhd, a, &c);
+
+	/* only a cert the ACME client has a config for can be one */
+	lws_snprintf(path, sizeof(path), "%s/domains/%s/conf.d/%s.json",
+		     vhd->base_dir, a->domain, a->subdomain);
+	if (!a->subdomain[0] || stat(path, &st)) {
+		tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"error\",\"msg\":\"No ACME config for this certificate\"}\n", a->req);
+		goto done;
+	}
+
+	lws_snprintf(path, sizeof(path), "%s/domains/%s/conf.d/%s.client-key",
+		     vhd->base_dir, a->domain, a->subdomain);
+
+	if (!a->enabled) {
+		if (unlink(path) && errno != ENOENT) {
+			tx += monitor_reply_save_err(tx, tx_end, a->req,
+					"Unable to remove", path, errno);
+			goto done;
+		}
+	} else {
+		/* the ACME client, in lwsws, looks for this */
+		fd = open(path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0640);
+		if (fd < 0) {
+			tx += monitor_reply_save_err(tx, tx_end, a->req,
+					"Unable to open for writing", path,
+					errno);
+			goto done;
+		}
+		monitor_share_fd(vhd, fd);
+		close(fd);
+
+		/*
+		 * Its CSRs are filed by the cert distribution server's stub,
+		 * which makes no dirs here, and only ever serves production
+		 * certs, whichever kind the ACME client is getting just now
+		 */
+		monitor_csr_mkdir(vhd, &c);
+		c.env = "production";
+		monitor_csr_mkdir(vhd, &c);
+	}
+
+	tx += lws_snprintf(tx, lws_ptr_diff_size_t(tx_end, tx), "{\"req\":\"%s\",\"status\":\"ok\"}\n", a->req);
 
 done:
 	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
@@ -3397,7 +3644,11 @@ static const struct monitor_req_map {
 	{ "get_dist_server_domain", handle_req_get_dist_server_domain },
 	{ "set_dist_server_domain", handle_req_set_dist_server_domain },
 	{ "check_cert", handle_req_check_cert },
-	{ "get_cert_validity", handle_req_get_cert_validity }
+	{ "get_cert_validity", handle_req_get_cert_validity },
+	{ "get_csr", handle_req_get_csr },
+	{ "csr_issued", handle_req_csr_issued },
+	{ "csr_renew", handle_req_csr_renew },
+	{ "set_tls_client_key", handle_req_set_tls_client_key }
 };
 
 static void

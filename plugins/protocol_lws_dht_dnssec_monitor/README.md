@@ -45,6 +45,15 @@ has no config for that certificate.  A forced reissue is tried even while the
 certificate is backing off after failed acquisitions, once per press, and Let's
 Encrypt allows only 5 identical certificates per week.
 
+#### Private key held by its host
+
+The table's "Private Key" column has a "held by its host" checkbox per
+certificate.  Ticked, the host the certificate is for makes and keeps its
+private key and sends a CSR; no key for it is made or kept here, and it is
+only issued when its host asks.  The column then also says when a CSR is
+waiting to be issued, or a forced reissue is waiting for the host's CSR.  See
+[Certs whose private key the client holds](../protocol_lws_cert_dist_server/README-client-key.md).
+
 The table lists the certificates the ACME client manages, the
 `conf.d/<fqdn>.json` files, with the port from `conf.d/<fqdn>.port`, if there
 is one, to check what is served there.  A `<fqdn>.port` left without its

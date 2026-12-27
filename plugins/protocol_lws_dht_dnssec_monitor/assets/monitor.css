@@ -459,6 +459,10 @@ table.table-nowrap {
   margin-left: 0.5rem;
 }
 
+.tls-key input {
+  margin-right: 0.35rem;
+}
+
 .form-group label {
   display: block;
   margin-bottom: 0.5rem;
