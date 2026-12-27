@@ -101,7 +101,7 @@ static char temp[MAX_SIZE], compact[MAX_SIZE];
 
 int main(int argc, const char **argv)
 {
-	int n, enc = 0, result = 0;
+	int n, enc = 0, result = 1;
 	char *in;
 	struct lws_context_creation_info info;
 	int temp_len = sizeof(temp);

@@ -131,9 +131,10 @@ bail:
 
 int main(int argc, const char **argv)
 {
-	int n, sign = 0, result = 0;
+	int n, sign = 0, result = 1;
 	char *in;
 	struct lws_context_creation_info info;
+	const struct lws_jws_map *pm;
 	struct lws_jws_map map;
 	int temp_len = sizeof(temp);
 	struct lws_context *context;
@@ -340,9 +341,19 @@ int main(int argc, const char **argv)
 
 		lwsl_notice("VALID\n");
 
-		/* dump the verifed plaintext and return 0 */
+		/*
+		 * dump the verifed plaintext and return 0: the compact check
+		 * decoded it into map, the JSON one into the jws
+		 */
 
-		if (write(1, jws.map.buf[LJWS_PYLD], jws.map.len[LJWS_PYLD]) < 0) {
+		pm = lws_cmdline_option(argc, argv, switches[LWS_SW_F].sw) ?
+							&jws.map : &map;
+
+		if (write(1, pm->buf[LJWS_PYLD],
+#if defined(WIN32)
+				(unsigned int)
+#endif
+				pm->len[LJWS_PYLD]) < 0) {
 			lwsl_err("Write stdout failed\n");
 			goto bail1;
 		}
