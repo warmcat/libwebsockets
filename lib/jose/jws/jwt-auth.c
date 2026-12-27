@@ -15,6 +15,7 @@
  */
 
 #include "private-lib-core.h"
+#include "private-lib-jose-jws.h"
 
 #define LWS_AUTH_MAX_COOKIE_LEN 4096
 
@@ -288,17 +289,65 @@ jwt_auth_lejp_cb(struct lejp_ctx *ctx, char reason)
 		return 0;
 	}
 
+	if ((reason == LEJPCB_VAL_NUM_INT || reason == LEJPCB_VAL_NUM_FLOAT) &&
+	    !ctx->sp) {
+		uint64_t *t = NULL;
+
+		/*
+		 * ctx->sp is 0 only for the value of a member of the claims
+		 * object itself: lejp leaves path_match at "exp" for the
+		 * elements of an "exp":[...] too.
+		 *
+		 * RFC7519 2: a NumericDate is a JSON number, so it may have a
+		 * fraction.  Rounding nbf up and the others down means part
+		 * of a second can only ever shorten the token's life.
+		 */
+
+		switch (ctx->path_match - 1) {
+		case JAP_EXP:
+			t = &pctx->ja->exp;
+			break;
+		case JAP_NBF:
+			t = &pctx->ja->nbf;
+			break;
+		case JAP_IAT:
+			t = &pctx->ja->iat;
+			break;
+		default:
+			break;
+		}
+
+		/*
+		 * These used to go through atoll(), which made an "exp" of -1
+		 * the latest time there is, read 1e30 as 1, and skipped a
+		 * fractional "nbf" altogether.  One we can't represent refuses
+		 * the token instead.
+		 */
+
+		if (t)
+			return lws_jwt_json_u64(ctx->buf,
+					ctx->path_match == JAP_NBF + 1, t) ?
+								-1 : 0;
+	}
+
 	if (reason == LEJPCB_VAL_NUM_INT) {
-		if (ctx->path_match == JAP_EXP + 1) {
-			pctx->ja->exp = (uint64_t)atoll(ctx->buf);
-		} else if (ctx->path_match == JAP_NBF + 1) {
-			pctx->ja->nbf = (uint64_t)atoll(ctx->buf);
-		} else if (ctx->path_match == JAP_IAT + 1) {
-			pctx->ja->iat = (uint64_t)atoll(ctx->buf);
-		} else if (ctx->path_match == JAP_UID + 1) {
-			pctx->ja->uid = (uint32_t)atoi(ctx->buf);
-		} else if (ctx->path_match == JAP_SEC + 1) {
-			pctx->ja->session_epoch = (uint32_t)atoi(ctx->buf);
+		uint64_t u;
+
+		if ((ctx->path_match == JAP_UID + 1 ||
+		     ctx->path_match == JAP_SEC + 1) && !ctx->sp) {
+			/*
+			 * What callers authorize and revoke on... atoi() is
+			 * undefined on a number that doesn't fit, and in
+			 * practice wraps it to somebody else's uid.
+			 */
+			if (lws_jwt_json_u64(ctx->buf, 0, &u) ||
+			    u > 0xffffffffull)
+				return -1;
+
+			if (ctx->path_match == JAP_UID + 1)
+				pctx->ja->uid = (uint32_t)u;
+			else
+				pctx->ja->session_epoch = (uint32_t)u;
 		} else if (ctx->path_match == JAP_GRANTS_ANY + 1 && pctx->parsing_grants) {
 			struct lws_jwt_auth_grant *g =
 					lws_zalloc(sizeof(*g), __func__);
