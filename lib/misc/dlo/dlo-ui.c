@@ -2467,8 +2467,9 @@ lws_dlo_ui_touch(struct lws_dlo_ui *ui, const void *buf, size_t len)
 		/* it's being touched: the cursor goes */
 		ui->nav = 0;
 		ui->stale = 1;
-		ui->dirty |= ui->page_strips == UI_PAGE_EDIT ? UI_STRIP_KEYS :
-							       UI_STRIP_LIST;
+		ui->dirty = (uint8_t)(ui->dirty |
+				(ui->page_strips == UI_PAGE_EDIT ?
+					UI_STRIP_KEYS : UI_STRIP_LIST));
 		lws_dlo_ui_kick(ui);
 	}
 
