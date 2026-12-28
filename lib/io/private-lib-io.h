@@ -443,6 +443,10 @@ lws_tx_pump(struct lws *wsi);
 #if defined(LWS_WITH_SERVER)
 int _lws_vhost_init_server(const struct lws_context_creation_info *info,
 			   struct lws_vhost *vhost);
+#if defined(LWS_WITH_NETLINK)
+void
+lws_vhost_iface_addr_change(struct lws_context *cx);
+#endif
 #else
 #define _lws_vhost_init_server(_a, _b) (0)
 #endif
