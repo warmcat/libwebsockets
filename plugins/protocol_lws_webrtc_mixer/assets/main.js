@@ -54,12 +54,13 @@ let labelTimeout;
  * Common device abstraction (Media Nodes)
  */
 class MediaNode {
+    controls = []; // Array of {id, name, min, max, step, val}
+
     constructor(id, label, kind, isRemote = false) {
         this.id = id;
         this.label = label;
         this.kind = kind; // 'videoinput', 'audioinput', or 'audiooutput'
         this.isRemote = isRemote;
-        this.controls = []; // Array of {id, name, min, max, step, val}
     }
 }
 
