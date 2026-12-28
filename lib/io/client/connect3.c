@@ -1307,6 +1307,13 @@ ads_known:
 			else
 				compatible_close(new_fd);
 			if (is_parallel) {
+				/*
+				 * The racer's slot goes back as it was taken,
+				 * as when sock_accept_parallel fails above: a
+				 * slot at or past parallel_count is never
+				 * marked as holding a live fd
+				 */
+				wsi->io->parallel_conns[pidx].is_valid = 0;
 				wsi->io->parallel_count--;
 				wsi->io->position_in_fds_table = saved_pos;
 				wsi->io->desc = saved_fd;
