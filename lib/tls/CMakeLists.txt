@@ -679,6 +679,16 @@ if (LWS_ROLE_QUIC AND NOT LWS_HAVE_SSL_SET_QUIC_METHOD AND NOT LWS_WITH_BORINGSS
 	message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires BoringSSL, GnuTLS, WolfSSL, or the quictls fork of OpenSSL. Standard upstream OpenSSL is not supported because it lacks SSL_set_quic_method.")
 endif()
 
+# wolfSSL only has QUIC if it was configured with --enable-quic, which is not
+# its default.  The check above can't tell: without wolfssl/options.h first,
+# its compatibility headers are not usable.
+if (LWS_ROLE_QUIC AND LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL)
+	CHECK_C_SOURCE_COMPILES("#include <wolfssl/options.h>\n#if !defined(WOLFSSL_QUIC)\n#error wolfSSL without QUIC\n#endif\nint main(void) { return 0; }\n" LWS_HAVE_WOLFSSL_QUIC)
+	if (NOT LWS_HAVE_WOLFSSL_QUIC)
+		message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires a wolfSSL configured with --enable-quic, which this one was not.  Build wolfSSL with it, or disable HTTP/3 with -DLWS_WITH_HTTP3=OFF.")
+	endif()
+endif()
+
 endif()
 endif()
 
