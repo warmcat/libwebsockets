@@ -1158,10 +1158,16 @@ wrap_end_chain(const br_x509_class **ctx)
 	if (!err)
 		return 0;
 
-	if (err == BR_ERR_X509_EXPIRED && (conn->tls_use_ssl & LCCSCF_ALLOW_EXPIRED)) {
-		lwsl_notice("%s: bypassing validation err %u due to ALLOW_EXPIRED\n", __func__, err);
-		return 0;
-	}
+	/*
+	 * BR_ERR_X509_EXPIRED is never forgiven here, LCCSCF_ALLOW_EXPIRED or
+	 * not.  BearSSL stops at the first problem it finds in a chain, and
+	 * it looks at a cert's dates before its name, its key, and the
+	 * signature of the cert below it: an expired result says nothing
+	 * else about the chain was checked, including who signed it.
+	 * lws_tls_client_connect() has LCCSCF_ALLOW_EXPIRED waive only the
+	 * dates, with a time source that finds every cert in date, so the
+	 * rest of the validation still happens and decides the result.
+	 */
 
 	/*
 	 * LCCSCF_ALLOW_INSECURE means we don't care about the trust status of
