@@ -14,8 +14,11 @@
  * Making an interface with only a link-local address needs CAP_NET_ADMIN, so
  * the test enters a user and network namespace of its own, where it has it.
  * There it brings lo up, replaces its ::1 by fe80::1, creates a vhost on iface
- * "lo", and connects to [fe80::1%lo] on its port.  Where user namespaces
- * are not allowed, it skips.
+ * "lo", and connects to [fe80::1%lo] on its port.
+ *
+ * Where it can't have the namespaces, or can't give lo that address there (eg,
+ * ipv6 is disabled), there is nothing of lws to test: it exits 77, which ctest
+ * shows as skipped.
  */
 
 #if !defined(_GNU_SOURCE)
@@ -34,7 +37,12 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+/*
+ * Not a port from lws_get_free_ports(): the network namespace is ours alone,
+ * so nothing else can be listening in it
+ */
 #define LL_PORT		7681
+#define LL_SKIP		77	/* ctest SKIP_RETURN_CODE */
 #define LL_WAIT_TRIES	200	/* 10ms each */
 
 /* struct in6_ifreq of <linux/ipv6.h>, which clashes with <netinet/in.h> */
@@ -139,7 +147,7 @@ lo_link_local(int ifindex)
 
 bail:
 	if (e)
-		lwsl_err("%s: errno %d\n", __func__, errno);
+		lwsl_user("%s: errno %d\n", __func__, errno);
 	close(fd);
 
 	return e;
@@ -173,7 +181,7 @@ wait_link_local(int ifindex)
 		usleep(10000);
 	} while (--tries);
 
-	lwsl_err("%s: bind: errno %d\n", __func__, errno);
+	lwsl_user("%s: bind: errno %d\n", __func__, errno);
 
 	return 1;
 }
@@ -216,15 +224,20 @@ main(int argc, const char **argv)
 
 	lwsl_user("LWS API selftest: iface with a link-local ipv6 address\n");
 
+	/*
+	 * Nothing of lws is under test until lo has its address: a machine
+	 * that can't make that isn't one where lws failed
+	 */
+
 	if (enter_netns()) {
 		lwsl_user("Can't have a network namespace, skipping\n");
-		return 0;
+		return LL_SKIP;
 	}
 
 	ifindex = (int)if_nametoindex("lo");
 	if (!ifindex || lo_link_local(ifindex) || wait_link_local(ifindex)) {
-		lwsl_err("Can't give lo a link-local address\n");
-		goto bail;
+		lwsl_user("Can't give lo a link-local address, skipping\n");
+		return LL_SKIP;
 	}
 
 	cx = lws_create_context(&info);

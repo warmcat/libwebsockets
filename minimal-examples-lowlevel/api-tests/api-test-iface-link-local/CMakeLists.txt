@@ -11,7 +11,7 @@ set(SRCS main.c)
 #
 # A vhost on an iface whose ipv6 address is link-local listens there.  It
 # makes such an iface in a user and network namespace of its own, so Linux
-# only.
+# only.  It exits 77, skipped, where it can't make one.
 #
 set(requirements 1)
 require_lws_config(LWS_ROLE_H1 1 requirements)
@@ -23,7 +23,8 @@ if (requirements AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	add_executable(${SAMP} ${SRCS})
 	add_test(NAME api-test-iface-link-local
 		 COMMAND lws-api-test-iface-link-local)
-	set_tests_properties(api-test-iface-link-local PROPERTIES TIMEOUT 30)
+	set_tests_properties(api-test-iface-link-local
+			     PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
 	if (websockets_shared)
 		target_link_libraries(${SAMP} websockets_shared ${LIBWEBSOCKETS_DEP_LIBS})
