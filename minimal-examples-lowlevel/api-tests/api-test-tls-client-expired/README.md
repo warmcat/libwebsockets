@@ -17,8 +17,14 @@ names.  A client vhost trusts only `ca.cert`, with the OS trust store off.
 |`valid`|`valid`||served: so a refusal below means something|
 |`expired`|`expired`||refused|
 |`expired, ALLOW_EXPIRED`|`expired`|`LCCSCF_ALLOW_EXPIRED`|served|
+|`expired, ALLOW_INSECURE`|`expired`|`LCCSCF_ALLOW_INSECURE`|served, see below|
 |`expired-other-key`|`expired-other-key`||refused|
 |`expired-other-key, ALLOW_EXPIRED`|`expired-other-key`|`LCCSCF_ALLOW_EXPIRED`|refused: the dates are forgiven, the signature is not|
+
+`LCCSCF_ALLOW_INSECURE` forgives every problem with the chain on GnuTLS,
+mbedTLS and BearSSL, where that case is judged.  The OpenSSL family
+forgives only an unknown issuer with it, and refuses the expired cert: with
+the other tls libraries the result is logged, not judged.
 
 ## The certs
 

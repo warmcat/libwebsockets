@@ -22,6 +22,12 @@
  *
  * "valid" is there so that a refusal means something: if nothing could be
  * served, every "refused" case would pass.
+ *
+ * LCCSCF_ALLOW_INSECURE is for when anything at all about the chain is to be
+ * forgiven, so it should get to the expired server too.  Whether it does
+ * depends on the backend: the OpenSSL family forgives only an unknown issuer
+ * with it.  That case is judged on the backends that forgive everything, and
+ * its result just logged on the others.
  */
 
 #include <libwebsockets.h>
@@ -30,6 +36,13 @@
 #include <signal.h>
 
 #define CTE_CASE_TIMEOUT_S	10
+
+#if defined(LWS_WITH_GNUTLS) || defined(LWS_WITH_MBEDTLS) || \
+    defined(LWS_WITH_BEARSSL)
+#define CTE_INSECURE_FORGIVES_DATES 1
+#else
+#define CTE_INSECURE_FORGIVES_DATES 0
+#endif
 
 enum {
 	CTE_SRV_VALID,
@@ -48,15 +61,19 @@ static const struct {
 	int		srv;
 	int		relax;		/* LCCSCF_ALLOW_* for the connection */
 	char		served;		/* expected to reach the server */
+	char		judged;		/* 0: the result is only logged */
 } cases[] = {
-	{ "valid",			CTE_SRV_VALID, 0, 1 },
-	{ "expired",			CTE_SRV_EXPIRED, 0, 0 },
+	{ "valid",			CTE_SRV_VALID, 0, 1, 1 },
+	{ "expired",			CTE_SRV_EXPIRED, 0, 0, 1 },
 	{ "expired, ALLOW_EXPIRED",	CTE_SRV_EXPIRED,
-					LCCSCF_ALLOW_EXPIRED, 1 },
-	{ "expired-other-key",		CTE_SRV_EXPIRED_OTHER_KEY, 0, 0 },
+					LCCSCF_ALLOW_EXPIRED, 1, 1 },
+	{ "expired, ALLOW_INSECURE",	CTE_SRV_EXPIRED,
+					LCCSCF_ALLOW_INSECURE, 1,
+					CTE_INSECURE_FORGIVES_DATES },
+	{ "expired-other-key",		CTE_SRV_EXPIRED_OTHER_KEY, 0, 0, 1 },
 	/* the dates are forgiven, the signature is not */
 	{ "expired-other-key, ALLOW_EXPIRED", CTE_SRV_EXPIRED_OTHER_KEY,
-					LCCSCF_ALLOW_EXPIRED, 0 },
+					LCCSCF_ALLOW_EXPIRED, 0, 1 },
 };
 
 static struct lws_context *context;
@@ -81,6 +98,9 @@ case_finish(const char *why)
 	if (why) {
 		lwsl_err("%s: FAIL: %s\n", cases[cur].name, why);
 		failures++;
+	} else if (!cases[cur].judged) {
+		lwsl_user("%s: %s, not judged with this tls library\n",
+			  cases[cur].name, status ? "served" : "refused");
 	} else if (!!status != want) {
 		lwsl_err("%s: FAIL: expected to be %s, but %s\n",
 			 cases[cur].name, want ? "served" : "refused",

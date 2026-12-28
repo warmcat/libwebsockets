@@ -26,10 +26,14 @@
 #include "private-lib-tls-bearssl.h"
 
 /*
- * LCCSCF_ALLOW_EXPIRED time source: by always reporting "now" is inside the
- * cert validity window, chain parsing is not aborted at the validity check
- * (which happens before the EE public key is parsed) and the rest of the
- * validation proceeds normally
+ * LCCSCF_ALLOW_EXPIRED and LCCSCF_ALLOW_INSECURE time source: by always
+ * reporting "now" is inside the cert validity window, chain parsing is not
+ * aborted at the validity check (which happens before the EE public key is
+ * parsed) and the rest of the validation proceeds normally.
+ *
+ * Forgiving BR_ERR_X509_EXPIRED after the fact instead can't work: the
+ * handshake has no server key to go on with, and nothing after the dates
+ * was checked
  */
 static int
 lws_bearssl_time_always_in_window(void *tctx,
@@ -91,7 +95,8 @@ lws_tls_client_connect(struct lws *wsi, char *errbuf, size_t elen)
 		conn->tls_use_ssl = wsi->use_ssl;
 		lws_bearssl_x509_wrap_conn(conn);
 
-		if (wsi->use_ssl & LCCSCF_ALLOW_EXPIRED)
+		if (wsi->use_ssl & (LCCSCF_ALLOW_EXPIRED |
+				    LCCSCF_ALLOW_INSECURE))
 			/*
 			 * Must come after br_ssl_client_init_full(), which
 			 * resets the x509 context including the time source
