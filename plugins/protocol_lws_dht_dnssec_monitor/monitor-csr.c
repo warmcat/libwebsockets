@@ -90,17 +90,27 @@ int
 monitor_csr_read(const char *path, char *buf)
 {
 	ssize_t n;
+	char over;
 	int fd;
+
+	/* whatever happens, the caller is left holding a string */
+	buf[0] = '\0';
 
 	fd = open(path, O_RDONLY | O_NOFOLLOW);
 	if (fd < 0)
 		return errno == ENOENT ? 0 : -1;
 
-	n = read(fd, buf, MON_CSR_B64_MAX + 1);
+	/* a file with more in it than a CSR can have isn't cut down to one */
+	n = read(fd, buf, MON_CSR_B64_MAX);
+	if (n > 0 && read(fd, &over, 1))
+		n = -1;
 	close(fd);
 
-	if (n <= 0 || n > MON_CSR_B64_MAX || !monitor_csr_valid(buf, (size_t)n))
+	if (n <= 0 || !monitor_csr_valid(buf, (size_t)n)) {
+		buf[0] = '\0';
+
 		return -1;
+	}
 
 	buf[n] = '\0';
 

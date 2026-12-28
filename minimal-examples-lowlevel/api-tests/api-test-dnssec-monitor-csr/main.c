@@ -14,7 +14,7 @@
  *    client can carry to the CA
  *  - with nothing filed, no CSR is waiting and no reissue wanted; a filed
  *    CSR is read back as it was filed, and one that can't be a CSR is an
- *    error, not "none"
+ *    error, not "none", that leaves its caller none of what was there
  *  - when the cert for the waiting CSR was stored, that CSR becomes the one
  *    the cert was issued for and a wanted reissue is over
  *  - when the client filed another CSR meanwhile, that one stays waiting
@@ -150,7 +150,9 @@ mct_read(const struct monitor_csr *c)
 
 	monitor_csr_state(c, &waiting, &renew);
 	bad |= mct_expect(!waiting && !renew, "nothing filed, nothing waits");
-	bad |= mct_expect(!monitor_csr_read(p, csr), "no CSR is none");
+	memset(csr, 'A', sizeof(csr));
+	bad |= mct_expect(!monitor_csr_read(p, csr) && !csr[0],
+			  "no CSR is none");
 
 	bad |= mct_file("csr", MCT_CSR1);
 	monitor_csr_state(c, &waiting, &renew);
@@ -166,14 +168,14 @@ mct_read(const struct monitor_csr *c)
 	big[MON_CSR_B64_MAX] = 'A';
 	big[MON_CSR_B64_MAX + 1] = '\0';
 	bad |= mct_file("csr", big);
-	bad |= mct_expect(monitor_csr_read(p, csr) == -1,
-			  "a bigger one is an error");
+	bad |= mct_expect(monitor_csr_read(p, csr) == -1 && !csr[0],
+			  "a bigger one is an error, and none of it is kept");
 
 	bad |= mct_file("csr", "");
 	bad |= mct_expect(monitor_csr_read(p, csr) == -1,
 			  "an empty file is an error, not none");
 	bad |= mct_file("csr", MCT_CSR1 "\n");
-	bad |= mct_expect(monitor_csr_read(p, csr) == -1,
+	bad |= mct_expect(monitor_csr_read(p, csr) == -1 && !csr[0],
 			  "so is one that isn't only base64url");
 
 	/* a link isn't followed to something else's content */

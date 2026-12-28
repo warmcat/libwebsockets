@@ -328,7 +328,8 @@ monitor_csr_path(const struct monitor_csr *c, const char *kind, char *path,
  * The CSR filed at path, into buf, which has room for MON_CSR_B64_MAX + 1.
  * Returns its length, 0 if there is none, or -1 if what is there can't be
  * read or isn't one: the stub that files them is the only other writer, but
- * what we hand on goes to the CA.
+ * what we hand on goes to the CA.  buf is a NUL-terminated string however it
+ * returns, empty unless it returns a length.
  */
 int
 monitor_csr_read(const char *path, char *buf);
