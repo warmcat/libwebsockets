@@ -551,13 +551,9 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 						   iface);
 				return m;
 			}
-#if defined(LWS_PLAT_FREERTOS)
+			/* sin6_scope_id is the ifindex, in host order */
 			serv_addr6.sin6_scope_id = (uint32_t)
 					lws_get_addr_scope(wsi, iface);
-#else
-			serv_addr6.sin6_scope_id = (unsigned int)htonl((uint32_t)
-					lws_get_addr_scope(wsi, iface));
-#endif
 		}
 
 		serv_addr6.sin6_port = (uint16_t)htons((uint16_t)port);
