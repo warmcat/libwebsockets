@@ -30,20 +30,20 @@
 "use strict";
 
 class LwsLogSync {
+	ctx = null;			/* the answer to api/sync */
+	session = null;			/* its session id */
+	panes = [];
+	T = 0;				/* the instant, UTC us */
+	fetching = null;		/* the pane being filled */
+	kick_timer = null;
+	refresh_timer = null;
+	gen = 0;			/* which open() we're on */
+	active = false;			/* it can be seen */
+
 	constructor(el, opts) {
 		this.el = el;
 		this.api = opts.api;		/* path, signal -> promise of JSON */
 		this.on_instant = opts.on_instant;	/* the instant moved */
-
-		this.ctx = null;		/* the answer to api/sync */
-		this.session = null;		/* its session id */
-		this.panes = [];
-		this.T = 0;			/* the instant, UTC us */
-		this.fetching = null;		/* the pane being filled */
-		this.kick_timer = null;
-		this.refresh_timer = null;
-		this.gen = 0;			/* which open() we're on */
-		this.active = false;		/* it can be seen */
 
 		this.layout = this.layout_load();
 

@@ -92,8 +92,9 @@ function normaliseOriginLine(line) {
 }
 
 class ZoneFile {
+    records = [];
+
     constructor(zoneText) {
-        this.records = [];
         this.parse(zoneText || '');
     }
 
