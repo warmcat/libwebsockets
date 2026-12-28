@@ -7,6 +7,14 @@
  * Universal Public Domain Dedication.
  */
 
+/*
+ * glibc before 2.10 only declares O_DIRECTORY, openat() and mkdirat()
+ * for _GNU_SOURCE
+ */
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <libwebsockets.h>
 #include <sys/stat.h>
 #include <fcntl.h>
