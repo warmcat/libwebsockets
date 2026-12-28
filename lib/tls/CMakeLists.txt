@@ -714,7 +714,11 @@ endif()
 # wolfSSL only has QUIC if it was configured with --enable-quic, which is not
 # its default.  The check above can't tell: without wolfssl/options.h first,
 # its compatibility headers are not usable.
-if (LWS_ROLE_QUIC AND LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL)
+#
+# Not on windows: there lws takes wolfSSL's settings from its
+# IDE/WIN/user_settings.h instead (see libwebsockets.h), and options.h may
+# not exist or say anything.
+if (LWS_ROLE_QUIC AND LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL AND NOT WIN32)
 	CHECK_C_SOURCE_COMPILES("#include <wolfssl/options.h>\n#if !defined(WOLFSSL_QUIC)\n#error wolfSSL without QUIC\n#endif\nint main(void) { return 0; }\n" LWS_HAVE_WOLFSSL_QUIC)
 	if (NOT LWS_HAVE_WOLFSSL_QUIC)
 		message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires a wolfSSL configured with --enable-quic, which this one was not.  Build wolfSSL with it, or disable HTTP/3 with -DLWS_WITH_HTTP3=OFF.")
