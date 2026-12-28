@@ -473,6 +473,22 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    board (riscv mbedtls 2.28, Windows Debug mbedtls) is killed at ~10s as
    TIMEDOUT WAITING 25.  Reproduce with a slow key and the process on
    one shared core (`taskset -c 3` with two busy loops on that core).
+ - **BearSSL judges a chain fail-fast, dates first**: `br_x509_minimal`
+   stops at the first problem, and in each cert it reads the dates before
+   the subject, the key (which is what verifies the cert below) and the
+   SAN.  So `BR_ERR_X509_EXPIRED` means nothing after the dates was
+   checked, and BearSSL's `get_pkey()` is NULL for any result but OK /
+   NOT_TRUSTED.  A relaxation can't be done by forgiving the result in
+   `wrap_end_chain()`: it has to stop the error arising, as the time
+   source `lws_tls_client_connect()` sets for `LCCSCF_ALLOW_EXPIRED` /
+   `LCCSCF_ALLOW_INSECURE` does.  A cert naming a trust anchor as its
+   issuer but signed by another key ends as NOT_TRUSTED there, not
+   BAD_SIGNATURE.
+ - **`LCCSCF_ALLOW_INSECURE` is not the same everywhere**: gnutls,
+   mbedtls and bearssl forgive every chain problem for it; the openssl
+   backend forgives only an unknown issuer / unverifiable leaf, so an
+   expired cert is still refused there without `LCCSCF_ALLOW_EXPIRED`.
+   api-test-tls-client-expired pins what the flags forgive.
 
 ## Raw connections
 

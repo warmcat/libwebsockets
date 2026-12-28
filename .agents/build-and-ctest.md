@@ -97,7 +97,8 @@
    `include/` directly, no install).  Use BearSSL git master: the 0.6
    release headers fail lws -Werror.
  - **bearssl can be built and ctested here** from upstream BearSSL
-   source (plain `make`), with its inc/ and build/ outside the lws tree
+   source (`make dll`; `make lib` gives only the .a), with its inc/ and
+   build/ outside the lws tree
    (CMake rejects interface include dirs inside it):
    `-DLWS_WITH_BEARSSL=1 -DLWS_BEARSSL_INCLUDE_DIRS=... -DLWS_BEARSSL_LIBRARIES=.../libbearssl.so`
    and `LD_LIBRARY_PATH` for ctest (B80: 284/284).
