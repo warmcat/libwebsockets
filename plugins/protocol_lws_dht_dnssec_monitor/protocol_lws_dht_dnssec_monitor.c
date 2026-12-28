@@ -2408,6 +2408,23 @@ handle_req_get_all_tls(struct vhd *vhd, struct pss *root_pss, struct monitor_req
 	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
 }
 
+/*
+ * Certs whose private key their client holds, see monitor-csr.c for what is
+ * kept about them and where
+ */
+
+static void
+monitor_csr_for(struct vhd *vhd, const struct monitor_req_args *a,
+		struct monitor_csr *c)
+{
+	refresh_acme_production(vhd);
+
+	c->base_dir	= vhd->base_dir;
+	c->env		= vhd->acme_production ? "production" : "staging";
+	c->domain	= a->domain;
+	c->fqdn		= a->subdomain;
+}
+
 static void
 handle_req_get_cert_validity(struct vhd *vhd, struct pss *root_pss, struct monitor_req_args *a)
 {
@@ -2451,23 +2468,6 @@ handle_req_get_cert_validity(struct vhd *vhd, struct pss *root_pss, struct monit
 
 done:
 	root_pss->tx_len = lws_ptr_diff_size_t(tx, (char *)&root_pss->tx[LWS_PRE]);
-}
-
-/*
- * Certs whose private key their client holds, see monitor-csr.c for what is
- * kept about them and where
- */
-
-static void
-monitor_csr_for(struct vhd *vhd, const struct monitor_req_args *a,
-		struct monitor_csr *c)
-{
-	refresh_acme_production(vhd);
-
-	c->base_dir	= vhd->base_dir;
-	c->env		= vhd->acme_production ? "production" : "staging";
-	c->domain	= a->domain;
-	c->fqdn		= a->subdomain;
 }
 
 /* the csr dir for the domain's certs, made if it isn't there */
