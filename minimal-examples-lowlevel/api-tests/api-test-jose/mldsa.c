@@ -47,19 +47,23 @@ confirm(struct lws_context *context, struct lws_jwk *jwk, const char *in,
 static int
 bad_imports(void)
 {
-	static const char * const bad[] = {
+	/* what goes either side of the known answer pub */
+	static const struct {
+		const char *pre;
+		const char *post;
+	} bad[] = {
 		/* alg is required */
-		"{\"kty\":\"AKP\",\"pub\":\"%s\"}",
+		{ "{\"kty\":\"AKP\",\"pub\":\"", "\"}" },
 		/* a pub that is not the alg's size */
-		"{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"pub\":\"%s\"}",
+		{ "{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"pub\":\"", "\"}" },
 		/* an alg that is not ML-DSA */
-		"{\"kty\":\"AKP\",\"alg\":\"ES256\",\"pub\":\"%s\"}",
+		{ "{\"kty\":\"AKP\",\"alg\":\"ES256\",\"pub\":\"", "\"}" },
 		/* priv must be the 32-byte seed */
-		"{\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"%s\","
-			"\"priv\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg\"}",
+		{ "{\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"",
+		  "\",\"priv\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg\"}" },
 		/* a member of another kty */
-		"{\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"%s\","
-			"\"crv\":\"P-256\"}",
+		{ "{\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"",
+		  "\",\"crv\":\"P-256\"}" },
 	};
 	struct lws_jwk jwk;
 	char json[2048];
@@ -67,7 +71,8 @@ bad_imports(void)
 	int l;
 
 	for (n = 0; n < LWS_ARRAY_SIZE(bad); n++) {
-		l = lws_snprintf(json, sizeof(json), bad[n], mldsa_jwk_pub_b64);
+		l = lws_snprintf(json, sizeof(json), "%s%s%s", bad[n].pre,
+				 mldsa_jwk_pub_b64, bad[n].post);
 		if (!lws_jwk_import(&jwk, NULL, NULL, json, (size_t)l)) {
 			lws_jwk_destroy(&jwk);
 			lwsl_err("%s: bad AKP JWK %d imported\n", __func__,
