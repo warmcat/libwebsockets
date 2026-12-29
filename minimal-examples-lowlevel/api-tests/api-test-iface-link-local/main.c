@@ -271,12 +271,14 @@ connect_lo(int ifindex, int port)
 		sa46.sa6.sin6_family = AF_INET6;
 		sa46.sa6.sin6_port = htons((uint16_t)port);
 		sa46.sa6.sin6_scope_id = (uint32_t)ifindex;
-		inet_pton(AF_INET6, "fe80::1", &sa46.sa6.sin6_addr);
+		n = inet_pton(AF_INET6, "fe80::1", &sa46.sa6.sin6_addr);
 	} else {
 		sa46.sa4.sin_family = AF_INET;
 		sa46.sa4.sin_port = htons((uint16_t)port);
-		inet_pton(AF_INET, "127.0.0.1", &sa46.sa4.sin_addr);
+		n = inet_pton(AF_INET, "127.0.0.1", &sa46.sa4.sin_addr);
 	}
+	if (n != 1)
+		return 1;
 
 	fd = socket(sa46.sa4.sin_family, SOCK_STREAM, 0);
 	if (fd < 0)
