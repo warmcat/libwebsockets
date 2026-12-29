@@ -13,8 +13,10 @@
  *    startup: the vhost listens on ipv4.  Its ipv6 listen socket must not be
  *    bound to the ipv4 address mapped to ipv6, which a v6-only socket can't
  *    take, failing the vhost.  Asked for any free port, it keeps the one ipv4
- *    chose.  Only with LWS_WITH_IPV4: in an IPv6-only build, such an iface is
- *    not usable at all.
+ *    chose.  A client bound to the iface does use the mapped address: its
+ *    socket is not v6-only, and it reaches a peer at a mapped address.  Only
+ *    with LWS_WITH_IPV4: in an IPv6-only build, such an iface is not usable
+ *    at all.
  *
  *  - only a link-local ipv6 address, as on an interface of a network with no
  *    ipv6 configuration: the vhost listens there too.  A link-local address
@@ -24,9 +26,10 @@
  * Making such interfaces needs CAP_NET_ADMIN, so the test enters a user and
  * network namespace of its own, where it has it.  There it brings lo up and
  * removes its ::1, creates a vhost on iface "lo" and connects to 127.0.0.1 on
- * its port, and the same for a vhost on any free port.  Then it gives lo
- * fe80::1, creates another vhost on iface "lo" and connects to [fe80::1%lo]
- * on its port.
+ * its port, the same for a vhost on any free port, and has an lws client bound
+ * to iface "lo" connect to [::ffff:127.0.0.1].  Then it gives lo fe80::1,
+ * creates another vhost on iface "lo" and connects to [fe80::1%lo] on its
+ * port.
  *
  * Where it can't have the namespaces, or can't give lo those addresses there
  * (eg, ipv6 is disabled), there is nothing of lws to test: it exits 77, which
@@ -57,6 +60,7 @@
 #define LL_PORT_V4	7682
 #define LL_SKIP		77	/* ctest SKIP_RETURN_CODE */
 #define LL_WAIT_TRIES	200	/* 10ms each */
+#define LL_CLIENT_US	(5 * LWS_US_PER_SEC)
 
 /* struct in6_ifreq of <linux/ipv6.h>, which clashes with <netinet/in.h> */
 
@@ -66,8 +70,41 @@ struct ll_in6_ifreq {
 	int			ifindex;
 };
 
+#if defined(LWS_WITH_CLIENT) && defined(LWS_WITH_IPV4)
+static lws_sorted_usec_list_t sul_client;
+static int client_done, client_ok;
+
+static int
+callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
+	      void *in, size_t len)
+{
+	switch (reason) {
+	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+		lwsl_err("%s: client: %s\n", __func__,
+			 in ? (const char *)in : "(null)");
+		client_done = 1;
+		break;
+
+	case LWS_CALLBACK_ESTABLISHED_CLIENT_HTTP:
+		/*
+		 * He reached the vhost, which is all we wanted to know: he
+		 * goes with the context
+		 */
+		client_ok = client_done = 1;
+		break;
+
+	default:
+		break;
+	}
+
+	return lws_callback_http_dummy(wsi, reason, user, in, len);
+}
+#else
+#define callback_http lws_callback_http_dummy
+#endif
+
 static const struct lws_protocols protocols[] = {
-	{ "http", lws_callback_http_dummy, 0, 0, 0, NULL, 0 },
+	{ "http", callback_http, 0, 0, 0, NULL, 0 },
 	LWS_PROTOCOL_LIST_TERM
 };
 
@@ -282,6 +319,55 @@ vhost_on_lo(struct lws_context *cx, struct lws_context_creation_info *info,
 	return connect_lo(ifindex, port);
 }
 
+#if defined(LWS_WITH_CLIENT) && defined(LWS_WITH_IPV4)
+static void
+sul_client_cb(lws_sorted_usec_list_t *sul)
+{
+	(void)sul;
+
+	lwsl_err("%s: client timed out\n", __func__);
+	client_done = 1;
+}
+
+/*
+ * An lws client bound to iface "lo", which has no ipv6 address, connects to
+ * the vhost at port by its ipv4 address mapped to ipv6
+ */
+
+static int
+client_mapped(struct lws_context *cx, int port)
+{
+	struct lws_client_connect_info i;
+
+	memset(&i, 0, sizeof(i));
+	i.context	= cx;
+	i.iface		= "lo";
+	i.address	= "::ffff:127.0.0.1";
+	i.port		= port;
+	i.path		= "/";
+	i.host		= i.address;
+	i.origin	= i.address;
+	i.method	= "GET";
+	i.protocol	= protocols[0].name;
+
+	lws_sul_schedule(cx, 0, &sul_client, sul_client_cb, LL_CLIENT_US);
+
+	if (!lws_client_connect_via_info(&i))
+		client_done = 1;
+
+	while (!client_done && lws_service(cx, 0) >= 0)
+		;
+
+	lws_sul_cancel(&sul_client);
+
+	if (!client_ok)
+		lwsl_err("%s: no connection from iface lo to %s\n", __func__,
+			 i.address);
+
+	return !client_ok;
+}
+#endif
+
 int
 main(int argc, const char **argv)
 {
@@ -291,6 +377,7 @@ main(int argc, const char **argv)
 
 	lws_context_info_defaults(&info, NULL);
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
+	info.protocols = protocols;
 
 	lwsl_user("LWS API selftest: iface with no or a link-local ipv6 address\n");
 
@@ -330,6 +417,13 @@ main(int argc, const char **argv)
 
 	if (!e)
 		e = vhost_on_lo(cx, &info, "v4any", 0, 0);
+
+#if defined(LWS_WITH_CLIENT)
+	/* a client's socket can bind the mapped address, and still does */
+
+	if (!e)
+		e = client_mapped(cx, LL_PORT_V4);
+#endif
 #endif
 
 	if (!e && (lo_link_local(ifindex) || wait_link_local(ifindex))) {
