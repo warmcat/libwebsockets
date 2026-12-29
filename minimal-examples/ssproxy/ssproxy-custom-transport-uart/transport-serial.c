@@ -74,7 +74,10 @@ open_serial_port(const char *filepath)
 	if (ioctl(fd, TIOCGSERIAL, &s_s) == 0) {
 		s_s.closing_wait = ASYNC_CLOSING_WAIT_NONE;
 		s_s.flags = (int)((int)s_s.flags | (int)ASYNC_LOW_LATENCY);
-		ioctl(fd, TIOCSSERIAL, &s_s);
+		/* not every serial driver takes it, we go on */
+		if (ioctl(fd, TIOCSSERIAL, &s_s))
+			lwsl_info("%s: TIOCSSERIAL failed errno %d\n",
+				  __func__, errno);
 	}
 #endif
 
