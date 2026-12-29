@@ -236,7 +236,8 @@ wait_link_local(int ifindex)
 	memset(&sin6, 0, sizeof(sin6));
 	sin6.sin6_family = AF_INET6;
 	sin6.sin6_scope_id = (uint32_t)ifindex;
-	inet_pton(AF_INET6, "fe80::1", &sin6.sin6_addr);
+	if (inet_pton(AF_INET6, "fe80::1", &sin6.sin6_addr) != 1)
+		return 1;
 
 	do {
 		fd = socket(AF_INET6, SOCK_STREAM, 0);
