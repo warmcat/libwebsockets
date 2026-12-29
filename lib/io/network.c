@@ -558,12 +558,18 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 			/*
 			 * An iface with no ipv6 address gives its ipv4 one,
 			 * mapped to ipv6.  With ipv4 built in as well, that is
-			 * no use to an AF_INET6 socket: a listener is v6-only,
-			 * so it can't bind it, and ipv4 is served by an AF_INET
-			 * socket of its own.  For ipv6, the iface is not usable
-			 * (yet), as one with no address at all.
+			 * no use to a vhost's listen socket, which is what
+			 * binds with no wsi: it is v6-only, so it can't bind
+			 * it, and ipv4 is served by an AF_INET socket of its
+			 * own.  For it, the iface is not usable (yet), as one
+			 * with no address at all.
+			 *
+			 * A client's socket is not v6-only: bound to the
+			 * mapped address it reaches a peer whose address is
+			 * mapped as well, so it keeps it.
 			 */
-			if (lws_sa46_is_ipv4_mapped((lws_sockaddr46 *)v)) {
+			if (!wsi &&
+			    lws_sa46_is_ipv4_mapped((lws_sockaddr46 *)v)) {
 				lwsl_wsi_info(wsi, "netif %s: No ipv6 address",
 						   iface);
 				return LWS_ITOSA_NOT_USABLE;
