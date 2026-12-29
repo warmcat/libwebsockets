@@ -105,10 +105,18 @@ ENDMACRO()
 # Test ports are leased at configure time from a counter shared by every lws
 # build tree configured by the same user on the machine, so trees whose tests
 # run at the same time, eg, parallel CI builds, don't share any ports.  The
-# counter runs from LWS_PORT_LEASE_FIRST to LWS_PORT_LEASE_LAST and wraps.
+# counter runs from the first port of the lease range to its last, and wraps.
+#
+# The lease range is LWS_PORT_LEASE_FIRST to LWS_PORT_LEASE_LAST where the
+# host leaves that alone, else the low one, see _lws_port_lease_range().
 #
 set(LWS_PORT_LEASE_FIRST 15000)
 set(LWS_PORT_LEASE_LAST 30000)
+# clear of the ports examples have by default: 2200, 2222, and 7043 and up
+set(LWS_PORT_LEASE_LOW_FIRST 2300)
+set(LWS_PORT_LEASE_LOW_LAST 6999)
+# less than this many low ports under the host's own is not worth moving to
+set(LWS_PORT_LEASE_LOW_MIN 2000)
 
 #
 # The counter is per user: one user can't write another's file in /tmp.  A
@@ -155,6 +163,105 @@ function(_lws_hex4_to_dec HEX VAR_NAME)
 endfunction()
 
 #
+# The ports the host gives a socket that asks for any port, as every client
+# socket does, as "first;last".  Empty where we don't know how to ask.
+#
+function(_lws_host_ephemeral_ports VAR_NAME)
+	set(_out)
+
+	if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+		# eg, "32768\t60999"
+		if (EXISTS "/proc/sys/net/ipv4/ip_local_port_range")
+			file(STRINGS "/proc/sys/net/ipv4/ip_local_port_range"
+			     _out LIMIT_COUNT 1)
+		endif()
+	elseif (NOT CMAKE_HOST_WIN32)
+		# FreeBSD and macOS have these, each answers on a line of its own
+		find_program(LWS_SYSCTL sysctl)
+		mark_as_advanced(LWS_SYSCTL)
+		if (LWS_SYSCTL)
+			execute_process(COMMAND ${LWS_SYSCTL} -n
+						net.inet.ip.portrange.first
+						net.inet.ip.portrange.last
+					OUTPUT_VARIABLE _out
+					ERROR_QUIET
+					RESULT_VARIABLE _r)
+			if (NOT _r EQUAL 0)
+				set(_out)
+			endif()
+		endif()
+	endif()
+
+	set(_range)
+	if ("${_out}" MATCHES "^[ \t\r\n]*([0-9]+)[ \t\r\n]+([0-9]+)[ \t\r\n]*$")
+		set(_lo ${CMAKE_MATCH_1})
+		set(_hi ${CMAKE_MATCH_2})
+		# only what can be a range of ports
+		if (_lo GREATER 0 AND NOT _hi LESS _lo AND _hi LESS 65536)
+			set(_range ${_lo} ${_hi})
+		endif()
+	endif()
+
+	set(${VAR_NAME} "${_range}" PARENT_SCOPE)
+endfunction()
+
+#
+# The range leases come from, worked out once per configure.
+#
+# It has to be clear of the ports the host itself gives out.  A socket of
+# another test, or of anything else on the machine, that was given a leased
+# port has the test that leased it fail to bind it; or, for a udp socket on
+# one local address, the BSDs let the test bind the port on every address,
+# and then give the other socket the datagrams sent to the test.
+#
+# Linux, macOS and Windows by default give out ports from 32768 up, clear of
+# LWS_PORT_LEASE_FIRST to LWS_PORT_LEASE_LAST.  FreeBSD gives out 10000 to
+# 65535, and the others can be told to: where the host's range reaches into
+# ours, the leases come instead from as much of LWS_PORT_LEASE_LOW_FIRST to
+# LWS_PORT_LEASE_LOW_LAST as is under the host's range.  If that is too
+# little, the leases are as they were, and we say so.
+#
+function(_lws_port_lease_range FIRST_VAR LAST_VAR)
+	get_property(_range GLOBAL PROPERTY LWS_PORT_LEASE_RANGE)
+
+	if (NOT _range)
+		set(_first ${LWS_PORT_LEASE_FIRST})
+		set(_last ${LWS_PORT_LEASE_LAST})
+
+		_lws_host_ephemeral_ports(_eph)
+		if (_eph)
+			list(GET _eph 0 _eph_first)
+			list(GET _eph 1 _eph_last)
+
+			if (NOT _eph_first GREATER _last AND
+			    NOT _eph_last LESS _first)
+				set(_low_last ${LWS_PORT_LEASE_LOW_LAST})
+				if (NOT _eph_first GREATER _low_last)
+					math(EXPR _low_last "${_eph_first} - 1")
+				endif()
+				math(EXPR _n "${_low_last} - ${LWS_PORT_LEASE_LOW_FIRST} + 1")
+
+				if (_n LESS LWS_PORT_LEASE_LOW_MIN)
+					message(STATUS "Test ports: the host gives out ${_eph_first} - ${_eph_last} itself, leases from ${_first} - ${_last} may meet them")
+				else()
+					set(_first ${LWS_PORT_LEASE_LOW_FIRST})
+					set(_last ${_low_last})
+					message(STATUS "Test ports: leasing from ${_first} - ${_last}, the host gives out ${_eph_first} - ${_eph_last} itself")
+				endif()
+			endif()
+		endif()
+
+		set(_range ${_first} ${_last})
+		set_property(GLOBAL PROPERTY LWS_PORT_LEASE_RANGE "${_range}")
+	endif()
+
+	list(GET _range 0 _first)
+	list(GET _range 1 _last)
+	set(${FIRST_VAR} ${_first} PARENT_SCOPE)
+	set(${LAST_VAR} ${_last} PARENT_SCOPE)
+endfunction()
+
+#
 # The ports in the lease range something on this machine already has a socket
 # on, eg, a test server a killed CI job left running.  A lease of one of
 # those would have its test die of EADDRINUSE.  It's looked at once per
@@ -192,9 +299,10 @@ function(_lws_ports_in_use VAR_NAME)
 	else()
 		#
 		# The BSDs and macOS show an address as "*.29854" or
-		# "127.0.0.1.29854", Windows as "0.0.0.0:29854".  Every number after
-		# a . or : is taken as a port: one that is something else, or a
-		# peer's port, only costs a lease being skipped.
+		# "127.0.0.1.29854", Windows as "0.0.0.0:29854".  Every number of
+		# four or five digits after a . or : is taken as a port: one that
+		# is something else, or a peer's port, only costs a lease being
+		# skipped.
 		#
 		find_program(LWS_NETSTAT netstat)
 		mark_as_advanced(LWS_NETSTAT)
@@ -204,7 +312,7 @@ function(_lws_ports_in_use VAR_NAME)
 					ERROR_QUIET
 					RESULT_VARIABLE _r)
 			if (_r EQUAL 0)
-				string(REGEX MATCHALL "[.:][0-9][0-9][0-9][0-9][0-9]"
+				string(REGEX MATCHALL "[.:][0-9][0-9][0-9][0-9][0-9]?"
 				       _nums "${_out}")
 				foreach(_n ${_nums})
 					string(SUBSTRING "${_n}" 1 -1 _p)
@@ -214,10 +322,11 @@ function(_lws_ports_in_use VAR_NAME)
 		endif()
 	endif()
 
+	_lws_port_lease_range(_first _last)
+
 	set(_ports)
 	foreach(_p ${_found})
-		if (NOT _p LESS LWS_PORT_LEASE_FIRST AND
-		    NOT _p GREATER LWS_PORT_LEASE_LAST)
+		if (NOT _p LESS _first AND NOT _p GREATER _last)
 			list(APPEND _ports ${_p})
 		endif()
 	endforeach()
@@ -245,6 +354,7 @@ endfunction()
 #
 function(lws_get_free_ports VAR_NAME COUNT)
 	_lws_port_counter_file(COUNTER_FILE)
+	_lws_port_lease_range(_first _last)
 	_lws_ports_in_use(_in_use)
 
 	file(LOCK "${COUNTER_FILE}.lock" GUARD PROCESS TIMEOUT 10)
@@ -256,7 +366,7 @@ function(lws_get_free_ports VAR_NAME COUNT)
 		string(STRIP "${port}" port)
 	endif()
 	if (NOT port MATCHES "^[0-9]+$")
-		set(port ${LWS_PORT_LEASE_FIRST})
+		set(port ${_first})
 	endif()
 
 	#
@@ -264,18 +374,17 @@ function(lws_get_free_ports VAR_NAME COUNT)
 	# in use, so it's done within one trip around the range.  If the whole
 	# range somehow looks in use, take the block anyway, as before.
 	#
-	math(EXPR _tries "${LWS_PORT_LEASE_LAST} - ${LWS_PORT_LEASE_FIRST} + 1")
+	math(EXPR _tries "${_last} - ${_first} + 1")
 	while (1)
-		math(EXPR _last "${port} + ${COUNT} - 1")
-		if (port LESS LWS_PORT_LEASE_FIRST OR
-		    _last GREATER LWS_PORT_LEASE_LAST)
-			set(port ${LWS_PORT_LEASE_FIRST})
-			math(EXPR _last "${port} + ${COUNT} - 1")
+		math(EXPR _end "${port} + ${COUNT} - 1")
+		if (port LESS _first OR _end GREATER _last)
+			set(port ${_first})
+			math(EXPR _end "${port} + ${COUNT} - 1")
 		endif()
 
 		set(_busy)
 		if (_in_use AND _tries GREATER 0)
-			foreach(_p RANGE ${port} ${_last})
+			foreach(_p RANGE ${port} ${_end})
 				list(FIND _in_use ${_p} _idx)
 				if (NOT _idx EQUAL -1)
 					set(_busy ${_p})
