@@ -551,6 +551,21 @@ lws_socket_bind(struct lws_vhost *vhost, struct lws *wsi,
 						   iface);
 				return m;
 			}
+#if defined(LWS_WITH_IPV4)
+			/*
+			 * An iface with no ipv6 address gives its ipv4 one,
+			 * mapped to ipv6.  With ipv4 built in as well, that is
+			 * no use to an AF_INET6 socket: a listener is v6-only,
+			 * so it can't bind it, and ipv4 is served by an AF_INET
+			 * socket of its own.  For ipv6, the iface is not usable
+			 * (yet), as one with no address at all.
+			 */
+			if (lws_sa46_is_ipv4_mapped((lws_sockaddr46 *)v)) {
+				lwsl_wsi_info(wsi, "netif %s: No ipv6 address",
+						   iface);
+				return LWS_ITOSA_NOT_USABLE;
+			}
+#endif
 			/* sin6_scope_id is the ifindex, in host order */
 			serv_addr6.sin6_scope_id = (uint32_t)
 					lws_get_addr_scope(wsi, iface);
