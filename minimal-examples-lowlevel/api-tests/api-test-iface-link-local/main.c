@@ -6,19 +6,29 @@
  * This file is made available under the Creative Commons CC0 1.0
  * Universal Public Domain Dedication.
  *
- * A server vhost given an iface by name listens on the iface's ipv6 address
- * as well, even when it is a link-local one, as on an interface of a network
- * with no ipv6 configuration.  A link-local address needs the iface's index
- * as the scope id of the bind: a wrong one fails the bind, and the vhost.
+ * A server vhost given an iface by name listens on the iface's addresses,
+ * whatever ipv6 address the iface has, or none:
  *
- * Making an interface with only a link-local address needs CAP_NET_ADMIN, so
- * the test enters a user and network namespace of its own, where it has it.
- * There it brings lo up, replaces its ::1 by fe80::1, creates a vhost on iface
- * "lo", and connects to [fe80::1%lo] on its port.
+ *  - no ipv6 address, as on an interface with ipv6 disabled, or one down at
+ *    startup: the vhost listens on ipv4.  Its ipv6 listen socket must not be
+ *    bound to the ipv4 address mapped to ipv6, which a v6-only socket can't
+ *    take, failing the vhost.  Only with LWS_WITH_IPV4: in an IPv6-only
+ *    build, such an iface is not usable at all.
  *
- * Where it can't have the namespaces, or can't give lo that address there (eg,
- * ipv6 is disabled), there is nothing of lws to test: it exits 77, which ctest
- * shows as skipped.
+ *  - only a link-local ipv6 address, as on an interface of a network with no
+ *    ipv6 configuration: the vhost listens there too.  A link-local address
+ *    needs the iface's index as the scope id of the bind: a wrong one fails
+ *    the bind, and the vhost.
+ *
+ * Making such interfaces needs CAP_NET_ADMIN, so the test enters a user and
+ * network namespace of its own, where it has it.  There it brings lo up and
+ * removes its ::1, creates a vhost on iface "lo" and connects to 127.0.0.1 on
+ * its port.  Then it gives lo fe80::1, creates another vhost on iface "lo"
+ * and connects to [fe80::1%lo] on its port.
+ *
+ * Where it can't have the namespaces, or can't give lo those addresses there
+ * (eg, ipv6 is disabled), there is nothing of lws to test: it exits 77, which
+ * ctest shows as skipped.
  */
 
 #if !defined(_GNU_SOURCE)
@@ -42,6 +52,7 @@
  * so nothing else can be listening in it
  */
 #define LL_PORT		7681
+#define LL_PORT_V4	7682
 #define LL_SKIP		77	/* ctest SKIP_RETURN_CODE */
 #define LL_WAIT_TRIES	200	/* 10ms each */
 
@@ -118,11 +129,11 @@ ipv6_addr(int fd, unsigned long req, int ifindex, const char *addr,
 }
 
 /*
- * Bring lo up and leave it with fe80::1 as its only ipv6 address
+ * Bring lo up and leave it with no ipv6 address: 127.0.0.1 only
  */
 
 static int
-lo_link_local(int ifindex)
+lo_no_ipv6(int ifindex)
 {
 	struct ifreq ifr;
 	int fd, e = 1;
@@ -139,13 +150,31 @@ lo_link_local(int ifindex)
 	if (ioctl(fd, SIOCSIFFLAGS, &ifr) < 0)
 		goto bail;
 
-	if (ipv6_addr(fd, SIOCDIFADDR, ifindex, "::1", 128) ||
-	    ipv6_addr(fd, SIOCSIFADDR, ifindex, "fe80::1", 64))
+	if (ipv6_addr(fd, SIOCDIFADDR, ifindex, "::1", 128))
 		goto bail;
 
 	e = 0;
 
 bail:
+	if (e)
+		lwsl_user("%s: errno %d\n", __func__, errno);
+	close(fd);
+
+	return e;
+}
+
+/* give lo fe80::1, its only ipv6 address */
+
+static int
+lo_link_local(int ifindex)
+{
+	int fd, e;
+
+	fd = socket(AF_INET6, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 1;
+
+	e = ipv6_addr(fd, SIOCSIFADDR, ifindex, "fe80::1", 64);
 	if (e)
 		lwsl_user("%s: errno %d\n", __func__, errno);
 	close(fd);
@@ -186,30 +215,60 @@ wait_link_local(int ifindex)
 	return 1;
 }
 
-/* connect to [fe80::1%lo]:port: the kernel completes it if we listen there */
+/*
+ * connect to 127.0.0.1:port, or with ifindex to [fe80::1%lo]:port: the kernel
+ * completes it if we listen there
+ */
 
 static int
-connect_link_local(int ifindex, int port)
+connect_lo(int ifindex, int port)
 {
-	struct sockaddr_in6 sin6;
+	lws_sockaddr46 sa46;
 	int fd, n;
 
-	fd = socket(AF_INET6, SOCK_STREAM, 0);
+	memset(&sa46, 0, sizeof(sa46));
+	if (ifindex) {
+		sa46.sa6.sin6_family = AF_INET6;
+		sa46.sa6.sin6_port = htons((uint16_t)port);
+		sa46.sa6.sin6_scope_id = (uint32_t)ifindex;
+		inet_pton(AF_INET6, "fe80::1", &sa46.sa6.sin6_addr);
+	} else {
+		sa46.sa4.sin_family = AF_INET;
+		sa46.sa4.sin_port = htons((uint16_t)port);
+		inet_pton(AF_INET, "127.0.0.1", &sa46.sa4.sin_addr);
+	}
+
+	fd = socket(sa46.sa4.sin_family, SOCK_STREAM, 0);
 	if (fd < 0)
 		return 1;
 
-	memset(&sin6, 0, sizeof(sin6));
-	sin6.sin6_family = AF_INET6;
-	sin6.sin6_port = htons((uint16_t)port);
-	sin6.sin6_scope_id = (uint32_t)ifindex;
-	inet_pton(AF_INET6, "fe80::1", &sin6.sin6_addr);
-
-	n = connect(fd, (struct sockaddr *)&sin6, sizeof(sin6));
+	n = connect(fd, (struct sockaddr *)&sa46, ifindex ? sizeof(sa46.sa6) :
+							    sizeof(sa46.sa4));
 	if (n)
-		lwsl_err("%s: connect: errno %d\n", __func__, errno);
+		lwsl_err("%s: connect port %d: errno %d\n", __func__, port,
+			 errno);
 	close(fd);
 
 	return !!n;
+}
+
+/* create a vhost on iface "lo", and connect to it */
+
+static int
+vhost_on_lo(struct lws_context *cx, struct lws_context_creation_info *info,
+	    const char *name, int port, int ifindex)
+{
+	info->vhost_name = name;
+	info->port = port;
+	info->iface = "lo";
+	info->protocols = protocols;
+
+	if (!lws_create_vhost(cx, info)) {
+		lwsl_err("%s: can't listen on iface lo\n", name);
+		return 1;
+	}
+
+	return connect_lo(ifindex, port);
 }
 
 int
@@ -222,7 +281,7 @@ main(int argc, const char **argv)
 	lws_context_info_defaults(&info, NULL);
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
 
-	lwsl_user("LWS API selftest: iface with a link-local ipv6 address\n");
+	lwsl_user("LWS API selftest: iface with no or a link-local ipv6 address\n");
 
 	/*
 	 * Nothing of lws is under test until lo has its address: a machine
@@ -235,8 +294,8 @@ main(int argc, const char **argv)
 	}
 
 	ifindex = (int)if_nametoindex("lo");
-	if (!ifindex || lo_link_local(ifindex) || wait_link_local(ifindex)) {
-		lwsl_user("Can't give lo a link-local address, skipping\n");
+	if (!ifindex || lo_no_ipv6(ifindex)) {
+		lwsl_user("Can't leave lo with no ipv6 address, skipping\n");
 		return LL_SKIP;
 	}
 
@@ -246,17 +305,27 @@ main(int argc, const char **argv)
 		goto bail;
 	}
 
+	e = 0;
+
+#if defined(LWS_WITH_IPV4)
+	/*
+	 * No ipv6 address: the vhost listens on ipv4, its ipv6 listen socket
+	 * waiting for one
+	 */
+
+	e = vhost_on_lo(cx, &info, "v4", LL_PORT_V4, 0);
+#endif
+
+	if (!e && (lo_link_local(ifindex) || wait_link_local(ifindex))) {
+		lwsl_user("Can't give lo a link-local address, skipping\n");
+		lws_context_destroy(cx);
+		return LL_SKIP;
+	}
+
 	/* the vhost fails if its ipv6 listen socket can't be bound */
 
-	info.vhost_name = "ll";
-	info.port = LL_PORT;
-	info.iface = "lo";
-	info.protocols = protocols;
-
-	if (lws_create_vhost(cx, &info))
-		e = connect_link_local(ifindex, LL_PORT);
-	else
-		lwsl_err("Can't listen on iface lo\n");
+	if (!e)
+		e = vhost_on_lo(cx, &info, "ll", LL_PORT, ifindex);
 
 	lws_context_destroy(cx);
 
