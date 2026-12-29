@@ -464,9 +464,9 @@ lws_spawn_note_reaped(struct lws_spawn_piped *lsp, const int *status)
 	memset(&lsp->si, 0, sizeof(lsp->si));
 
 	/*
-	 * Older glibc implements the W*() macros by initializing a union
-	 * member of their argument's type with it, which fails for a const
-	 * one: give them a copy
+	 * glibc before 2.11 has <stdlib.h> define the W*() macros so they
+	 * assign their argument to a union member of its type, which fails
+	 * for a const one: give them a copy
 	 */
 	st = status ? *status : 0;
 
