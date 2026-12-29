@@ -215,6 +215,25 @@ where its lines landed.
    hosts file scan returns AAAA lines for it in file order, so "localhost"
    comes back `::1` first there.  BSD has no netlink, so no route sort
    reorders it.
+ - **FreeBSD gives out ephemeral ports from 10000-65535**
+   (`net.inet.ip.portrange.first` / `.last`; Linux 32768-60999, macOS
+   49152-65535), so any socket there that asks for any port can be given
+   one a test listens on, if that is above 10000.  ctest's leases move
+   under it by themselves (`_lws_port_lease_range()` in
+   cmake/LwsCheckRequirements.cmake); a port a test fixes for itself must
+   be under 10000 too.  What a test whose port was given away shows
+   depends on the other socket (by reading `in_pcbbind_avail()` and
+   `in_pcblookup_wild_locked()` in FreeBSD's sys/netinet/in_pcb.c):
+    - udp bound to every address, eg, an unconnected client's: our bind
+      fails, EADDRINUSE (errno 48 there).
+    - udp bound to one address, eg, the raw nodes the dht search tests
+      bind to 127.0.0.1 for a minute: our SO_REUSEADDR bind to 0.0.0.0
+      succeeds, and the other socket gets every datagram sent to that
+      address, as the closer match.  Nothing is logged: a QUIC client of
+      our listener just times out, for as long as the other socket lives.
+   The same can be had on Linux in `unshare -rn` with
+   `echo "10000 65535" > /proc/sys/net/ipv4/ip_local_port_range`, which
+   is per network namespace.
  - Both socket behaviours can be reproduced on Linux with an LD_PRELOAD
    shim on `sendto()` / `connect()`; a hosts file can be swapped without
    root by `unshare -rm sh -c 'mount --bind <hosts> /etc/hosts && <cmd>'`.
