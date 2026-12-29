@@ -23,6 +23,7 @@ static const struct lws_switches switches[] = {
 
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -86,7 +87,10 @@ callback_raw_test(struct lws *wsi, enum lws_callback_reasons reason,
 #if defined(__linux__)
 		if (ioctl(vhd->filefd, TIOCGSERIAL, &s_s) == 0) {
 			s_s.closing_wait = ASYNC_CLOSING_WAIT_NONE;
-			ioctl(vhd->filefd, TIOCSSERIAL, &s_s);
+			/* not every serial driver takes it, we go on */
+			if (ioctl(vhd->filefd, TIOCSSERIAL, &s_s))
+				lwsl_info("%s: TIOCSSERIAL failed errno %d\n",
+					  __func__, errno);
 		}
 #endif
 
