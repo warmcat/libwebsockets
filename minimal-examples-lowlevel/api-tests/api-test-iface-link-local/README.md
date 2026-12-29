@@ -6,8 +6,9 @@ whatever ipv6 address the iface has, or none:
  - **no ipv6 address**, as on an interface with ipv6 disabled, or one down at
    startup: the vhost listens on ipv4, its ipv6 listen socket waiting for an
    address.  It must not try to bind that socket to the ipv4 address mapped
-   to ipv6, which a v6-only socket refuses (EINVAL), failing the vhost.  Only
-   with `LWS_WITH_IPV4`: in an IPv6-only build such an iface is not usable.
+   to ipv6, which a v6-only socket refuses (EINVAL), failing the vhost.
+   Asked for any free port, it keeps the one ipv4 chose.  Only with
+   `LWS_WITH_IPV4`: in an IPv6-only build such an iface is not usable.
 
  - **only a link-local ipv6 address**, as on an interface of a network with
    no ipv6 configuration: the vhost listens there too.  The bind to a
@@ -17,8 +18,9 @@ whatever ipv6 address the iface has, or none:
 Making such interfaces needs `CAP_NET_ADMIN`, so the test enters a user and
 network namespace of its own, where it has it.  There it brings `lo` up and
 removes its `::1`, creates a vhost on iface `lo` and connects to `127.0.0.1`
-on its port.  Then it gives `lo` `fe80::1`, creates another vhost on iface
-`lo`, and connects to `[fe80::1%lo]` on its port.
+on its port, and does the same with a vhost on any free port.  Then it
+gives `lo` `fe80::1`, creates another vhost on iface `lo`, and connects to
+`[fe80::1%lo]` on its port.
 
 It exits 77, which ctest shows as skipped, where it can't set that up: user
 namespaces are not allowed (eg, by `kernel.unprivileged_userns_clone` or an

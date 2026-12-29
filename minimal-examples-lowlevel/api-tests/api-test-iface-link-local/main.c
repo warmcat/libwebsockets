@@ -12,8 +12,9 @@
  *  - no ipv6 address, as on an interface with ipv6 disabled, or one down at
  *    startup: the vhost listens on ipv4.  Its ipv6 listen socket must not be
  *    bound to the ipv4 address mapped to ipv6, which a v6-only socket can't
- *    take, failing the vhost.  Only with LWS_WITH_IPV4: in an IPv6-only
- *    build, such an iface is not usable at all.
+ *    take, failing the vhost.  Asked for any free port, it keeps the one ipv4
+ *    chose.  Only with LWS_WITH_IPV4: in an IPv6-only build, such an iface is
+ *    not usable at all.
  *
  *  - only a link-local ipv6 address, as on an interface of a network with no
  *    ipv6 configuration: the vhost listens there too.  A link-local address
@@ -23,8 +24,9 @@
  * Making such interfaces needs CAP_NET_ADMIN, so the test enters a user and
  * network namespace of its own, where it has it.  There it brings lo up and
  * removes its ::1, creates a vhost on iface "lo" and connects to 127.0.0.1 on
- * its port.  Then it gives lo fe80::1, creates another vhost on iface "lo"
- * and connects to [fe80::1%lo] on its port.
+ * its port, and the same for a vhost on any free port.  Then it gives lo
+ * fe80::1, creates another vhost on iface "lo" and connects to [fe80::1%lo]
+ * on its port.
  *
  * Where it can't have the namespaces, or can't give lo those addresses there
  * (eg, ipv6 is disabled), there is nothing of lws to test: it exits 77, which
@@ -252,19 +254,28 @@ connect_lo(int ifindex, int port)
 	return !!n;
 }
 
-/* create a vhost on iface "lo", and connect to it */
+/* create a vhost on iface "lo", port 0 for any free one, and connect to it */
 
 static int
 vhost_on_lo(struct lws_context *cx, struct lws_context_creation_info *info,
 	    const char *name, int port, int ifindex)
 {
+	struct lws_vhost *vh;
+
 	info->vhost_name = name;
 	info->port = port;
 	info->iface = "lo";
 	info->protocols = protocols;
 
-	if (!lws_create_vhost(cx, info)) {
+	vh = lws_create_vhost(cx, info);
+	if (!vh) {
 		lwsl_err("%s: can't listen on iface lo\n", name);
+		return 1;
+	}
+
+	port = lws_get_vhost_listen_port(vh);
+	if (port <= 0) {
+		lwsl_err("%s: listening on no port\n", name);
 		return 1;
 	}
 
@@ -314,6 +325,11 @@ main(int argc, const char **argv)
 	 */
 
 	e = vhost_on_lo(cx, &info, "v4", LL_PORT_V4, 0);
+
+	/* ...and on any free port, the one ipv4 chose stays */
+
+	if (!e)
+		e = vhost_on_lo(cx, &info, "v4any", 0, 0);
 #endif
 
 	if (!e && (lo_link_local(ifindex) || wait_link_local(ifindex))) {

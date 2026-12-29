@@ -981,13 +981,18 @@ again:
 	}
 #endif
 
-	if (n && info && !info->port && lws_dll2_count(&vhost->listen_wsi) &&
+	if (n < 0 && info && !info->port &&
+	    lws_dll2_count(&vhost->listen_wsi) &&
 	    ++tries < LWS_VHOST_ANY_PORT_TRIES) {
 		/*
 		 * Asked for any free port, the first af's bind chose one, and
 		 * a later af has to bind the same port number, which something
 		 * may have in that af already.  Give up that port and start
 		 * again with another, chosen by the other af.
+		 *
+		 * Not when the later af only waits for the iface to have an
+		 * address for it (n is 1): nothing is wrong with the port,
+		 * and the first af goes on listening on it.
 		 */
 		lwsl_vhost_notice(vhost, "port %d not free in every af, "
 				  "trying another", vhost->listen_port);
