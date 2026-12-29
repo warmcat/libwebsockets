@@ -25,6 +25,14 @@
  * via UDS and JSON-RPC
  */
 
+/*
+ * O_DIRECTORY, AT_FDCWD and AT_SYMLINK_NOFOLLOW are behind _GNU_SOURCE on
+ * older glibc, and it must be set before the first system header is pulled in
+ */
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "private-lib-core.h"
 #include <string.h>
 
