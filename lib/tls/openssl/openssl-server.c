@@ -948,7 +948,12 @@ lws_tls_server_vhost_backend_init(const struct lws_context_creation_info *info,
 	n = (int)lws_tls_generic_cert_checks(vhost, info->ssl_cert_filepath,
 					     info->ssl_private_key_filepath);
 
+	/*
+	 * Without the cert files, the vhost may start with no SSL_CTX... unless
+	 * it was given the cert and key in memory, which are loaded instead
+	 */
 	if (n == LWS_TLS_EXTANT_NO &&
+	    (!info->server_ssl_cert_mem || !info->server_ssl_private_key_mem) &&
 	    (vhost->options & LWS_SERVER_OPTION_IGNORE_MISSING_CERT)) {
 		lwsl_notice("No certs found, continuing without SSL_CTX\n");
 		SSL_CTX_free(vhost->tls.ssl_ctx);
