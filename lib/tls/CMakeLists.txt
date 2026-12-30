@@ -730,6 +730,30 @@ if (LWS_ROLE_QUIC AND LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL AND NOT WIN32)
 	if (NOT LWS_HAVE_WOLFSSL_QUIC)
 		message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires a wolfSSL configured with --enable-quic, which this one was not.  Build wolfSSL with it, or disable HTTP/3 with -DLWS_WITH_HTTP3=OFF.")
 	endif()
+
+	#
+	# wolfSSL's QUIC apis are not all of it.  lws protects the packets
+	# itself, through lws_genaes: that needs wolfSSL's GCM to stream (see
+	# lws_genaes_create()), and AES-ECB for the header protection.  And
+	# the QUIC TLS selftest in the library makes itself a cert.  Without
+	# any of them lws builds, or nearly, and no QUIC connection can work:
+	# say so here instead.
+	#
+	set(_lws_wolf_quic_missing "")
+	CHECK_C_SOURCE_COMPILES("#include <wolfssl/options.h>\n#if !defined(WOLFSSL_AESGCM_STREAM)\n#error wolfSSL without streaming GCM\n#endif\nint main(void) { return 0; }\n" LWS_HAVE_WOLFSSL_AESGCM_STREAM)
+	if (NOT LWS_HAVE_WOLFSSL_AESGCM_STREAM)
+		string(APPEND _lws_wolf_quic_missing " streaming AES-GCM (--enable-aesgcm-stream);")
+	endif()
+	if (NOT LWS_HAVE_EVP_aes_128_ecb)
+		string(APPEND _lws_wolf_quic_missing " AES-ECB (HAVE_AES_ECB);")
+	endif()
+	CHECK_FUNCTION_EXISTS(wolfSSL_X509_sign LWS_HAVE_WOLFSSL_X509_SIGN)
+	if (NOT LWS_HAVE_WOLFSSL_X509_SIGN)
+		string(APPEND _lws_wolf_quic_missing " cert generation (--enable-certgen);")
+	endif()
+	if (_lws_wolf_quic_missing)
+		message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires a wolfSSL that also has:${_lws_wolf_quic_missing} this one does not.  wolfSSL's --enable-all has them all.  Build wolfSSL with them, or disable HTTP/3 with -DLWS_WITH_HTTP3=OFF.")
+	endif()
 endif()
 
 # What the server's SNI callback uses.  wolfSSL has all of it with OPENSSL_ALL;
