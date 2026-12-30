@@ -724,9 +724,18 @@ lws_http_serve(struct lws *wsi, char *uri, const char *origin,
 			    ) && lws_http_add_vary_accept_encoding(wsi, &p, end))
 				return -1;
 
-			/* but we still need to send cache control... */
+			/*
+			 * but we still need to send cache control... the one the
+			 * 200 would have had: a cache applies the 304's to its
+			 * copy, and would drop it on a no-store
+			 */
 
-			if (m->cache_max_age && m->cache_reusable) {
+			if (m->cache_no) {
+				cc = cache_control;
+				cclen = lws_snprintf(cache_control,
+						     sizeof(cache_control),
+						     "no-cache");
+			} else if (m->cache_max_age && m->cache_reusable) {
 				if (!m->cache_revalidate) {
 					cc = cache_control;
 					cclen = lws_snprintf(cache_control, sizeof(cache_control),

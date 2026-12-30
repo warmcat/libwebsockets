@@ -26,6 +26,10 @@ Every response's caching and framing headers are checked as well:
 |`range: bytes=0-99` with `accept-encoding: deflate` (only `LWS_WITH_RANGES`), 206|no, a range is never coded|`content-length: 100`|
 |a vhost with `LWS_SERVER_OPTION_NO_HTTP_STREAM_COMPRESSION`, and its 304|no|`content-length` / neither|
 
+The file mount has `cache_no`, so every response from it, 304s included,
+must say `cache-control: no-cache`: a cache applies the headers of a 304 to
+its copy, and would drop it on a `no-store`.
+
 A callback mount, `/dyn`, answers with the same content as an app would, and
 with `accept-encoding: deflate` on h1, h2 and h3:
 
