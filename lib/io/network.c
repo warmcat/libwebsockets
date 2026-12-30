@@ -943,7 +943,10 @@ lws_get_addr_scope(struct lws *wsi, const char *ifname_or_ipaddr)
 
 #if !defined(WIN32) && !defined(LWS_PLAT_FREERTOS) && !defined(LWS_PLAT_OPTEE)
 
-	getifaddrs(&addrs);
+	if (getifaddrs(&addrs))
+		/* eg, EMFILE or ENOMEM: it left addrs unset, there is no list */
+		return 0;
+
 	for (addr = addrs; addr; addr = addr->ifa_next) {
 		if (!addr->ifa_addr ||
 			addr->ifa_addr->sa_family != AF_INET6)
