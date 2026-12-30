@@ -335,6 +335,31 @@ lws_tls_quic_vhost_init(SSL_CTX *ctx)
 	return 0;
 }
 
+#if defined(USE_WOLFSSL)
+/*
+ * wolfSSL only lets a connection be a quic one if the ctx it is made from
+ * can't negotiate less than TLS 1.3: the connection's own floor doesn't count
+ * (wolfSSL_set_quic_method()).  Our ctx is the one the vhost's tcp connections
+ * use too.  So on wolfSSL, a vhost that does quic has a ctx that is TLS 1.3
+ * only, for tcp as well, server and client.  A vhost that must talk TLS 1.2
+ * keeps h3 out of its alpn, and has no quic.
+ */
+int
+lws_tls_wolfssl_quic_floor(struct lws_vhost *vh, SSL_CTX *ctx)
+{
+	if (!lws_vhost_alpn_has_quic(vh))
+		return 0;
+
+	if (wolfSSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) !=
+							WOLFSSL_SUCCESS) {
+		lwsl_vhost_err(vh, "no TLS 1.3 floor for quic");
+		return 1;
+	}
+
+	return 0;
+}
+#endif
+
 int
 lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 {
@@ -368,7 +393,8 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 #if defined(USE_WOLFSSL)
 	if (wolfSSL_set_quic_method(wsi->io->tls.ssl, &quic_method) !=
 							WOLFSSL_SUCCESS)
-		why = "wolfSSL only does quic on a ctx that is TLS 1.3 only";
+		why = "wolfSSL only does quic on a TLS 1.3 only ctx, which "
+		      "a vhost has with h3 in its alpn";
 #else
 	if (SSL_set_quic_method(wsi->io->tls.ssl, &quic_method) != 1)
 		why = "the tls library refused the quic method";

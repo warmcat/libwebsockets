@@ -199,6 +199,10 @@ size_t
 lws_alpn_for_transport(const char *in, char *out, size_t len, int quic);
 int
 lws_alpn_wrong_transport(const char *e, size_t el, int quic);
+#if defined(LWS_ROLE_QUIC)
+int
+lws_vhost_alpn_has_quic(const struct lws_vhost *vh);
+#endif
 
 int
 lws_tls_server_conn_alpn(struct lws *wsi);
