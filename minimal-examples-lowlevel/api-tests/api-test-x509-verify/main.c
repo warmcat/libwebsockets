@@ -93,6 +93,7 @@ run_test_case(const struct test_case *tc, const char *cert_dir)
 	return result;
 }
 
+#if !defined(USE_WOLFSSL)
 /*
  * lws_x509_create_cert() produces DER, the parse and CA-signing apis take PEM
  */
@@ -227,6 +228,7 @@ bail:
 
 	return ret;
 }
+#endif
 
 int main(int argc, const char **argv)
 {
@@ -350,12 +352,17 @@ int main(int argc, const char **argv)
 			passed++;
 		}
 	}
+#if defined(USE_WOLFSSL)
+	/* there is no lws_x509_create_cert() on wolfSSL to make the chains */
+	lwsl_user("\n=== generated chains: skipped, wolfSSL ===");
+#else
 	total++;
 	if (!test_generated_chain(context, "gen.example.com", 1))
 		passed++;
 	total++;
 	if (!test_generated_chain(context, "127.0.0.1", 0))
 		passed++;
+#endif
 	lwsl_user("\n---");
 	lwsl_user("Results: %d/%d tests passed", passed, total);
 	if (passed == total) {
