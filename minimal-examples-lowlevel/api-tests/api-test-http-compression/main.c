@@ -26,6 +26,9 @@
  *  - a coded body has no content-length, since it is coded on the fly: on
  *    h1 it goes chunked, on h2 it ends with the stream.  An identity one
  *    has its content-length and no transfer-encoding, and h2 never has one
+ *  - the file mount has cache_no, so every response from it, the 304s
+ *    included, says "cache-control: no-cache": a cache applies the
+ *    headers of a 304 to its copy, and would drop it on a no-store
  *
  * A callback mount, /dyn, answers with the same content as an app would:
  * /dyn/compose composes the headers with lws_add_http_common_headers() and
@@ -201,6 +204,7 @@ struct conn {
 	char			vary[64];
 	char			te[32];
 	char			cl[24];
+	char			cc[32];
 	uint8_t			head[RANGE_LEN]; /* the first decoded bytes */
 	char			ce_present;
 	char			stream_ended;
@@ -517,6 +521,12 @@ conn_finish(struct conn *cn, const struct xcase *c, int completed)
 			 __func__, expect_cl, cn->cl);
 		ok = 0;
 	}
+	/* the file mount has cache_no, whatever the status */
+	if (!c->dyn && strcmp(cn->cc, "no-cache")) {
+		lwsl_err("%s: expected cache-control 'no-cache', got '%s'\n",
+			 __func__, cn->cc);
+		ok = 0;
+	}
 	if (c->dec != DEC_IDENTITY && !cn->stream_ended) {
 		lwsl_err("%s: compressed stream did not end cleanly\n",
 			 __func__);
@@ -616,6 +626,9 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		if (lws_hdr_copy(wsi, cn->cl, sizeof(cn->cl),
 				 WSI_TOKEN_HTTP_CONTENT_LENGTH) < 0)
 			cn->cl[0] = '\0';
+		if (lws_hdr_copy(wsi, cn->cc, sizeof(cn->cc),
+				 WSI_TOKEN_HTTP_CACHE_CONTROL) < 0)
+			cn->cc[0] = '\0';
 		/* the ETag is the same whatever the coding, for revalidation */
 		if (!c->revalidate && !c->range &&
 		    lws_hdr_copy(wsi, etag, sizeof(etag),
@@ -896,6 +909,7 @@ static struct lws_http_mount mount = {
 	.origin_protocol	= LWSMPRO_FILE,
 	.mountpoint_len		= 1,
 	.extra_mimetypes	= &mimetype_bin,
+	.cache_no		= 1,
 };
 
 /* the server vhosts, by enum vh and then h1 / h2 */
