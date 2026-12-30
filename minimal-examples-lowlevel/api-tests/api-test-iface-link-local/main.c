@@ -7,7 +7,7 @@
  * Universal Public Domain Dedication.
  *
  * A server vhost given an iface by name listens on the iface's addresses,
- * whatever ipv6 address the iface has, or none:
+ * also when it has none for one af, or only a link-local ipv6 one:
  *
  *  - no ipv6 address, as on an interface with ipv6 disabled, or one down at
  *    startup: the vhost listens on ipv4.  Its ipv6 listen socket must not be
@@ -23,13 +23,18 @@
  *    needs the iface's index as the scope id of the bind: a wrong one fails
  *    the bind, and the vhost.
  *
+ *  - no ipv4 address, only the link-local ipv6 one: the vhost listens on ipv6,
+ *    its ipv4 listen socket waiting for an address, which must not stop the
+ *    ipv6 one from listening.  Only with LWS_WITH_IPV4.
+ *
  * Making such interfaces needs CAP_NET_ADMIN, so the test enters a user and
  * network namespace of its own, where it has it.  There it brings lo up and
  * removes its ::1, creates a vhost on iface "lo" and connects to 127.0.0.1 on
  * its port, the same for a vhost on any free port, and has an lws client bound
  * to iface "lo" connect to [::ffff:127.0.0.1].  Then it gives lo fe80::1,
  * creates another vhost on iface "lo" and connects to [fe80::1%lo] on its
- * port.
+ * port.  Last it removes 127.0.0.1 from lo, and does the same with a third
+ * vhost.
  *
  * Where it can't have the namespaces, or can't give lo those addresses there
  * (eg, ipv6 is disabled), there is nothing of lws to test: it exits 77, which
@@ -58,6 +63,7 @@
  */
 #define LL_PORT		7681
 #define LL_PORT_V4	7682
+#define LL_PORT_V6	7683
 #define LL_SKIP		77	/* ctest SKIP_RETURN_CODE */
 #define LL_WAIT_TRIES	200	/* 10ms each */
 #define LL_CLIENT_US	(5 * LWS_US_PER_SEC)
@@ -221,6 +227,34 @@ lo_link_local(int ifindex)
 	return e;
 }
 
+#if defined(LWS_WITH_IPV4)
+/* remove 127.0.0.1, lo's only ipv4 address: setting it to 0.0.0.0 does that */
+
+static int
+lo_no_ipv4(void)
+{
+	struct sockaddr_in *sin;
+	struct ifreq ifr;
+	int fd, e;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 1;
+
+	memset(&ifr, 0, sizeof(ifr));
+	lws_strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+	sin = (struct sockaddr_in *)&ifr.ifr_addr;
+	sin->sin_family = AF_INET;
+
+	e = ioctl(fd, SIOCSIFADDR, &ifr) < 0;
+	if (e)
+		lwsl_user("%s: errno %d\n", __func__, errno);
+	close(fd);
+
+	return e;
+}
+#endif
+
 /*
  * Wait until fe80::1 can be bound to.  lo does no DAD, but the kernel still
  * ends it from a work queue: until then the address is tentative, and a bind
@@ -382,7 +416,8 @@ main(int argc, const char **argv)
 	lws_cmdline_option_handle_builtin(argc, argv, &info);
 	info.protocols = protocols;
 
-	lwsl_user("LWS API selftest: iface with no or a link-local ipv6 address\n");
+	lwsl_user("LWS API selftest: iface with no ipv4, no ipv6 or a link-local "
+		  "ipv6 address\n");
 
 	/*
 	 * Nothing of lws is under test until lo has its address: a machine
@@ -439,6 +474,22 @@ main(int argc, const char **argv)
 
 	if (!e)
 		e = vhost_on_lo(cx, &info, "ll", LL_PORT, ifindex);
+
+#if defined(LWS_WITH_IPV4)
+	/*
+	 * No ipv4 address: the vhost listens on ipv6, its ipv4 listen socket
+	 * waiting for one
+	 */
+
+	if (!e && lo_no_ipv4()) {
+		lwsl_user("Can't leave lo with no ipv4 address, skipping\n");
+		lws_context_destroy(cx);
+		return LL_SKIP;
+	}
+
+	if (!e)
+		e = vhost_on_lo(cx, &info, "v6", LL_PORT_V6, ifindex);
+#endif
 
 	lws_context_destroy(cx);
 

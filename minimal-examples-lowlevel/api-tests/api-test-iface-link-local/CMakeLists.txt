@@ -9,10 +9,11 @@ set(SAMP lws-api-test-iface-link-local)
 set(SRCS main.c)
 
 #
-# A vhost on an iface with no ipv6 address listens on its ipv4 one, and one on
-# an iface whose ipv6 address is link-local listens there.  It makes such
-# ifaces in a user and network namespace of its own, so Linux only.  It exits
-# 77, skipped, where it can't make them.
+# A vhost on an iface with no ipv6 address listens on its ipv4 one, one on an
+# iface whose ipv6 address is link-local listens there, and one on an iface
+# with no ipv4 address listens on its ipv6 one.  It makes such ifaces in a
+# user and network namespace of its own, so Linux only.  It exits 77, skipped,
+# where it can't make them.
 #
 set(requirements 1)
 require_lws_config(LWS_ROLE_H1 1 requirements)

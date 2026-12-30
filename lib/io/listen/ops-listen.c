@@ -496,13 +496,19 @@ deal:
 		if (is < LWS_ITOSA_USABLE)
 			lws_vhost_listen_defer(a->vhost);
 
+		/*
+		 * Retrying a deferred vhost (no info), the iface still has no
+		 * address for this af: it goes on waiting, and that doesn't
+		 * stop its other af from listening
+		 */
+
 		switch (is) {
 		default:
 			break;
 		case LWS_ITOSA_NOT_EXIST:
 			/* can't add it */
 			if (!a->info)
-				return -1;
+				return 1;
 
 			/* first time */
 			lwsl_err("%s: VH %s: iface %s port %d DOESN'T EXIST\n",
@@ -516,9 +522,10 @@ deal:
 
 		case LWS_ITOSA_NOT_USABLE:
 			/* can't add it */
-			if (!a->info) /* first time */
-				return -1;
+			if (!a->info)
+				return 1;
 
+			/* first time */
 			lwsl_err("%s: VH %s: iface %s port %d NOT USABLE\n",
 				 __func__, a->vhost->name, a->vhost->iface,
 				 a->vhost->listen_port);
@@ -821,6 +828,21 @@ bail:
 
 
 /*
+ * The result of listening in two afs, each 0 listening, 1 waiting for the
+ * iface to have an address for it, or < 0 failed: a failure in either fails,
+ * else waiting in either waits
+ */
+
+static int
+lws_listen_afs_result(int n, int m)
+{
+	if (n < 0 || m < 0)
+		return -1;
+
+	return n || m;
+}
+
+/*
  * Close the listen sockets a vhost has so far, during its server init
  */
 
@@ -841,7 +863,7 @@ _lws_vhost_init_server(const struct lws_context_creation_info *info,
 		       struct lws_vhost *vhost)
 {
 	struct vh_sock_args a;
-	int n, tries = 0;
+	int n, m, tries = 0;
 #if defined(LWS_ROLE_QUIC)
 	int single_af = 0;
 #endif
@@ -956,28 +978,36 @@ again:
 	 */
 	v6_first = tries & 1;
 
+	/*
+	 * An af that waits for the iface to have an address for it (1) doesn't
+	 * stop the other one from listening, eg, an iface with ipv6 but no
+	 * ipv4 address.  Only a failure (< 0) does.
+	 */
+
 	if (v6_first && LWS_IPV6_ENABLED(vhost)) {
 		a.af = AF_INET6;
 		n = _lws_vhost_init_server_af(&a);
 	}
 
-	if (!n && !(LWS_IPV6_ENABLED(vhost) &&
+	if (n >= 0 && !(LWS_IPV6_ENABLED(vhost) &&
 	      (vhost->options & LWS_SERVER_OPTION_IPV6_V6ONLY_MODIFY) &&
 	      (vhost->options & LWS_SERVER_OPTION_IPV6_V6ONLY_VALUE))) {
 #endif
 #if defined(LWS_WITH_IPV4)
 		if (LWS_IPV4_ENABLED(vhost)) {
 			a.af = AF_INET;
-			n = _lws_vhost_init_server_af(&a);
+			m = _lws_vhost_init_server_af(&a);
+			n = lws_listen_afs_result(n, m);
 		}
 #endif
 
 #if defined(LWS_WITH_IPV6)
 	}
 
-	if (!n && !v6_first && LWS_IPV6_ENABLED(vhost)) {
+	if (n >= 0 && !v6_first && LWS_IPV6_ENABLED(vhost)) {
 		a.af = AF_INET6;
-		n = _lws_vhost_init_server_af(&a);
+		m = _lws_vhost_init_server_af(&a);
+		n = lws_listen_afs_result(n, m);
 	}
 #endif
 
