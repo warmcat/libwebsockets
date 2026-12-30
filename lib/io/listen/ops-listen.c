@@ -694,13 +694,19 @@ deal:
 		if (is < LWS_ITOSA_USABLE)
 			lws_vhost_listen_defer(a->vhost);
 
+		/*
+		 * Retrying a deferred vhost (no info), the iface still has no
+		 * address for this af: it goes on waiting, and that doesn't
+		 * stop its other af from listening
+		 */
+
 		switch (is) {
 		default:
 			break;
 		case LWS_ITOSA_NOT_EXIST:
 			/* can't add it */
 			if (!a->info)
-				return -1;
+				return 1;
 
 			/* first time */
 			lwsl_err("%s: VH %s: iface %s port %d DOESN'T EXIST\n",
@@ -714,9 +720,10 @@ deal:
 
 		case LWS_ITOSA_NOT_USABLE:
 			/* can't add it */
-			if (!a->info) /* first time */
-				return -1;
+			if (!a->info)
+				return 1;
 
+			/* first time */
 			lwsl_err("%s: VH %s: iface %s port %d NOT USABLE\n",
 				 __func__, a->vhost->name, a->vhost->iface,
 				 a->vhost->listen_port);
@@ -999,6 +1006,21 @@ bail:
 
 
 /*
+ * The result of listening in two afs, each 0 listening, 1 waiting for the
+ * iface to have an address for it, or < 0 failed: a failure in either fails,
+ * else waiting in either waits
+ */
+
+static int
+lws_listen_afs_result(int n, int m)
+{
+	if (n < 0 || m < 0)
+		return -1;
+
+	return n || m;
+}
+
+/*
  * Close the listen sockets a vhost has so far, during its server init
  */
 
@@ -1028,7 +1050,7 @@ _lws_vhost_init_server(const struct lws_context_creation_info *info,
 		       struct lws_vhost *vhost)
 {
 	struct vh_sock_args a;
-	int n, tries = 0;
+	int n, m, tries = 0;
 #if defined(LWS_ROLE_QUIC)
 	int single_af = 0;
 #endif
@@ -1143,28 +1165,36 @@ again:
 	 */
 	v6_first = tries & 1;
 
+	/*
+	 * An af that waits for the iface to have an address for it (1) doesn't
+	 * stop the other one from listening, eg, an iface with ipv6 but no
+	 * ipv4 address.  Only a failure (< 0) does.
+	 */
+
 	if (v6_first && LWS_IPV6_ENABLED(vhost)) {
 		a.af = AF_INET6;
 		n = _lws_vhost_init_server_af(&a);
 	}
 
-	if (!n && !(LWS_IPV6_ENABLED(vhost) &&
+	if (n >= 0 && !(LWS_IPV6_ENABLED(vhost) &&
 	      (vhost->options & LWS_SERVER_OPTION_IPV6_V6ONLY_MODIFY) &&
 	      (vhost->options & LWS_SERVER_OPTION_IPV6_V6ONLY_VALUE))) {
 #endif
 #if defined(LWS_WITH_IPV4)
 		if (LWS_IPV4_ENABLED(vhost)) {
 			a.af = AF_INET;
-			n = _lws_vhost_init_server_af(&a);
+			m = _lws_vhost_init_server_af(&a);
+			n = lws_listen_afs_result(n, m);
 		}
 #endif
 
 #if defined(LWS_WITH_IPV6)
 	}
 
-	if (!n && !v6_first && LWS_IPV6_ENABLED(vhost)) {
+	if (n >= 0 && !v6_first && LWS_IPV6_ENABLED(vhost)) {
 		a.af = AF_INET6;
-		n = _lws_vhost_init_server_af(&a);
+		m = _lws_vhost_init_server_af(&a);
+		n = lws_listen_afs_result(n, m);
 	}
 #endif
 
@@ -1288,3 +1318,128 @@ check_quic:
 #endif
 	return 0;
 }
+
+#if defined(LWS_WITH_NETLINK)
+/*
+ * returns nonzero if the listen socket of wsi is no longer bound to the
+ * address its vhost's iface would give it now: the iface lost that address,
+ * or it has another one now that lws_socket_bind() would choose instead.  An
+ * iface with no ipv6 address any more gives its ipv4 one mapped to ipv6,
+ * which an ipv6 listen socket is never bound to: it goes, and waits for one.
+ */
+
+static int
+lws_listen_wsi_iface_moved(struct lws *wsi)
+{
+	struct lws_vhost *vh = wsi->a.vhost;
+	lws_sockaddr46 bound, now;
+	socklen_t len = sizeof(bound);
+	size_t alen = sizeof(now.sa4);
+	int ipv6 = 0;
+
+	memset(&bound, 0, sizeof(bound));
+	if (getsockname(wsi->io->desc.sockfd, (struct sockaddr *)&bound, &len))
+		/* we can't tell, leave it as it is */
+		return 0;
+
+	/*
+	 * What lws_socket_bind() would bind a socket of this af to now.  The
+	 * af is the bound one, so a QUIC udp listener is checked like a tcp
+	 * one
+	 */
+
+	memset(&now, 0, sizeof(now));
+	now.sa4.sin_family = AF_INET;
+#if defined(LWS_WITH_IPV6)
+	if (bound.sa4.sin_family == AF_INET6) {
+		ipv6 = LWS_IPV6_ENABLED(vh);
+		now.sa6.sin6_family = AF_INET6;
+		alen = sizeof(now.sa6);
+	}
+#endif
+
+	if (lws_interface_to_sa(ipv6, vh->iface, (struct sockaddr_in *)&now,
+				alen) != LWS_ITOSA_USABLE)
+		return 1;
+
+	return lws_sa46_compare_ads(&bound, &now);
+}
+
+/*
+ * The addresses of an interface changed.
+ *
+ * A vhost listening on an iface by name bound its listen sockets to the
+ * addresses the iface had then, and they stay bound to them whatever happens
+ * to the iface afterwards.  We close the listen sockets whose address the
+ * iface lost, or that it would not choose any more, and listen again: the
+ * vhost's other listen sockets are kept, and _lws_vhost_init_server() reuses
+ * them.  Connections already accepted have their own sockets and are not
+ * affected.
+ *
+ * If the iface has no usable address now for an af, or binding to it fails
+ * (eg, an ipv6 address still tentative while DAD runs), the vhost goes on the
+ * deferred list, like one whose iface was not up when it was created.  Those
+ * try again now too, rather than at the next periodic check.
+ */
+
+void
+lws_vhost_iface_addr_change(struct lws_context *cx)
+{
+	struct lws_vhost *vh;
+	uint8_t buf[16];
+
+	lws_context_lock(cx, __func__); /* ------------------------- cx { */
+
+	for (vh = lws_vhost_first(cx); vh; vh = lws_vhost_next(vh)) {
+		int moved = 0;
+
+		/* only an iface given by name can have its address change */
+
+		if (vh->being_destroyed || !vh->iface ||
+		    vh->listen_port == CONTEXT_PORT_NO_LISTEN ||
+		    vh->listen_port == CONTEXT_PORT_NO_LISTEN_SERVER ||
+		    LWS_UNIX_SOCK_ENABLED(vh) ||
+		    !strcmp(vh->iface, "inherited") ||
+		    lws_parse_numeric_address(vh->iface, buf, sizeof(buf)) > 0)
+			continue;
+
+		/*
+		 * Closing one pt's listener is a timeout set on it, so the
+		 * socket is still bound for a while: the new one binds to
+		 * another address, or fails and is tried again later
+		 */
+
+		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				      lws_dll2_get_head(&vh->listen_wsi)) {
+			struct lws *wsi = lws_container_of(d, struct lws,
+							   listen_list);
+
+			if (lws_listen_wsi_iface_moved(wsi)) {
+				lws_dll2_remove(&wsi->listen_list);
+				lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+				moved = 1;
+			}
+		} lws_end_foreach_dll_safe(d, d1);
+
+		if (moved)
+			lwsl_vhost_notice(vh, "iface %s address changed, "
+					  "listening again", vh->iface);
+		else
+			if (lws_dll2_is_detached(&vh->no_listener_vlist))
+				continue;
+
+		if (_lws_vhost_init_server(NULL, vh)) {
+			lws_vhost_listen_defer(vh);
+			continue;
+		}
+
+		if (!lws_dll2_is_detached(&vh->no_listener_vlist)) {
+			lwsl_vhost_notice(vh, "listening on iface %s",
+					  vh->iface);
+			lws_dll2_remove(&vh->no_listener_vlist);
+		}
+	}
+
+	lws_context_unlock(cx); /* --------------------------------- } cx */
+}
+#endif

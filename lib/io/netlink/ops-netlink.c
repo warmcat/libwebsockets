@@ -301,6 +301,9 @@ lws_netlink_rx(struct lws_context_per_thread *pt, struct nlmsghdr *h,
 #endif
 	lws_route_t		robj, *rou;
 	unsigned int		removed;
+#if defined(LWS_WITH_SERVER)
+	uint8_t			addr_change = 0;
+#endif
 	char			buf[72];
 
 	/* we can get a bunch of messages coalesced in one read*/
@@ -845,6 +848,9 @@ inform_l:
 #if defined(_DEBUG)
 			_lws_routing_entry_dump(cx, &robj);
 #endif
+#if defined(LWS_WITH_SERVER)
+			addr_change = 1;
+#endif
 			lws_context_lock(cx, __func__); /* --------- cx { */
 			removed = lws_dll2_count(&cx->routing_table);
 			_lws_route_remove(pt, &robj, LRR_MATCH_SRC | LRR_IGNORE_PRI);
@@ -864,7 +870,12 @@ inform_l:
 			 * An address alone does not provide new routes.
 			 * NEWADDR will happen when the DHCP lease is being
 			 * renewed, and will likely not change any routes.
+			 * But a vhost listening on the iface may have to
+			 * listen on the new address.
 			 */
+#if defined(LWS_WITH_SERVER)
+			addr_change = 1;
+#endif
 			break;
 
 		default:
@@ -873,6 +884,12 @@ inform_l:
 			break;
 		}
 	} /* message iterator */
+
+#if defined(LWS_WITH_SERVER)
+	/* once for all the address messages of this read */
+	if (addr_change)
+		lws_vhost_iface_addr_change(cx);
+#endif
 
 #if defined(LWS_WITH_SYS_SMD)
 	if (gateway_change)
