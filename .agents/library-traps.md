@@ -600,11 +600,14 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
  - An h3 vhost with `iface` had no quic listener before 65b2f2a40 (the
    quic listener did SO_BINDTODEVICE unconditionally: "unable to create
    INET socket 19"); now only with `.bind_iface`, like tcp.
- - **An h3 vhost whose `iface` is a name, not an address, still gets no
-   quic listener**: `_lws_vhost_init_server()` gives the name to
-   `lws_create_adopt_udp_tsi()` as the address to bind, which asks DNS for
-   it (`q: 'eth0'` in the adns dump at `-d 1039`), and it returns before
-   the quic part at all while an af waits for the iface to have an address.
+ - **`lws_create_adopt_udp()` looks its `ads` up in DNS unless it is a
+   numeric address**, and an address string can't carry an ipv6 scope.  An
+   h3 vhost whose `iface` is a name gave it that name, so it had no quic
+   listener (`q: 'eth0'` in the adns dump at `-d 1039`).  Its quic
+   listeners now bind what getsockname() says of its tcp ones, with
+   `lws_create_adopt_udp_sa46()`.  A vhost being created is not on the
+   context's vhost list yet: `lws_vhost_foreach_listen_wsi()` doesn't
+   see its listeners.
  - **A vhost with an `iface` name listens on one address of it per af**,
    the one `lws_interface_to_sa()` gives: the last ipv4 one and the first
    ipv6 one in getifaddrs() order.  Linux lists ipv6 ones widest scope
