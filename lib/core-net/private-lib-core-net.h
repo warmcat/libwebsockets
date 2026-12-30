@@ -2055,6 +2055,17 @@ lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
 			 const char *ifname, struct lws *parent_wsi, int tsi,
 			 void *opaque, const lws_retry_bo_t *retry_policy,
 			 const char *fi_wsi_name);
+/*
+ * ...and with the address and port to bind or connect to in sa46, instead of
+ * a string that is looked up: eg, a link-local ipv6 address, whose scope a
+ * string can't give
+ */
+struct lws *
+lws_create_adopt_udp_sa46(struct lws_vhost *vhost, const lws_sockaddr46 *sa46,
+			  int flags, const char *protocol_name,
+			  const char *ifname, struct lws *parent_wsi, int tsi,
+			  void *opaque, const lws_retry_bo_t *retry_policy,
+			  const char *fi_wsi_name);
 #endif
 int
 lws_client_stash_create(struct lws *wsi, const char **cisin);

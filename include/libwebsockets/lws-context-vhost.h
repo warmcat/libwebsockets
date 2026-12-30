@@ -463,7 +463,8 @@ struct lws_context_creation_info {
 	 * interface loses that address, eg, for a new DHCP lease, the vhost
 	 * listens on one it has then; while it keeps it, other addresses it
 	 * is given don't move the vhost, except from a link-local ipv6
-	 * address to a wider one.
+	 * address to a wider one.  The quic listeners of an h3 vhost are at
+	 * the same addresses as its tcp ones.
 	 * If options specifies LWS_SERVER_OPTION_UNIX_SOCK, this member is
 	 * the pathname of a UNIX domain socket. you can use the UNIX domain
 	 * sockets in abstract namespace, by prepending an at symbol to the

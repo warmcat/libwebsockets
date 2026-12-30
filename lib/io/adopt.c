@@ -826,14 +826,19 @@ lws_create_adopt_udp2(struct lws *wsi, const char *ads,
 			goto bail;
 	} else {
 		/*
-		 * If we get here with r == NULL, it's because ads == NULL and
-		 * we're using ASYNC_DNS, taking the fast path because no lookup
-		 * is needed for INADDR_ANY. Synthesize a result.
+		 * If we get here with r == NULL, it's because ads == NULL:
+		 * there is nothing to look up, either the caller gave us the
+		 * address itself (lws_create_adopt_udp_sa46()), or it wants
+		 * INADDR_ANY.  Synthesize a result.
 		 */
 		lws_dns_sort_t *s = lws_zalloc(sizeof(*s), __func__);
 		if (!s)
 			goto bail;
 
+		if (wsi->io->udp && wsi->io->udp->sa46.sa4.sin_family) {
+			s->dest = wsi->io->udp->sa46;
+			s->af = (uint8_t)s->dest.sa4.sin_family;
+		} else
 #if defined(LWS_WITH_IPV6) && defined(LWS_WITH_IPV4)
                 if (!lws_check_opt(wsi->a.context->options,
                                    LWS_SERVER_OPTION_DISABLE_IPV6)) {
@@ -1088,6 +1093,9 @@ lws_create_adopt_udp2(struct lws *wsi, const char *ads,
 			memcpy(&dest.sa6.sin6_addr, &((struct sockaddr_in6 *)r->ai_addr)->sin6_addr, sizeof(struct in6_addr));
 		}
 #endif
+	} else if (wsi->io->udp && wsi->io->udp->sa46.sa4.sin_family) {
+		/* the caller gave us the address, lws_create_adopt_udp_sa46() */
+		dest = wsi->io->udp->sa46;
 	} else {
 #if defined(LWS_WITH_IPV6)
 		if (!lws_check_opt(wsi->a.context->options,
@@ -1227,12 +1235,18 @@ bail:
 }
 #endif
 
-struct lws *
-lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
-			 int flags, const char *protocol_name,
-			 const char *ifname, struct lws *parent_wsi, int tsi,
-			 void *opaque, const lws_retry_bo_t *retry_policy,
-			 const char *fi_wsi_name)
+/*
+ * sa46, if given, is the address the socket binds or connects to, instead of
+ * ads, with nothing to look up
+ */
+
+static struct lws *
+lws_create_adopt_udp1(struct lws_vhost *vhost, const char *ads,
+		      const lws_sockaddr46 *sa46, int port,
+		      int flags, const char *protocol_name,
+		      const char *ifname, struct lws *parent_wsi, int tsi,
+		      void *opaque, const lws_retry_bo_t *retry_policy,
+		      const char *fi_wsi_name)
 {
 #if !defined(LWS_PLAT_OPTEE)
 	struct lws *wsi;
@@ -1280,6 +1294,13 @@ lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
 		/* resolver's own socket: either family may reach the NS */
 		wsi->io->ipv6 = wsi->io->ipv4 = 1;
 #endif
+
+	if (sa46) {
+		wsi->io->udp->sa46 = *sa46;
+
+		return lws_create_adopt_udp2(wsi, NULL, NULL, 0,
+					     (void *)ifname);
+	}
 
 #if !defined(LWS_WITH_SYS_ASYNC_DNS)
 	{
@@ -1412,6 +1433,37 @@ bail:
 #else
 	return NULL;
 #endif
+}
+
+struct lws *
+lws_create_adopt_udp_tsi(struct lws_vhost *vhost, const char *ads, int port,
+			 int flags, const char *protocol_name,
+			 const char *ifname, struct lws *parent_wsi, int tsi,
+			 void *opaque, const lws_retry_bo_t *retry_policy,
+			 const char *fi_wsi_name)
+{
+	return lws_create_adopt_udp1(vhost, ads, NULL, port, flags,
+				     protocol_name, ifname, parent_wsi, tsi,
+				     opaque, retry_policy, fi_wsi_name);
+}
+
+struct lws *
+lws_create_adopt_udp_sa46(struct lws_vhost *vhost, const lws_sockaddr46 *sa46,
+			  int flags, const char *protocol_name,
+			  const char *ifname, struct lws *parent_wsi, int tsi,
+			  void *opaque, const lws_retry_bo_t *retry_policy,
+			  const char *fi_wsi_name)
+{
+	int port = ntohs(sa46->sa4.sin_port);
+
+#if defined(LWS_WITH_IPV6)
+	if (sa46->sa4.sin_family == AF_INET6)
+		port = ntohs(sa46->sa6.sin6_port);
+#endif
+
+	return lws_create_adopt_udp1(vhost, NULL, sa46, port, flags,
+				     protocol_name, ifname, parent_wsi, tsi,
+				     opaque, retry_policy, fi_wsi_name);
 }
 
 struct lws *
