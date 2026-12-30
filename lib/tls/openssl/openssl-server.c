@@ -341,6 +341,11 @@ lws_ssl_server_name_cb(SSL *ssl, int *ad, void *arg)
 	if (SSL_CTX_get_client_CA_list(vhost->tls.ssl_ctx))
 		SSL_set_client_CA_list(ssl, SSL_dup_CA_list(SSL_CTX_get_client_CA_list(vhost->tls.ssl_ctx)));
 
+#if defined(USE_WOLFSSL)
+	/* ...and wolfSSL's doesn't move the alpn callback to the new ctx's */
+	lws_tls_wolfssl_alpn_follow_sni(ssl, vhost);
+#endif
+
 	return SSL_TLSEXT_ERR_OK;
 
 stay:

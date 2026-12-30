@@ -399,6 +399,24 @@ alpn_cb(SSL *s, const unsigned char **out, unsigned char *outlen,
 }
 #endif
 
+#if defined(USE_WOLFSSL)
+/*
+ * OpenSSL's SSL_set_SSL_CTX() leaves a connection selecting its alpn with the
+ * callback of the ctx it moved to.  wolfSSL's leaves it with the one it was
+ * accepted on, so the SNI callback gives it the SNI vhost's own list here.
+ */
+void
+lws_tls_wolfssl_alpn_follow_sni(SSL *ssl, struct lws_vhost *vhost)
+{
+#if defined(LWS_OPENSSL_HAS_ALPN)
+	wolfSSL_set_alpn_select_cb(ssl, alpn_cb, &vhost->tls.alpn_ctx);
+#else
+	(void)ssl;
+	(void)vhost;
+#endif
+}
+#endif
+
 #if defined(LWS_WITH_OPENHITLS)
 static int32_t
 alpn_cb_openhitls(HITLS_Ctx *ctx, uint8_t **selectedProto,
