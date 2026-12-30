@@ -56,7 +56,15 @@ static struct lws_poly_gen tx = { { 0xabcde, 0x23456789 } },
 			   rx = { { 0xabcde, 0x23456789 } }
 ;
 
-#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param)
+/*
+ * --ssl-crl loads the CRL with OpenSSL's own X509_LOOKUP api, which wolfSSL
+ * has SSL_CTX_set1_param() for but not all of the rest
+ */
+#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param) && \
+    !defined(LWS_WITH_MBEDTLS) && !defined(LWS_WITH_GNUTLS) && \
+    !defined(LWS_WITH_BEARSSL) && !defined(LWS_WITH_OPENHITLS) && \
+    !defined(USE_WOLFSSL)
+#define TEST_CLIENT_CRL
 char crl_path[1024] = "";
 #endif
 
@@ -288,10 +296,7 @@ callback_dumb_increment(struct lws *wsi, enum lws_callback_reasons reason,
 		force_exit = 1;
 		break;
 
-#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param) && \
-	!defined(LWS_WITH_MBEDTLS) && !defined(LWS_WITH_GNUTLS) && \
-	!defined(LWS_WITH_BEARSSL) && \
-	!defined(LWS_WITH_OPENHITLS)
+#if defined(TEST_CLIENT_CRL)
 	case LWS_CALLBACK_OPENSSL_LOAD_EXTRA_CLIENT_VERIFY_CERTS:
 		if (crl_path[0]) {
 			/* Enable CRL checking of the server certificate */
@@ -566,7 +571,7 @@ static struct option options[] = {
 	{ "ssl-cert",  required_argument,	NULL, 'C' },
 	{ "ssl-key",  required_argument,	NULL, 'K' },
 	{ "ssl-ca",  required_argument,		NULL, 'A' },
-#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param)
+#if defined(TEST_CLIENT_CRL)
 	{ "ssl-crl",  required_argument,		NULL, 'R' },
 #endif
 	{ NULL, 0, 0, 0 }
@@ -671,7 +676,7 @@ int main(int argc, char **argv)
 			lws_strncpy(ca_path, optarg, sizeof(ca_path));
 			break;
 
-#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param)
+#if defined(TEST_CLIENT_CRL)
 		case 'R':
 			lws_strncpy(crl_path, optarg, sizeof(crl_path));
 			break;
@@ -762,7 +767,7 @@ int main(int argc, char **argv)
 		if (ca_path[0])
 			info.client_ssl_ca_filepath = ca_path;
 
-#if defined(LWS_WITH_TLS) && defined(LWS_HAVE_SSL_CTX_set1_param)
+#if defined(TEST_CLIENT_CRL)
 		else if (crl_path[0])
 			lwsl_notice("WARNING, providing a CRL requires a CA cert!\n");
 #endif

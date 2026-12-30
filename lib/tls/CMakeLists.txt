@@ -630,25 +630,36 @@ endif()
 if (LWS_WITH_SSL AND NOT LWS_WITH_SCHANNEL AND NOT LWS_WITH_OPENHITLS AND
     NOT LWS_WITH_MBEDTLS AND NOT LWS_WITH_GNUTLS AND NOT LWS_WITH_BEARSSL)
 
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_set1_param LWS_HAVE_SSL_CTX_set1_param PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_set_info_callback LWS_HAVE_SSL_SET_INFO_CALLBACK PARENT_SCOPE)
+#
+# wolfSSL has the OpenSSL api under its own prefix, eg,
+# wolfSSL_EVP_aes_128_ecb().  But where the OpenSSL name starts with SSL_ it
+# usually drops that, eg, wolfSSL_CTX_set1_param(), and only sometimes keeps
+# it, eg, wolfSSL_SSL_CTX_remove_session().  So look for both.
+#
+macro(lws_check_ssl_function fn var)
+	CHECK_FUNCTION_EXISTS(${VARIA}${fn} ${var})
+	if (VARIA AND NOT ${var})
+		string(REGEX REPLACE "^SSL_" "" _lws_fn "${fn}")
+		CHECK_FUNCTION_EXISTS(${VARIA}${_lws_fn} ${var}_NO_SSL)
+		if (${var}_NO_SSL)
+			set(${var} 1 CACHE INTERNAL "Have function ${VARIA}${_lws_fn}" FORCE)
+		endif()
+	endif()
+endmacro()
+
+lws_check_ssl_function(SSL_CTX_set1_param LWS_HAVE_SSL_CTX_set1_param)
+lws_check_ssl_function(SSL_set_info_callback LWS_HAVE_SSL_SET_INFO_CALLBACK)
 
 CHECK_FUNCTION_EXISTS(${VARIA}X509_VERIFY_PARAM_set1_host LWS_HAVE_X509_VERIFY_PARAM_set1_host PARENT_SCOPE)
 
 CHECK_FUNCTION_EXISTS(${VARIA}RSA_set0_key LWS_HAVE_RSA_SET0_KEY PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}X509_get_key_usage LWS_HAVE_X509_get_key_usage PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_EVP_PKEY_new_raw_private_key LWS_HAVE_SSL_CTX_EVP_PKEY_new_raw_private_key PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_get0_certificate LWS_HAVE_SSL_CTX_get0_certificate PARENT_SCOPE)
-# wolfSSL names its ALPN api without the SSL_, eg, wolfSSL_get0_alpn_selected
-if (VARIA)
-	set(ALPN_PREFIX ${VARIA})
-else()
-	set(ALPN_PREFIX SSL_)
-endif()
-CHECK_FUNCTION_EXISTS(${ALPN_PREFIX}get0_alpn_selected LWS_HAVE_SSL_get0_alpn_selected PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${ALPN_PREFIX}set_alpn_protos LWS_HAVE_SSL_set_alpn_protos PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${ALPN_PREFIX}CTX_set_alpn_select_cb LWS_HAVE_SSL_CTX_set_alpn_select_cb PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${ALPN_PREFIX}select_next_proto LWS_HAVE_SSL_select_next_proto PARENT_SCOPE)
+lws_check_ssl_function(SSL_CTX_EVP_PKEY_new_raw_private_key LWS_HAVE_SSL_CTX_EVP_PKEY_new_raw_private_key)
+lws_check_ssl_function(SSL_CTX_get0_certificate LWS_HAVE_SSL_CTX_get0_certificate)
+lws_check_ssl_function(SSL_get0_alpn_selected LWS_HAVE_SSL_get0_alpn_selected)
+lws_check_ssl_function(SSL_set_alpn_protos LWS_HAVE_SSL_set_alpn_protos)
+lws_check_ssl_function(SSL_CTX_set_alpn_select_cb LWS_HAVE_SSL_CTX_set_alpn_select_cb)
+lws_check_ssl_function(SSL_select_next_proto LWS_HAVE_SSL_select_next_proto)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_128_cfb8 LWS_HAVE_EVP_aes_128_cfb8 PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_128_cfb128 LWS_HAVE_EVP_aes_128_cfb128 PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_192_cfb8 LWS_HAVE_EVP_aes_192_cfb8 PARENT_SCOPE)
@@ -663,14 +674,14 @@ CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_128_ctr LWS_HAVE_EVP_aes_128_ctr PARENT_SC
 
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_128_xts LWS_HAVE_EVP_aes_128_xts PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}HMAC_CTX_new LWS_HAVE_HMAC_CTX_new PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_set_ciphersuites LWS_HAVE_SSL_CTX_set_ciphersuites PARENT_SCOPE)
+lws_check_ssl_function(SSL_CTX_set_ciphersuites LWS_HAVE_SSL_CTX_set_ciphersuites)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_PKEY_new_raw_private_key LWS_HAVE_EVP_PKEY_new_raw_private_key PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_PKEY_Q_keygen LWS_HAVE_EVP_PKEY_Q_KEYGEN PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_PKEY_get_bn_param LWS_HAVE_EVP_PKEY_GET_BN_PARAM PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_SESSION_set_time LWS_HAVE_SSL_SESSION_set_time PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_SESSION_up_ref LWS_HAVE_SSL_SESSION_up_ref PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_SESSION_set1_ticket_appdata LWS_HAVE_SSL_SESSION_set1_ticket_appdata PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_set_keylog_callback LWS_HAVE_SSL_CTX_set_keylog_callback PARENT_SCOPE)
+lws_check_ssl_function(SSL_SESSION_set_time LWS_HAVE_SSL_SESSION_set_time)
+lws_check_ssl_function(SSL_SESSION_up_ref LWS_HAVE_SSL_SESSION_up_ref)
+lws_check_ssl_function(SSL_SESSION_set1_ticket_appdata LWS_HAVE_SSL_SESSION_set1_ticket_appdata)
+lws_check_ssl_function(SSL_CTX_set_keylog_callback LWS_HAVE_SSL_CTX_set_keylog_callback)
 
 
 # deprecated in openssl v3
@@ -711,8 +722,8 @@ CHECK_FUNCTION_EXISTS(${VARIA}BN_bn2binpad LWS_HAVE_BN_bn2binpad PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EVP_aes_128_wrap LWS_HAVE_EVP_aes_128_wrap PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EC_POINT_get_affine_coordinates LWS_HAVE_EC_POINT_get_affine_coordinates PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}EC_POINT_is_on_curve LWS_HAVE_EC_POINT_is_on_curve PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_load_verify_file LWS_HAVE_SSL_CTX_load_verify_file PARENT_SCOPE)
-CHECK_FUNCTION_EXISTS(${VARIA}SSL_CTX_load_verify_dir LWS_HAVE_SSL_CTX_load_verify_dir PARENT_SCOPE)
+lws_check_ssl_function(SSL_CTX_load_verify_file LWS_HAVE_SSL_CTX_load_verify_file)
+lws_check_ssl_function(SSL_CTX_load_verify_dir LWS_HAVE_SSL_CTX_load_verify_dir)
 
 CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_set_quic_method(NULL, NULL); return 0; }\n" LWS_HAVE_SSL_SET_QUIC_METHOD)
 if (LWS_ROLE_QUIC AND NOT LWS_HAVE_SSL_SET_QUIC_METHOD AND NOT LWS_WITH_BORINGSSL AND NOT LWS_WITH_AWSLC AND NOT LWS_WITH_GNUTLS AND NOT LWS_WITH_WOLFSSL)
