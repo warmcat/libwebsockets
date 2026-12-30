@@ -338,6 +338,8 @@ lws_tls_quic_vhost_init(SSL_CTX *ctx)
 int
 lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 {
+	const char *why = NULL;
+
 	if (!wsi->io->tls.ssl)
 		return -1;
 
@@ -355,11 +357,29 @@ lws_tls_quic_init(struct lws *wsi, lws_tls_quic_secret_cb cb)
 	SSL_set_max_proto_version(wsi->io->tls.ssl, TLS1_3_VERSION);
 #endif
 
+	/*
+	 * This can be refused: wolfSSL refuses any ctx that could negotiate
+	 * less than TLS 1.3, whatever this connection's own floor is.  The
+	 * connection is then not a quic one to the tls library, and its
+	 * handshake fails at the first step with an alert that says nothing
+	 * about why.  That failure is what closes it, or has a client fall
+	 * back to tcp, so it is left to: all there is to do here is say why.
+	 */
 #if defined(USE_WOLFSSL)
-	wolfSSL_set_quic_method(wsi->io->tls.ssl, &quic_method);
+	if (wolfSSL_set_quic_method(wsi->io->tls.ssl, &quic_method) !=
+							WOLFSSL_SUCCESS)
+		why = "wolfSSL only does quic on a ctx that is TLS 1.3 only";
 #else
-	SSL_set_quic_method(wsi->io->tls.ssl, &quic_method);
+	if (SSL_set_quic_method(wsi->io->tls.ssl, &quic_method) != 1)
+		why = "the tls library refused the quic method";
 #endif
+	if (why) {
+		/* a client's is its own config; a server's, any Initial */
+		if (lwsi_role_client(wsi))
+			lwsl_wsi_err(wsi, "no quic: %s", why);
+		else
+			lwsl_wsi_info(wsi, "no quic: %s", why);
+	}
 
 	if (lwsi_role_client(wsi)) {
 		if (wsi->flags & LCCSCF_ALLOW_EARLY_DATA) {
