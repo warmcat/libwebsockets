@@ -327,7 +327,6 @@ lws_tls_openssl_cert_info(X509 *x509, enum lws_tls_cert_info type,
 	}
 	case LWS_TLS_CERT_INFO_DER_SPKI:
 	{
-#ifndef USE_WOLFSSL
 		int der_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(x509), NULL);
 		uint8_t *tmp = (uint8_t *)buf->ns.name;
 
@@ -341,9 +340,6 @@ lws_tls_openssl_cert_info(X509 *x509, enum lws_tls_cert_info type,
 			return -1;
 
 		return 0;
-#else
-		return -1;
-#endif
 	}
 
 #ifndef USE_WOLFSSL
