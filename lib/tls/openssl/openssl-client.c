@@ -980,6 +980,7 @@ enum {
 	LWS_OSFP_CERT_MEM,
 	LWS_OSFP_KEY_MEM,
 	LWS_OSFP_KEY_PASSWORD,
+	LWS_OSFP_QUIC_FLOOR,
 };
 
 static int
@@ -1146,6 +1147,13 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 	if (lws_tls_openssl_fp_add_str(mdctx, LWS_OSFP_KEY_PASSWORD,
 				       info->client_ssl_private_key_password))
 		goto bail_hash;
+
+#if defined(LWS_ROLE_QUIC) && defined(USE_WOLFSSL)
+	/* a ctx with the TLS 1.3 floor quic needs is not one without it */
+	if (lws_vhost_alpn_has_quic(vh) &&
+	    lws_tls_openssl_fp_add(mdctx, LWS_OSFP_QUIC_FLOOR, NULL, 0))
+		goto bail_hash;
+#endif
 
 	len = sizeof(hash);
 	if (EVP_DigestFinal_ex(mdctx, hash, &len) != 1)
@@ -1319,6 +1327,11 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 			 "SSL_CTX_clear_options(), ssl_client_options_clear "
 			 "0x%lX IGNORED\n", __func__, vh->name,
 			 (unsigned long)info->ssl_client_options_clear);
+#endif
+
+#if defined(LWS_ROLE_QUIC) && defined(USE_WOLFSSL)
+	if (lws_tls_wolfssl_quic_floor(vh, vh->tls.ssl_client_ctx))
+		return 1;
 #endif
 
 	if (lws_openssl_conf_ciphers(vh->tls.ssl_client_ctx, vh->name,

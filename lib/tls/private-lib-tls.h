@@ -312,6 +312,12 @@ int
 lws_tls_quic_vhost_init(lws_tls_ctx *ctx);
 #endif
 
+#if defined(LWS_ROLE_QUIC) && defined(USE_WOLFSSL)
+/* nonzero if the ctx of a vhost that does quic couldn't be made TLS 1.3 only */
+int
+lws_tls_wolfssl_quic_floor(struct lws_vhost *vh, SSL_CTX *ctx);
+#endif
+
 #if defined(LWS_ROLE_QUIC) && defined(LWS_WITH_TLS)
 /*
  * Feed parsed QUIC CRYPTO frame data into the active TLS backend

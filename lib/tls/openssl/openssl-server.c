@@ -770,6 +770,11 @@ lws_tls_vhost_backend_create_ctx(struct lws_vhost *vhost)
 #endif
 			   );
 
+#if defined(LWS_ROLE_QUIC) && defined(USE_WOLFSSL)
+	if (lws_tls_wolfssl_quic_floor(vhost, tls->ssl_ctx))
+		return 1;
+#endif
+
 	/*
 	 * Peer-initiated renegotiation is a cheap asymmetric CPU amplifier: a
 	 * few hundred bytes from the peer costs us a fresh key exchange and a

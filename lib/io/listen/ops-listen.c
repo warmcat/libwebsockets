@@ -1340,7 +1340,6 @@ single:
 check_quic:
 #if defined(LWS_ROLE_QUIC)
 	{
-		const char *alpn = vhost->tls.alpn ? vhost->tls.alpn : vhost->context->tls.alpn_default;
 		/*
 		 * An iface that is not an address is a name: the udp listeners
 		 * go where its tcp ones are, each af when it has one
@@ -1349,8 +1348,7 @@ check_quic:
 
 		if (!vhost->context->lws_stub &&
 		    LWS_SSL_ENABLED(vhost) &&
-		    alpn &&
-		    (strstr(alpn, "h3") || strstr(alpn, "lws-quic")) &&
+		    lws_vhost_alpn_has_quic(vhost) &&
 		    (named ||
 		     !lws_vhost_foreach_listen_wsi(vhost->context, &a, check_extant_quic))) {
 			/*

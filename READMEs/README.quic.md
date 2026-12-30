@@ -125,6 +125,13 @@ wolfSSL supports QUIC, but it must be explicitly enabled during configuration.
     make -j
     ```
 
+**A vhost that does QUIC is TLS 1.3 only on wolfSSL, for tcp too.**  wolfSSL
+only makes a QUIC connection from a ctx that can't negotiate less than
+TLS 1.3, and the vhost's tcp connections come from the same ctx.  A vhost does
+QUIC if its alpn list names `h3`, which the default list does.  So on wolfSSL
+a vhost that must still talk TLS 1.2, as server or as client, needs an alpn
+list without `h3`, eg, `info.alpn = "h2,http/1.1"`, and has no QUIC.
+
 ## 5. mbedTLS
 
 mbedTLS version 3.x + an OOT patch is required for QUIC support in lws.

@@ -574,6 +574,23 @@ lws_tls_cert_updated(struct lws_context *context, const char *certpath,
 
 #endif
 
+#if defined(LWS_ROLE_QUIC)
+/*
+ * Does the vhost do quic?  It does if its alpn list, its own or else the
+ * context's, names h3 or lws' own "lws-quic".  Its udp listeners go by this,
+ * and so does the TLS floor of its ctx on wolfSSL
+ * (lws_tls_wolfssl_quic_floor()).
+ */
+int
+lws_vhost_alpn_has_quic(const struct lws_vhost *vh)
+{
+	const char *alpn = vh->tls.alpn ? vh->tls.alpn :
+					  vh->context->tls.alpn_default;
+
+	return alpn && (strstr(alpn, "h3") || strstr(alpn, "lws-quic"));
+}
+#endif
+
 /*
  * Is this alpn one that the other transport carries?  The h1 / h2 role alpns
  * are only serviced on top of tcp, and h3, or a draft of it, only on quic: a
