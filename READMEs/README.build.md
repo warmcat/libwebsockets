@@ -424,6 +424,9 @@ much link to it instead of OpenSSL, giving a much smaller footprint.
 **NOTE**: wolfssl needs to be compiled using the `--enable-libwebsockets` flag for
 this to work.
 
+With `--enable-alpn` as well, lws offers h2 over it, as server and as client;
+without it both are h1 only.
+
 @section wolf1 Compiling libwebsockets with wolfSSL
 
 ```
