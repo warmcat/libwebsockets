@@ -308,6 +308,10 @@ lws_tls_sni_bind(struct lws_vhost *vh, struct lws *wsi);
 
 void
 lws_context_init_alpn(struct lws_vhost *vhost);
+#if defined(USE_WOLFSSL)
+void
+lws_tls_wolfssl_alpn_follow_sni(SSL *ssl, struct lws_vhost *vhost);
+#endif
 #if defined(LWS_WITH_TCP_TLS)
 int LWS_WARN_UNUSED_RESULT
 lws_ssl_capable_read(struct lws *wsi, unsigned char *buf, size_t len);
