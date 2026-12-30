@@ -47,6 +47,21 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 	if (lws_genaes_create_common(ctx, mode, padding))
 		return -1;
 
+#if defined(USE_WOLFSSL) && !defined(WOLFSSL_AESGCM_STREAM)
+	/*
+	 * Built without --enable-aesgcm-stream, wolfSSL's EVP GCM returns
+	 * nothing from Update: it keeps all it is given and writes the lot at
+	 * Final, however much that is.  We return each piece as it is given,
+	 * and have no buffer for Final to fill (it would overrun the scratch
+	 * one in lws_genaes_destroy()), so there is no GCM with this wolfSSL.
+	 */
+	if (mode == LWS_GAESM_GCM) {
+		lwsl_err("%s: GCM needs wolfSSL --enable-aesgcm-stream\n",
+			 __func__);
+		return -1;
+	}
+#endif
+
 	ctx->ctx = EVP_CIPHER_CTX_new();
 	if (!ctx->ctx)
 		return -1;

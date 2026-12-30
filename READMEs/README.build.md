@@ -427,6 +427,9 @@ this to work.
 With `--enable-alpn` as well, lws offers h2 over it, as server and as client;
 without it both are h1 only.
 
+AES-GCM through lws (`lws_genaes`, so also JWE and QUIC) needs
+`--enable-aesgcm-stream`: without it lws refuses to start a GCM operation.
+
 @section wolf1 Compiling libwebsockets with wolfSSL
 
 ```
