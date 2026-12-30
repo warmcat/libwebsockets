@@ -427,6 +427,9 @@ this to work.
 AES-GCM through lws (`lws_genaes`, so also JWE and QUIC) needs
 `--enable-aesgcm-stream`: without it lws refuses to start a GCM operation.
 
+lws can't create certs on wolfSSL: `lws_x509_create_cert()` and
+`lws_x509_create_self_signed()` fail there.
+
 Recent wolfSSL (seen in 5.9.6) checks a peer's cert against a fully-qualified
 name, `localhost` or an address, and nothing else.  A client connection to a
 single-label host name fails there, unless wolfSSL was built with
