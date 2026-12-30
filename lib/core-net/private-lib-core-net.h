@@ -2604,6 +2604,11 @@ lws_wsi_client_stash_item(struct lws *wsi, int stash_idx, int hdr_idx);
 int
 lws_plat_BINDTODEVICE(lws_sockfd_type fd, const char *ifname);
 
+#if defined(LWS_WITH_NETLINK)
+int
+lws_plat_iface_has_ads(const char *ifname, const lws_sockaddr46 *sa46);
+#endif
+
 int
 lws_socks5c_ads_server(struct lws_vhost *vh,
 		       const struct lws_context_creation_info *info);

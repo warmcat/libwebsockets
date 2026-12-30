@@ -544,6 +544,59 @@ unrepresentable:
 	return rc;
 }
 
+#if defined(LWS_WITH_NETLINK)
+/*
+ * Returns nonzero if the interface ifname has the address in sa46 now.  If we
+ * can't list its addresses, we can't say it lost it, so nonzero as well.
+ */
+
+int
+lws_plat_iface_has_ads(const char *ifname, const lws_sockaddr46 *sa46)
+{
+	struct ifaddrs *ifr, *ifc;
+	lws_sockaddr46 ads;
+	size_t len;
+	int has = 0;
+
+	if (getifaddrs(&ifr)) {
+		lwsl_err("%s: unable to getifaddrs: errno %d\n", __func__, errno);
+
+		return 1;
+	}
+
+	for (ifc = ifr; ifc && !has; ifc = ifc->ifa_next) {
+		if (!ifc->ifa_addr || !ifc->ifa_name ||
+		    strcmp(ifc->ifa_name, ifname) ||
+		    ifc->ifa_addr->sa_family != sa46->sa4.sin_family)
+			continue;
+
+		switch (ifc->ifa_addr->sa_family) {
+#if defined(LWS_WITH_IPV4)
+		case AF_INET:
+			len = sizeof(ads.sa4);
+			break;
+#endif
+#if defined(LWS_WITH_IPV6)
+		case AF_INET6:
+			len = sizeof(ads.sa6);
+			break;
+#endif
+		default:
+			continue;
+		}
+
+		/* ifa_addr is only as long as its family's sockaddr */
+		memset(&ads, 0, sizeof(ads));
+		memcpy(&ads, ifc->ifa_addr, len);
+
+		has = !lws_sa46_compare_ads(sa46, &ads);
+	}
+
+	freeifaddrs(ifr);
+
+	return has;
+}
+#endif
 
 const char *
 lws_plat_inet_ntop(int af, const void *src, char *dst, socklen_t cnt)

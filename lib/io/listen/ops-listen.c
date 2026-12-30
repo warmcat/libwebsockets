@@ -1321,48 +1321,55 @@ check_quic:
 
 #if defined(LWS_WITH_NETLINK)
 /*
- * returns nonzero if the listen socket of wsi is no longer bound to the
- * address its vhost's iface would give it now: the iface lost that address,
- * or it has another one now that lws_socket_bind() would choose instead.  An
- * iface with no ipv6 address any more gives its ipv4 one mapped to ipv6,
- * which an ipv6 listen socket is never bound to: it goes, and waits for one.
+ * returns nonzero if the listen socket of wsi has to move: its vhost's iface
+ * lost the address it is bound to.
+ *
+ * While the iface has that address, the socket stays on it, also when a new
+ * bind would choose another of the iface's addresses now: an address added to
+ * an iface doesn't take a server away from the one it is reached at.
+ *
+ * Except from a link-local ipv6 address, the first one an iface has after its
+ * link came up, and all a vhost that waited for it could bind then: when a
+ * wider one follows, a new bind chooses that, and so do we.
+ *
+ * The af is the bound one, so a QUIC udp listener is checked like a tcp one.
  */
 
 static int
 lws_listen_wsi_iface_moved(struct lws *wsi)
 {
 	struct lws_vhost *vh = wsi->a.vhost;
-	lws_sockaddr46 bound, now;
-	socklen_t len = sizeof(bound);
-	size_t alen = sizeof(now.sa4);
-	int ipv6 = 0;
+	socklen_t len = sizeof(lws_sockaddr46);
+	lws_sockaddr46 bound;
+#if defined(LWS_WITH_IPV6)
+	lws_sockaddr46 now;
+#endif
 
 	memset(&bound, 0, sizeof(bound));
 	if (getsockname(wsi->io->desc.sockfd, (struct sockaddr *)&bound, &len))
 		/* we can't tell, leave it as it is */
 		return 0;
 
-	/*
-	 * What lws_socket_bind() would bind a socket of this af to now.  The
-	 * af is the bound one, so a QUIC udp listener is checked like a tcp
-	 * one
-	 */
-
-	memset(&now, 0, sizeof(now));
-	now.sa4.sin_family = AF_INET;
-#if defined(LWS_WITH_IPV6)
-	if (bound.sa4.sin_family == AF_INET6) {
-		ipv6 = LWS_IPV6_ENABLED(vh);
-		now.sa6.sin6_family = AF_INET6;
-		alen = sizeof(now.sa6);
-	}
-#endif
-
-	if (lws_interface_to_sa(ipv6, vh->iface, (struct sockaddr_in *)&now,
-				alen) != LWS_ITOSA_USABLE)
+	if (!lws_plat_iface_has_ads(vh->iface, &bound))
 		return 1;
 
-	return lws_sa46_compare_ads(&bound, &now);
+#if defined(LWS_WITH_IPV6)
+	if (bound.sa4.sin_family != AF_INET6 ||
+	    !IN6_IS_ADDR_LINKLOCAL(&bound.sa6.sin6_addr))
+		return 0;
+
+	/* what lws_socket_bind() would bind an ipv6 listen socket to now */
+
+	memset(&now, 0, sizeof(now));
+	now.sa6.sin6_family = AF_INET6;
+
+	return lws_interface_to_sa(1, vh->iface, (struct sockaddr_in *)&now,
+				   sizeof(now.sa6)) == LWS_ITOSA_USABLE &&
+	       !lws_sa46_is_ipv4_mapped(&now) &&
+	       !IN6_IS_ADDR_LINKLOCAL(&now.sa6.sin6_addr);
+#else
+	return 0;
+#endif
 }
 
 /*
@@ -1371,7 +1378,7 @@ lws_listen_wsi_iface_moved(struct lws *wsi)
  * A vhost listening on an iface by name bound its listen sockets to the
  * addresses the iface had then, and they stay bound to them whatever happens
  * to the iface afterwards.  We close the listen sockets whose address the
- * iface lost, or that it would not choose any more, and listen again: the
+ * iface lost, see lws_listen_wsi_iface_moved(), and listen again: the
  * vhost's other listen sockets are kept, and _lws_vhost_init_server() reuses
  * them.  Connections already accepted have their own sockets and are not
  * affected.

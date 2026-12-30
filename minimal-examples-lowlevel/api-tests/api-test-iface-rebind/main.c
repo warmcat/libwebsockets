@@ -16,12 +16,22 @@
  *  - it gets an ipv6 address, having none when the vhost was created: the
  *    vhost listens on it as well
  *
+ *  - that was a link-local one, and it gets a global one too: the vhost
+ *    listens on the global one, as it would had it been created now
+ *
+ *  - it gets another global one: the vhost goes on listening on the first.
+ *    An address added to an iface doesn't take a server away from the one it
+ *    is reached at
+ *
  * Changing the addresses of an interface needs CAP_NET_ADMIN, so the test
  * enters a user and network namespace of its own, where it has it.  There it
  * brings lo up and removes its ::1, creates a vhost on iface "lo" and connects
  * to 127.0.0.1 on its port.  Then it changes the ipv4 address of lo to
  * 10.9.0.1, and gives it up to 3s, servicing lws, to accept a connection there.
- * Last it gives lo fe80::1, and the same time to accept one at [fe80::1%lo].
+ * Then it gives lo fe80::1, and the same time to accept one at [fe80::1%lo],
+ * and 2001:db8::1, and the same at [2001:db8::1].  Last it gives lo
+ * 2001:db8::2 as well, and [2001:db8::1] must accept a connection every 50ms
+ * of the second after.
  *
  * Where it can't have the namespaces, or can't change the addresses of lo
  * there (eg, ipv6 is disabled), there is nothing of lws to test: it exits 77,
@@ -52,6 +62,7 @@
 #define LR_SKIP		77	/* ctest SKIP_RETURN_CODE */
 #define LR_TICK_US	(50 * LWS_US_PER_MS)
 #define LR_TICKS	60	/* 3s, far short of the periodic retry */
+#define LR_KEEP_TICKS	20	/* 1s: a listen socket that moves goes at once */
 
 /* struct in6_ifreq of <linux/ipv6.h>, which clashes with <netinet/in.h> */
 
@@ -61,7 +72,7 @@ struct lr_in6_ifreq {
 	int			ifindex;
 };
 
-/* what wait_listen() waits for, tried on each tick */
+/* what wait_listen() or wait_keeps() looks at, tried on each tick */
 
 static struct {
 	lws_sorted_usec_list_t	sul;
@@ -69,6 +80,7 @@ static struct {
 	const char		*ads;
 	int			ifindex;
 	int			ticks;
+	char			keeps;	/* it must accept on every tick */
 	char			done;
 	char			ok;
 } lr;
@@ -203,10 +215,10 @@ lo_set_ipv4(const char *ads)
 #endif
 
 #if defined(LWS_WITH_IPV6)
-/* give lo fe80::1, its only ipv6 address */
+/* give lo the ipv6 address ads/64 as well as what it has */
 
 static int
-lo_link_local(int ifindex)
+lo_add_ipv6(int ifindex, const char *ads)
 {
 	int fd, e;
 
@@ -214,7 +226,7 @@ lo_link_local(int ifindex)
 	if (fd < 0)
 		return 1;
 
-	e = ipv6_addr(fd, SIOCSIFADDR, ifindex, "fe80::1", 64);
+	e = ipv6_addr(fd, SIOCSIFADDR, ifindex, ads, 64);
 	if (e)
 		lwsl_user("%s: errno %d\n", __func__, errno);
 	close(fd);
@@ -262,33 +274,47 @@ connect_to(const char *ads, int ifindex)
 static void
 sul_tick_cb(lws_sorted_usec_list_t *sul)
 {
+	int e = connect_to(lr.ads, lr.ifindex);
+
 	(void)sul;
 
-	if (!connect_to(lr.ads, lr.ifindex)) {
-		lr.ok = lr.done = 1;
-		return;
-	}
+	if (lr.keeps) {
+		/* done at the first one refused, or when all were accepted */
+		if (e || ++lr.ticks == LR_KEEP_TICKS) {
+			lr.ok = (char)!e;
+			lr.done = 1;
+			return;
+		}
+	} else {
+		if (!e) {
+			lr.ok = lr.done = 1;
+			return;
+		}
 
-	if (++lr.ticks == LR_TICKS) {
-		lr.done = 1;
-		return;
+		if (++lr.ticks == LR_TICKS) {
+			lr.done = 1;
+			return;
+		}
 	}
 
 	lws_sul_schedule(lr.cx, 0, &lr.sul, sul_tick_cb, LR_TICK_US);
 }
 
 /*
- * Service lws until ads accepts a connection on our port, or we give up: lws
- * hears of the address change on its netlink socket meanwhile
+ * Service lws, which hears of the address change on its netlink socket
+ * meanwhile: until ads accepts a connection on our port, or we give up; or,
+ * with keeps, for as long as ads accepts one on every tick, which it must
+ * until we stop
  */
 
 static int
-wait_listen(struct lws_context *cx, const char *ads, int ifindex)
+wait_ticks(struct lws_context *cx, const char *ads, int ifindex, int keeps)
 {
 	lr.cx		= cx;
 	lr.ads		= ads;
 	lr.ifindex	= ifindex;
 	lr.ticks	= 0;
+	lr.keeps	= (char)keeps;
 	lr.done		= 0;
 	lr.ok		= 0;
 
@@ -300,11 +326,26 @@ wait_listen(struct lws_context *cx, const char *ads, int ifindex)
 	lws_sul_cancel(&lr.sul);
 
 	if (!lr.ok)
-		lwsl_err("%s: nothing listening at %s port %d\n", __func__,
+		lwsl_err("%s: %s at %s port %d\n", __func__,
+			 keeps ? "no longer listening" : "nothing listening",
 			 ads, LR_PORT);
 
 	return !lr.ok;
 }
+
+static int
+wait_listen(struct lws_context *cx, const char *ads, int ifindex)
+{
+	return wait_ticks(cx, ads, ifindex, 0);
+}
+
+#if defined(LWS_WITH_IPV6)
+static int
+wait_keeps(struct lws_context *cx, const char *ads, int ifindex)
+{
+	return wait_ticks(cx, ads, ifindex, 1);
+}
+#endif
 
 int
 main(int argc, const char **argv)
@@ -371,7 +412,7 @@ main(int argc, const char **argv)
 #if defined(LWS_WITH_IPV6)
 	/* its ipv6 listen socket waited for an address: it has one now */
 
-	if (!e && lo_link_local(ifindex)) {
+	if (!e && lo_add_ipv6(ifindex, "fe80::1")) {
 		lwsl_user("Can't give lo a link-local address, skipping\n");
 		lws_context_destroy(cx);
 		return LR_SKIP;
@@ -379,6 +420,28 @@ main(int argc, const char **argv)
 
 	if (!e)
 		e = wait_listen(cx, "fe80::1", ifindex);
+
+	/* a global address as well: that is where it listens now */
+
+	if (!e && lo_add_ipv6(ifindex, "2001:db8::1")) {
+		lwsl_user("Can't give lo a global address, skipping\n");
+		lws_context_destroy(cx);
+		return LR_SKIP;
+	}
+
+	if (!e)
+		e = wait_listen(cx, "2001:db8::1", 0);
+
+	/* another global address: it stays on the one it has */
+
+	if (!e && lo_add_ipv6(ifindex, "2001:db8::2")) {
+		lwsl_user("Can't give lo a second global address, skipping\n");
+		lws_context_destroy(cx);
+		return LR_SKIP;
+	}
+
+	if (!e)
+		e = wait_keeps(cx, "2001:db8::1", 0);
 #endif
 
 destroy:

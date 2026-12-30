@@ -458,9 +458,12 @@ struct lws_context_creation_info {
 	const char *iface;
 	/**< VHOST: NULL to bind the listen socket to all interfaces, or the
 	 * interface name, eg, "eth2"
-	 * With a name, the listen sockets are bound to the addresses the
-	 * interface has.  With LWS_WITH_NETLINK, they follow when those
-	 * addresses change, eg, a new DHCP lease.
+	 * With a name, the vhost listens on one address of the interface
+	 * for each of ipv4 and ipv6.  With LWS_WITH_NETLINK, when the
+	 * interface loses that address, eg, for a new DHCP lease, the vhost
+	 * listens on one it has then; while it keeps it, other addresses it
+	 * is given don't move the vhost, except from a link-local ipv6
+	 * address to a wider one.
 	 * If options specifies LWS_SERVER_OPTION_UNIX_SOCK, this member is
 	 * the pathname of a UNIX domain socket. you can use the UNIX domain
 	 * sockets in abstract namespace, by prepending an at symbol to the

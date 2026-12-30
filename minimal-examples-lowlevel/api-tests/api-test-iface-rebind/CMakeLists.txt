@@ -9,9 +9,10 @@ set(SAMP lws-api-test-iface-rebind)
 set(SRCS main.c)
 
 #
-# A vhost on an iface listens again when netlink tells it the iface's addresses
-# changed.  It changes them in a user and network namespace of its own, so
-# Linux only.  It exits 77, skipped, where it can't change them.
+# A vhost on an iface listens again when netlink tells it the iface lost the
+# address it listens on, and stays where it is when the iface only gets
+# another one.  It changes the addresses in a user and network namespace of
+# its own, so Linux only.  It exits 77, skipped, where it can't change them.
 #
 set(requirements 1)
 require_lws_config(LWS_ROLE_H1 1 requirements)
