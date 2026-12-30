@@ -373,6 +373,29 @@ lws_tls_client_ctx_os_trust(struct lws_vhost *vh)
 	lws_context_unlock(vh->context); /* } cx -------------- */
 }
 
+#if defined(USE_WOLFSSL) && !defined(USE_OLD_CYASSL)
+/*
+ * Arm wolfSSL's check of the peer cert against the name or address we asked
+ * for: nothing else compares the cert to it.  Returns nonzero if it won't.
+ *
+ * Newer wolfSSL (seen in 5.9.6) has wolfSSL_check_ip_address() for an
+ * address, and its wolfSSL_check_domain_name() then only takes a
+ * fully-qualified name or "localhost".  Older wolfSSL has the name api alone,
+ * and it takes an address too.
+ */
+
+static int
+lws_tls_wolfssl_check_name(SSL *ssl, const char *hostname)
+{
+#if defined(LWS_HAVE_wolfSSL_check_ip_address)
+	if (lws_tls_client_host_is_literal(hostname))
+		return wolfSSL_check_ip_address(ssl, hostname) != SSL_SUCCESS;
+#endif
+
+	return wolfSSL_check_domain_name(ssl, hostname) != SSL_SUCCESS;
+}
+#endif
+
 int
 lws_ssl_client_bio_create(struct lws *wsi)
 {
@@ -535,8 +558,7 @@ lws_ssl_client_bio_create(struct lws *wsi)
 		if (CyaSSL_check_domain_name(wsi->io->tls.ssl, hostname) !=
 								SSL_SUCCESS)
 #else
-		if (wolfSSL_check_domain_name(wsi->io->tls.ssl, hostname) !=
-								SSL_SUCCESS)
+		if (lws_tls_wolfssl_check_name(wsi->io->tls.ssl, hostname))
 #endif
 		{
 			lwsl_err("%s: unable to bind peer cert check to '%s'\n",
