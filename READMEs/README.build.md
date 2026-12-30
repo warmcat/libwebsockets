@@ -430,6 +430,9 @@ without it both are h1 only.
 AES-GCM through lws (`lws_genaes`, so also JWE and QUIC) needs
 `--enable-aesgcm-stream`: without it lws refuses to start a GCM operation.
 
+QUIC and HTTP/3 need more from wolfSSL, and make a vhost that does them
+TLS 1.3 only: see READMEs/README.quic.md.
+
 lws can't create certs on wolfSSL: `lws_x509_create_cert()` and
 `lws_x509_create_self_signed()` fail there.
 

@@ -119,11 +119,15 @@ wolfSSL supports QUIC, but it must be explicitly enabled during configuration.
     ```bash
     cmake .. \
         -DLWS_WITH_WOLFSSL=ON \
-        -DWOLFSSL_INCLUDE_DIRS="/path/to/wolfssl" \
-        -DWOLFSSL_LIBRARIES="/path/to/wolfssl/src/.libs/libwolfssl.a" \
+        -DLWS_WOLFSSL_INCLUDE_DIRS="/path/to/wolfssl" \
+        -DLWS_WOLFSSL_LIBRARIES="/path/to/wolfssl/src/.libs/libwolfssl.a" \
         -DLWS_ROLE_QUIC=ON
     make -j
     ```
+
+`--enable-quic` is not enough by itself.  lws also needs wolfSSL's streaming
+AES-GCM, AES-ECB and cert generation for QUIC, which `--enable-all` brings:
+cmake stops with what is missing if the wolfSSL it is given can't do QUIC.
 
 **A vhost that does QUIC is TLS 1.3 only on wolfSSL, for tcp too.**  wolfSSL
 only makes a QUIC connection from a ctx that can't negotiate less than
