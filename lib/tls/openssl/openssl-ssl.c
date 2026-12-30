@@ -556,14 +556,35 @@ lws_tls_conn_set_wsi(struct lws *wsi)
 			wsi);
 }
 
+/*
+ * A quic client is given its transport parameters when it is bound to the
+ * role: that is before it has an SSL, and it may never get one
+ */
+
+static void
+lws_ssl_close_quic_tp(struct lws *wsi)
+{
+	if (wsi->io->tls.quic_tp_recv) {
+		lws_free((void *)wsi->io->tls.quic_tp_recv);
+		wsi->io->tls.quic_tp_recv = NULL;
+	}
+	if (wsi->io->tls.quic_tp_send) {
+		lws_free((void *)wsi->io->tls.quic_tp_send);
+		wsi->io->tls.quic_tp_send = NULL;
+	}
+}
+
 int
 lws_ssl_close(struct lws *wsi)
 {
 	lws_sockfd_type n;
 	int closed = 0;
 
-	if (!wsi->io->tls.ssl)
+	if (!wsi->io->tls.ssl) {
+		lws_ssl_close_quic_tp(wsi);
+
 		return 0; /* not handled */
+	}
 
 #if defined (LWS_HAVE_SSL_SET_INFO_CALLBACK)
 	/* kill ssl callbacks, because we will remove the fd from the
@@ -610,14 +631,7 @@ lws_ssl_close(struct lws *wsi)
 	SSL_free(wsi->io->tls.ssl);
 	wsi->io->tls.ssl = NULL;
 
-	if (wsi->io->tls.quic_tp_recv) {
-		lws_free((void *)wsi->io->tls.quic_tp_recv);
-		wsi->io->tls.quic_tp_recv = NULL;
-	}
-	if (wsi->io->tls.quic_tp_send) {
-		lws_free((void *)wsi->io->tls.quic_tp_send);
-		wsi->io->tls.quic_tp_send = NULL;
-	}
+	lws_ssl_close_quic_tp(wsi);
 
 	lws_tls_restrict_return(wsi);
 
