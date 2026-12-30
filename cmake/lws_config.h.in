@@ -136,6 +136,9 @@
 #cmakedefine LWS_HAVE_SUSECONDS_T
 #cmakedefine LWS_HAVE_UV_VERSION_H
 #cmakedefine LWS_HAVE_VFORK
+#cmakedefine LWS_HAVE_wolfSSL_CTX_set_tlsext_servername_callback
+#cmakedefine LWS_HAVE_wolfSSL_dup_CA_list
+#cmakedefine LWS_HAVE_wolfSSL_set_SSL_CTX
 #cmakedefine LWS_HAVE_X509_get_key_usage
 #cmakedefine LWS_HAVE_X509_VERIFY_PARAM_set1_host
 #cmakedefine LWS_LIBRARY_VERSION "${LWS_LIBRARY_VERSION}"

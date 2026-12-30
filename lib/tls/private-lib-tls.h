@@ -64,7 +64,17 @@
   #endif
   #include <wolfssl/openssl/ssl.h>
   #include <wolfssl/error-ssl.h>
-  #define OPENSSL_NO_TLSEXT
+  /*
+   * The server picks a vhost by its SNI name only where wolfSSL has SNI,
+   * and the whole api the callback uses, eg, with OPENSSL_ALL.  Without
+   * that, vhosts sharing a listener are told apart by Host: alone.
+   */
+  #if !defined(HAVE_SNI) || \
+      !defined(LWS_HAVE_wolfSSL_CTX_set_tlsext_servername_callback) || \
+      !defined(LWS_HAVE_wolfSSL_set_SSL_CTX) || \
+      !defined(LWS_HAVE_wolfSSL_dup_CA_list)
+   #define OPENSSL_NO_TLSEXT
+  #endif
  #endif /* not USE_OLD_CYASSL */
 #else /* WOLFSSL */
  #if defined(LWS_PLAT_FREERTOS)
