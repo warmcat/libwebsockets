@@ -409,6 +409,106 @@ check_extant_quic(struct lws_dll2 *d, void *user)
 
         return 1;
 }
+
+/*
+ * What the vhosts listening where .vhost does have for each af, ipv4 then
+ * ipv6: the address their tcp listener is bound to, and if there is a quic
+ * listener
+ */
+
+struct lws_quic_survey {
+	struct lws_vhost	*vhost;
+	lws_sockaddr46		tcp[2];
+	uint8_t			quic[2];
+	int			tsi; /* of a quic listener, -1 if none */
+};
+
+static int
+lws_quic_survey_cb(struct lws_dll2 *d, void *user)
+{
+	struct lws *wsi = lws_container_of(d, struct lws, listen_list);
+	struct lws_quic_survey *s = (struct lws_quic_survey *)user;
+#if !defined(LWS_PLAT_OPTEE)
+	socklen_t len = sizeof(lws_sockaddr46);
+	int i;
+#endif
+
+	if (!lws_vhost_compare_listen(wsi->a.vhost, s->vhost))
+		return 0;
+
+	if (!strcmp(wsi->role_ops->name, "quic")) {
+		if (wsi->io->udp) {
+			s->quic[wsi->io->udp->sa46.sa4.sin_family ==
+								AF_INET6] = 1;
+			s->tsi = wsi->tsi;
+		}
+
+		return 0;
+	}
+
+#if !defined(LWS_PLAT_OPTEE)
+	i = wsi->io->af == AF_INET6;
+	if (wsi->role_ops != &role_ops_listen ||
+	    (!i && wsi->io->af != AF_INET) || s->tcp[i].sa4.sin_family)
+		return 0;
+
+	/* with several service threads, each has one, at the same address */
+
+	if (getsockname(wsi->io->desc.sockfd, sa46_sockaddr(&s->tcp[i]), &len))
+		memset(&s->tcp[i], 0, sizeof(s->tcp[i]));
+#endif
+
+	return 0;
+}
+
+/*
+ * The quic listeners of a vhost whose iface is a name: one beside each tcp
+ * listener the vhost has, bound to the same address of the iface.  That is
+ * where a client comes that was told about h3 by what the tcp one served.
+ * The name is no address to give the udp socket: looked up, it is a dns name.
+ *
+ * An af that waits for the iface to have an address has no tcp listener yet,
+ * and gets both when we are called again for it.
+ *
+ * Both go on one service thread, see _lws_vhost_init_server().
+ *
+ * Returns nonzero if one couldn't be made.
+ */
+
+static int
+lws_vhost_quic_listen_iface(struct lws_vhost *vhost, const char *dev)
+{
+	struct lws_quic_survey s;
+	int i, fail = 0;
+
+	memset(&s, 0, sizeof(s));
+	s.vhost = vhost;
+	s.tsi = -1;
+
+	/*
+	 * Its own listeners, since a vhost being created is not on the
+	 * context's list yet, and those of the vhosts it shares them with
+	 */
+	lws_dll2_foreach_safe(&vhost->listen_wsi, &s, lws_quic_survey_cb);
+	lws_vhost_foreach_listen_wsi(vhost->context, &s, lws_quic_survey_cb);
+
+	for (i = 1; i >= 0; i--) {
+		struct lws *q;
+
+		if (!s.tcp[i].sa4.sin_family || s.quic[i])
+			continue;
+
+		q = lws_create_adopt_udp_sa46(vhost, &s.tcp[i], LWS_CAUDP_BIND,
+					      "quic", dev, NULL, s.tsi, NULL,
+					      NULL, "quic_listen");
+		if (q)
+			s.tsi = q->tsi;
+		else
+			fail = 1;
+	}
+
+	return fail;
+}
 #endif
 
 /*
@@ -863,7 +963,7 @@ _lws_vhost_init_server(const struct lws_context_creation_info *info,
 		       struct lws_vhost *vhost)
 {
 	struct vh_sock_args a;
-	int n, m, tries = 0;
+	int n, m, tries = 0, waiting = 0;
 #if defined(LWS_ROLE_QUIC)
 	int single_af = 0;
 #endif
@@ -1030,8 +1130,15 @@ again:
 		vhost->listen_port = 0;
 		goto again;
 	}
-	if (n)
+	if (n < 0 || (n && !vhost->iface))
 		return n;
+
+	/*
+	 * An af waiting for the iface to have an address (1) keeps the vhost
+	 * on the deferred list, to be tried again.  The other one may listen
+	 * already, and has its quic listener too.
+	 */
+	waiting = n;
 
 	goto check_quic;
 
@@ -1047,11 +1154,18 @@ check_quic:
 #if defined(LWS_ROLE_QUIC)
 	{
 		const char *alpn = vhost->tls.alpn ? vhost->tls.alpn : vhost->context->tls.alpn_default;
+		/*
+		 * An iface that is not an address is a name: the udp listeners
+		 * go where its tcp ones are, each af when it has one
+		 */
+		int named = vhost->iface && !single_af;
+
 		if (!vhost->context->lws_stub &&
 		    LWS_SSL_ENABLED(vhost) &&
 		    alpn &&
 		    (strstr(alpn, "h3") || strstr(alpn, "lws-quic")) &&
-		    !lws_vhost_foreach_listen_wsi(vhost->context, &a, check_extant_quic)) {
+		    (named ||
+		     !lws_vhost_foreach_listen_wsi(vhost->context, &a, check_extant_quic))) {
 			/*
 			 * The udp listener binds to the iface's address like
 			 * the tcp one does, and, also like it, only to the
@@ -1077,8 +1191,11 @@ check_quic:
 			    /* as if something has the port in udp */
 			    taken = lws_fi(&vhost->fic, "listen_port_taken_quic"),
 			    qfail = taken;
+
+			if (named && !taken)
+				qfail = lws_vhost_quic_listen_iface(vhost, dev);
 #if defined(LWS_WITH_IPV6)
-			if (!taken && LWS_IPV6_ENABLED(vhost)) {
+			if (!named && !taken && LWS_IPV6_ENABLED(vhost)) {
 				const char *ads6 = vhost->iface ? vhost->iface : "::";
 				struct lws *q = lws_create_adopt_udp_tsi(vhost, ads6,
 						vhost->listen_port, LWS_CAUDP_BIND,
@@ -1092,7 +1209,7 @@ check_quic:
 			}
 #endif
 #if defined(LWS_WITH_IPV4)
-			if (!taken && LWS_IPV4_ENABLED(vhost) &&
+			if (!named && !taken && LWS_IPV4_ENABLED(vhost) &&
 			    (!vhost->iface || !LWS_IPV6_ENABLED(vhost) ||
 			    (vhost->options & LWS_SERVER_OPTION_IPV6_V6ONLY_VALUE))) {
 				const char *ads4 = vhost->iface ? vhost->iface : "0.0.0.0";
@@ -1129,5 +1246,5 @@ check_quic:
 		}
 	}
 #endif
-	return 0;
+	return waiting;
 }

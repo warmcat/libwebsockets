@@ -456,6 +456,8 @@ struct lws_context_creation_info {
 	const char *iface;
 	/**< VHOST: NULL to bind the listen socket to all interfaces, or the
 	 * interface name, eg, "eth2"
+	 * With a name, the quic listeners of an h3 vhost are at the same
+	 * addresses of the interface as its tcp ones.
 	 * If options specifies LWS_SERVER_OPTION_UNIX_SOCK, this member is
 	 * the pathname of a UNIX domain socket. you can use the UNIX domain
 	 * sockets in abstract namespace, by prepending an at symbol to the
