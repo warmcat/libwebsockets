@@ -1001,9 +1001,13 @@ main(int argc, const char **argv)
 	if (!lws_create_vhost(context, &info))
 		goto bail;
 #if defined(LWS_WITH_HTTP_DIGEST_AUTH) && defined(LWS_WITH_TLS)
-	/* trusting the server's cert, and no other */
+	/*
+	 * trusting the server's cert, and no other: loading the OS trust
+	 * store takes most of the context's timeout on some tls libraries
+	 */
 	info.vhost_name = "cli-tls";
 	info.client_ssl_ca_filepath = cert;
+	info.options |= LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS;
 	if (!lws_create_vhost(context, &info))
 		goto bail;
 #endif
