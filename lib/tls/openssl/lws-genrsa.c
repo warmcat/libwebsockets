@@ -220,10 +220,14 @@ bail_mpi:
 
 	/*
 	 * Once the RSA owns a BIGNUM, it is freed with the RSA, so our
-	 * ctx->bn[] copy of it is NULLed to stop bail: freeing it again
+	 * ctx->bn[] copy of it is NULLed to stop bail: freeing it again.
+	 *
+	 * The key has to be given through the api where there is one: wolfSSL
+	 * has the members to assign to, but a key made that way verifies
+	 * nothing, it never learns that it was filled in.
 	 */
 
-#if (defined(LWS_HAVE_RSA_SET0_KEY) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)) && !defined(USE_WOLFSSL)
+#if defined(LWS_HAVE_RSA_SET0_KEY) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
 	if (RSA_set0_key(ctx->rsa, ctx->bn[LWS_GENCRYPTO_RSA_KEYEL_N],
 			 ctx->bn[LWS_GENCRYPTO_RSA_KEYEL_E],
 			 ctx->bn[LWS_GENCRYPTO_RSA_KEYEL_D]) != 1) {
@@ -353,7 +357,7 @@ cleanup_3:
 	if (n != 1)
 		goto cleanup_1;
 
-#if (defined(LWS_HAVE_RSA_SET0_KEY) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)) && !defined(USE_WOLFSSL)
+#if defined(LWS_HAVE_RSA_SET0_KEY) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
 	{
 		const BIGNUM *mpi[5];
 
