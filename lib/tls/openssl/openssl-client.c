@@ -42,7 +42,7 @@
 extern int openssl_websocket_private_data_index,
     openssl_SSL_CTX_private_data_index;
 
-#if !defined(USE_WOLFSSL)
+#if !defined(USE_OLD_CYASSL)
 
 #if 0
 #if defined(LWS_WITH_TLS_JIT_TRUST)
@@ -84,6 +84,72 @@ lws_tls_jit_trust_got_cert_cb(void *got_opaque, const uint8_t *der,
 #endif
 #endif
 
+/*
+ * The problem the tls library found with the peer's chain is forgiven
+ */
+
+static void
+lws_tls_client_verify_forgive(SSL *ssl, X509_STORE_CTX *x509_ctx)
+{
+	X509_STORE_CTX_set_error(x509_ctx, X509_V_OK);
+#if defined(USE_WOLFSSL)
+	/*
+	 * wolfSSL made the problem its verify result before it asked us, and
+	 * leaves it there when we override the problem.  It still records one
+	 * it finds after this.
+	 */
+	SSL_set_verify_result(ssl, X509_V_OK);
+#else
+	(void)ssl;
+#endif
+}
+
+#if defined(USE_WOLFSSL)
+
+#if defined(WC_NO_ERR_TRACE)
+#define LWS_WOLFSSL_ERR(_e)	WC_NO_ERR_TRACE(_e)
+#else
+#define LWS_WOLFSSL_ERR(_e)	(_e)
+#endif
+
+/*
+ * The problem wolfSSL is asking the verify callback about, as OpenSSL would
+ * have put it.
+ *
+ * wolfSSL hands over OpenSSL's X509_V_ERR_ only if it was built with
+ * OPENSSL_COMPATIBLE_DEFAULTS, and its own error otherwise.  Either way, it
+ * finds no issuer for a self-signed cert it doesn't trust, where OpenSSL says
+ * it is self-signed: LCCSCF_ALLOW_SELFSIGNED must forgive that, and not every
+ * cert from an issuer we don't know.
+ */
+
+static int
+lws_tls_wolfssl_verify_error(X509_STORE_CTX *x509_ctx)
+{
+	int err = X509_STORE_CTX_get_error(x509_ctx);
+	X509 *x;
+
+	if (err == LWS_WOLFSSL_ERR(ASN_BEFORE_DATE_E))
+		return X509_V_ERR_CERT_NOT_YET_VALID;
+	if (err == LWS_WOLFSSL_ERR(ASN_AFTER_DATE_E))
+		return X509_V_ERR_CERT_HAS_EXPIRED;
+	if (err == LWS_WOLFSSL_ERR(ASN_SELF_SIGNED_E))
+		return X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
+	if (err == LWS_WOLFSSL_ERR(ASN_NO_SIGNER_E))
+		err = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+
+	if (err != X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY)
+		return err;
+
+	x = X509_STORE_CTX_get_current_cert(x509_ctx);
+	if (x && !X509_NAME_cmp(X509_get_subject_name(x),
+				X509_get_issuer_name(x)))
+		return X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
+
+	return err;
+}
+#endif
+
 static int
 OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
 {
@@ -94,7 +160,11 @@ OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
 
 	/* keep old behaviour accepting self-signed server certs */
 	if (!preverify_ok) {
+#if defined(USE_WOLFSSL)
+		err = lws_tls_wolfssl_verify_error(x509_ctx);
+#else
 		err = X509_STORE_CTX_get_error(x509_ctx);
+#endif
 
 		if (err != X509_V_OK) {
 			ssl = X509_STORE_CTX_get_ex_data(x509_ctx,
@@ -113,13 +183,13 @@ OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
 			     wsi->use_ssl & LCCSCF_ALLOW_SELFSIGNED) {
 				lwsl_notice("accepting self-signed "
 					    "certificate (verify_callback)\n");
-				X509_STORE_CTX_set_error(x509_ctx, X509_V_OK);
+				lws_tls_client_verify_forgive(ssl, x509_ctx);
 				return 1;	// ok
 		} else if ((err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
 			    err == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE) &&
 			    wsi->use_ssl & LCCSCF_ALLOW_INSECURE) {
 				lwsl_notice("accepting non-trusted certificate\n");
-				X509_STORE_CTX_set_error(x509_ctx, X509_V_OK);
+				lws_tls_client_verify_forgive(ssl, x509_ctx);
 				return 1;  /* ok */
 			} else if ((err == X509_V_ERR_CERT_NOT_YET_VALID ||
 				    err == X509_V_ERR_CERT_HAS_EXPIRED) &&
@@ -132,7 +202,7 @@ OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
 					lwsl_notice("accepting expired "
 						    "certificate (verify_"
 						    "callback)\n");
-				X509_STORE_CTX_set_error(x509_ctx, X509_V_OK);
+				lws_tls_client_verify_forgive(ssl, x509_ctx);
 				return 1;	// ok
 			}
 		}
@@ -253,6 +323,9 @@ OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
 	if (n)
 		/* the user code refused it */
 		wsi->io->tls.peer_cert_refused = 1;
+	else if (!preverify_ok)
+		/* the user code cleared the problem there was */
+		lws_tls_client_verify_forgive(ssl, x509_ctx);
 
 	/*
 	 * convert callback return code from 0 = OK to verify callback
@@ -407,12 +480,17 @@ lws_ssl_client_bio_create(struct lws *wsi)
 	}
 #endif
 
-#if !defined(USE_WOLFSSL)
 #ifndef USE_OLD_CYASSL
-	/* OpenSSL_client_verify_callback will be called @ SSL_connect() */
+	/*
+	 * OpenSSL_client_verify_callback will be called @ SSL_connect().
+	 *
+	 * We always say we verify the peer: what the tls library does when it
+	 * isn't told is not ours to count on, eg, a wolfSSL built with
+	 * OPENSSL_COMPATIBLE_DEFAULTS (--enable-all, among others) starts
+	 * every ctx at verifying nothing.
+	 */
 	SSL_set_verify(wsi->io->tls.ssl, SSL_VERIFY_PEER,
 		       OpenSSL_client_verify_callback);
-#endif
 #endif
 
 #if !defined(USE_WOLFSSL)
@@ -468,19 +546,15 @@ lws_ssl_client_bio_create(struct lws *wsi)
 		}
 	}
 
+#ifdef USE_OLD_CYASSL
 	/*
-	 * wolfSSL/CyaSSL does certificate verification differently
-	 * from OpenSSL.
+	 * CyaSSL does certificate verification differently from OpenSSL.
 	 * If we should ignore the certificate, we need to set
 	 * this before SSL_new and SSL_connect is called.
 	 * Otherwise the connect will simply fail with error code -155
 	 */
-#ifdef USE_OLD_CYASSL
 	if (wsi->use_ssl & LCCSCF_ALLOW_SELFSIGNED)
 		CyaSSL_set_verify(wsi->io->tls.ssl, SSL_VERIFY_NONE, NULL);
-#else
-	if (wsi->use_ssl & LCCSCF_ALLOW_SELFSIGNED)
-		wolfSSL_set_verify(wsi->io->tls.ssl, SSL_VERIFY_NONE, NULL);
 #endif
 #endif /* USE_WOLFSSL */
 
@@ -767,9 +841,10 @@ lws_tls_client_confirm_peer_cert(struct lws *wsi, char *ebuf, size_t ebuf_len)
 	 * ones it does carry do not have stable values across versions, so we
 	 * cannot say which relaxation would cover a particular failure here.
 	 * What we can do is fail closed on anything that is not X509_V_OK, and
-	 * honour the blanket relaxation.  LCCSCF_ALLOW_SELFSIGNED is already
-	 * handled on this backend by the wolfSSL_set_verify(SSL_VERIFY_NONE)
-	 * in lws_ssl_client_bio_create(), which leaves the result X509_V_OK.
+	 * honour the blanket relaxation.  LCCSCF_ALLOW_SELFSIGNED and
+	 * LCCSCF_ALLOW_EXPIRED were applied during the handshake by
+	 * OpenSSL_client_verify_callback(), which leaves the result X509_V_OK
+	 * for what it forgave.
 	 */
 
 	long n = SSL_get_verify_result(wsi->io->tls.ssl);
