@@ -258,19 +258,40 @@ platforms" of one backend's dimension is usually a version split.
    wolfssl) and openHiTLS behave differently from GnuTLS in fd ownership
    at TLS close; never assume the fd a TLS object was created with is
    still the wsi's socket.
- - **wolfSSL is left out by name and by version**: the api probes in
-   `lib/tls/CMakeLists.txt` look for `wolfSSL_SSL_x`, but wolfSSL names
-   most of its compatibility functions `wolfSSL_x`, so an undefined
-   `LWS_HAVE_SSL_*` there doesn't mean wolfSSL lacks the function (with
-   5.8.2, eg, `SSL_CTX_set1_param` and `SSL_set_info_callback` exist and
-   aren't found; the ALPN ones are probed under wolfSSL's names).  And
-   with `OPENSSL_ALL` it claims OpenSSL 1.0.1, so
-   `OPENSSL_VERSION_NUMBER` gates leave it out too.
+ - **wolfSSL's names and version**: where an OpenSSL function starts
+   with `SSL_`, wolfSSL usually has it as `wolfSSL_x`, not
+   `wolfSSL_SSL_x`.  Probe those with `lws_check_ssl_function()` in
+   `lib/tls/CMakeLists.txt`, which tries both; a plain
+   `CHECK_FUNCTION_EXISTS(${VARIA}SSL_x ...)` misses most of them.  With
+   `OPENSSL_ALL` it claims OpenSSL 1.0.1, so `OPENSSL_VERSION_NUMBER`
+   gates leave it out whatever it has.
+ - **What a wolfSSL build decides for lws** (read from 5.8.2 and seen in
+   the selftests; nothing at configure time checks any of it):
+   - without `--enable-aesgcm-stream` its EVP GCM returns nothing from
+     Update and writes everything at Final, so `lws_genaes` refuses GCM
+     (JWE GCM and QUIC go with it);
+   - QUIC header protection needs AES-ECB through EVP (`HAVE_AES_ECB`);
+   - `wolfSSL_set_quic_method()` refuses a ctx that could negotiate less
+     than TLS 1.3, whatever the connection's own floor: on a ctx shared
+     with tcp no QUIC handshake starts (`lws_tls_quic_init()` logs it),
+     and tests that expect a QUIC connection to be refused pass for the
+     wrong reason;
+   - `wolfSSL_set_SSL_CTX()` moves the certs and little else: anything
+     that must follow the SNI vhost is carried over by hand in
+     `lws_ssl_server_name_cb()`;
+   - a resumed client connection has a peer cert only with
+     `--enable-sessioncerts`, and then 5.8.2 can show the cert of an
+     earlier handshake: tests that judge the cert served now must not
+     resume.
  - **Sai only compiles the wolfSSL build**
    (`LWS_WITH_MINIMAL_EXAMPLES=0`): to run tests on it, build wolfSSL
    locally.  Its cmake build links the lws QUIC selftest with QUIC,
-   ALPN, OPENSSLALL, SNI, CERTGEN, KEYGEN, CERTREQ and CERTEXT on; lws
-   doesn't compile against one with only OPENSSLEXTRA.
+   ALPN, OPENSSLALL, SNI, CERTGEN, KEYGEN, CERTREQ and CERTEXT on; it
+   has no options for streaming GCM or AES-ECB, which go in as
+   `-DWOLFSSL_AESGCM_STREAM -DHAVE_AES_ECB -DWOLFSSL_AES_DIRECT` in
+   `CMAKE_C_FLAGS` and again as defines in the installed
+   `wolfssl/options.h`.  lws doesn't compile against a wolfSSL with only
+   OPENSSLEXTRA.
 
 ## FreeRTOS / ESP32
 
