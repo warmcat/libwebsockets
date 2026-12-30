@@ -27,6 +27,10 @@ created in this order:
 |`e`|`unrelated-ca.crt` by its path, which nobody else has|given `localhost-100y.cert`, which must work: it shares with nobody|served|
 |`f`|the same as `e`||refused: it must not have joined `e`, whose trust is its own now|
 
+Last, `c` connects twice more.  Asking `srv` for a name its cert doesn't have,
+it is refused, although `c` trusts that cert.  Reaching `srv` by the loopback
+address, which the cert has as well as `localhost`, it is served.
+
 The clients verify the server cert for real, with no relaxations.
 
 ## The OS trust store

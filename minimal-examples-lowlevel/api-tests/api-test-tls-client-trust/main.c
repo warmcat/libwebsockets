@@ -27,6 +27,9 @@
  *    it shares with nobody: e reaches srv
  *  - "f", created the same way as e afterwards, must not have joined e,
  *    whose trust is now its own: refused
+ *  - "c" again, asking srv for a name its cert doesn't have: refused, trust
+ *    in a cert is trust in it for the names it has
+ *  - "c" again, reaching srv by an address its cert has: served
  *
  * With --os-trust, only "g" and "h" are made, and run.  They have no CA of
  * their own and the OS trust store on, and are run with SSL_CERT_FILE naming
@@ -76,9 +79,16 @@ static const struct {
 	{ "h", 0, 0, 0, 0, 1, 1 },
 };
 
+/* the case asks srv for a name its cert doesn't have: always refused */
+#define CTT_WRONG_NAME		0x100
+/* the case reaches srv by an address literal, which its cert has */
+#define CTT_BY_ADDRESS		0x200
+#define CTT_VH(_c)		((_c) & 0xff)
+
 /* b's outcome depends on whether the backend shares ctxs, it isn't checked */
 static const int cases_trust[] = { CTT_VH_A, CTT_VH_C, CTT_VH_D, CTT_VH_E,
-				   CTT_VH_F };
+				   CTT_VH_F, CTT_VH_C | CTT_WRONG_NAME,
+				   CTT_VH_C | CTT_BY_ADDRESS };
 static const int cases_os_trust[] = { CTT_VH_G, CTT_VH_H };
 
 static const int *cases = cases_trust;
@@ -87,17 +97,35 @@ static int case_count = (int)LWS_ARRAY_SIZE(cases_trust);
 static struct lws_context *context;
 static struct lws_vhost *vh_cli[CTT_VH_COUNT];
 static lws_sorted_usec_list_t sul_next, sul_watchdog;
-static const char *server_addr = "localhost", *certs = ".";
+static const char *server_addr = "localhost", *certs = ".",
+		  *wrong_name = "not-in-the-cert.invalid",
+#if defined(LWS_WITH_IPV4)
+		  *literal = "127.0.0.1";
+#else
+		  *literal = "::1";
+#endif
 static int port = 7681, cur = -1, failures, result = 1, status;
 static char case_over;
 
 static void next_case(lws_sorted_usec_list_t *sul);
 
+static const char *
+case_name(char *buf, size_t len)
+{
+	lws_snprintf(buf, len, "%s%s%s", vhs[CTT_VH(cases[cur])].name,
+		     cases[cur] & CTT_WRONG_NAME ? ", wrong name" : "",
+		     cases[cur] & CTT_BY_ADDRESS ? ", by address" : "");
+
+	return buf;
+}
+
 static void
 case_finish(const char *why)
 {
-	const char *name = vhs[cases[cur]].name;
-	int want = vhs[cases[cur]].served;
+	int want = vhs[CTT_VH(cases[cur])].served &&
+		   !(cases[cur] & CTT_WRONG_NAME);
+	char nb[32];
+	const char *name = case_name(nb, sizeof(nb));
 
 	if (case_over)
 		return;
@@ -129,7 +157,7 @@ static int
 callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 	     void *user, void *in, size_t len)
 {
-	char buf[LWS_PRE + 256], *px = buf + LWS_PRE;
+	char buf[LWS_PRE + 256], *px = buf + LWS_PRE, nb[32];
 	int lenx = (int)sizeof(buf) - LWS_PRE;
 
 	/* only the current case's connection has anything to say */
@@ -142,7 +170,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 		/* the server cert was accepted */
 		status = (int)lws_http_client_http_response(wsi);
 		lwsl_user("%s: vh %s: status %d\n", __func__,
-			  vhs[cases[cur]].name, status);
+			  case_name(nb, sizeof(nb)), status);
 		break;
 
 	case LWS_CALLBACK_RECEIVE_CLIENT_HTTP:
@@ -160,7 +188,7 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
 		lwsl_user("%s: vh %s: connection error: %s\n", __func__,
-			  vhs[cases[cur]].name,
+			  case_name(nb, sizeof(nb)),
 			  in ? (const char *)in : "(null)");
 		case_finish(NULL);
 		break;
@@ -176,6 +204,7 @@ static void
 next_case(lws_sorted_usec_list_t *sul)
 {
 	struct lws_client_connect_info i;
+	char nb[32];
 
 	if (++cur >= case_count) {
 		result = !!failures;
@@ -183,7 +212,7 @@ next_case(lws_sorted_usec_list_t *sul)
 		return;
 	}
 
-	lwsl_user("=== vh %s to srv ===\n", vhs[cases[cur]].name);
+	lwsl_user("=== vh %s to srv ===\n", case_name(nb, sizeof(nb)));
 
 	status = 0;
 	case_over = 0;
@@ -192,10 +221,13 @@ next_case(lws_sorted_usec_list_t *sul)
 
 	memset(&i, 0, sizeof(i));
 	i.context		= context;
-	i.vhost			= vh_cli[cases[cur]];
-	i.address		= server_addr;
-	i.host			= server_addr;
-	i.origin		= server_addr;
+	i.vhost			= vh_cli[CTT_VH(cases[cur])];
+	i.address		= cases[cur] & CTT_BY_ADDRESS ? literal :
+								server_addr;
+	/* the name the server cert has to be for */
+	i.host			= cases[cur] & CTT_WRONG_NAME ? wrong_name :
+								i.address;
+	i.origin		= i.host;
 	i.port			= port;
 	i.path			= "/";
 	i.method		= "GET";
