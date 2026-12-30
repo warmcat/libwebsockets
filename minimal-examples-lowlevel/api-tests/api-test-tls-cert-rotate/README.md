@@ -4,7 +4,9 @@ A tls server vhost has its certificate renewed while it is serving, the way a
 renewal does it: the cert and key files the vhost was created with are
 rewritten, and `lws_tls_cert_updated()` is told the paths.  lws is both ends:
 after each step a new client connection must be served, under the certificate
-the step expects.
+the step expects.  The client keeps no tls sessions, so every connection is a
+full handshake that is shown the cert the server serves now, not the one a
+resumed session remembers.
 
 |step|client names|what happens|served under|
 |---|---|---|---|

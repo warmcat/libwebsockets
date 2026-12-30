@@ -706,6 +706,12 @@ main(int argc, const char **argv)
 		goto bail;
 	info.tls_cert_grace_secs	= 0;
 
+	/*
+	 * A resumed session never has the server show its cert: the client
+	 * only has the one from the handshake the session came from.  Each
+	 * step has to be shown what the server serves now, so no resumption.
+	 */
+	info.options			|= LWS_SERVER_OPTION_DISABLE_TLS_SESSION_CACHE;
 	info.port			= CONTEXT_PORT_NO_LISTEN;
 	info.vhost_name			= "cli";
 	info.protocols			= protocols_cli;
