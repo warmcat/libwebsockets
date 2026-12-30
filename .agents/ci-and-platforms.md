@@ -298,6 +298,19 @@ platforms" of one backend's dimension is usually a version split.
    wolfssl) and openHiTLS behave differently from GnuTLS in fd ownership
    at TLS close; never assume the fd a TLS object was created with is
    still the wsi's socket.
+ - **wolfSSL is left out by name and by version**: the api probes in
+   `lib/tls/CMakeLists.txt` look for `wolfSSL_SSL_x`, but wolfSSL names
+   most of its compatibility functions `wolfSSL_x`, so an undefined
+   `LWS_HAVE_SSL_*` there doesn't mean wolfSSL lacks the function (with
+   5.8.2, eg, `SSL_CTX_set1_param` and `SSL_set_info_callback` exist and
+   aren't found; the ALPN ones are probed under wolfSSL's names).  And
+   with `OPENSSL_ALL` it claims OpenSSL 1.0.1, so
+   `OPENSSL_VERSION_NUMBER` gates leave it out too.
+ - **Sai only compiles the wolfSSL build**
+   (`LWS_WITH_MINIMAL_EXAMPLES=0`): to run tests on it, build wolfSSL
+   locally.  Its cmake build links the lws QUIC selftest with QUIC,
+   ALPN, OPENSSLALL, SNI, CERTGEN, KEYGEN, CERTREQ and CERTEXT on; lws
+   doesn't compile against one with only OPENSSLEXTRA.
 
 ## FreeRTOS / ESP32
 
