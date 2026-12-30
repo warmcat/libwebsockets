@@ -687,25 +687,38 @@ lws_check_ssl_function(SSL_CTX_set_keylog_callback LWS_HAVE_SSL_CTX_set_keylog_c
 # deprecated in openssl v3
 CHECK_FUNCTION_EXISTS(${VARIA}EC_KEY_new_by_curve_name LWS_HAVE_EC_KEY_new_by_curve_name PARENT_SCOPE)
 
+#
+# wolfSSL's headers are only good after the options it was built with, as lws
+# includes them (windows has those elsewhere): without, a probe that compiles against its openssl/ headers
+# fails whatever it has, on the warning that it has no configuration
+#
+set(_lws_ssl_h "")
+if (LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL AND NOT WIN32)
+	set(_lws_ssl_h "#include <wolfssl/options.h>\n")
+endif()
+
 if (LWS_WITH_SSL AND NOT LWS_WITH_MBEDTLS AND NOT LWS_WITH_SCHANNEL AND NOT LWS_WITH_GNUTLS AND NOT LWS_WITH_BEARSSL AND NOT LWS_WITH_OPENHITLS)
 	# we don't want to confuse what's in or out of the wrapper with
 	# what's in an openssl also installed on the build host
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { STACK_OF(X509) *c = NULL; SSL_CTX *ctx = NULL; return (int)SSL_CTX_get_extra_chain_certs_only(ctx, &c); }\n" LWS_HAVE_SSL_EXTRA_CHAIN_CERTS)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { EVP_MD_CTX *md_ctx = NULL; EVP_MD_CTX_free(md_ctx); return 0; }\n" LWS_HAVE_EVP_MD_CTX_free)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { OPENSSL_STACK *x = NULL; return !x; } \n" LWS_HAVE_OPENSSL_STACK)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return SSL_CTX_set_ecdh_auto(ctx, 1); }\n" LWS_HAVE_SSL_CTX_SET_ECDH_AUTO)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return (int)SSL_CTX_set1_groups_list(ctx, \"prime256v1\"); }\n" LWS_HAVE_SSL_CTX_set1_groups_list)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return (int)SSL_set_tlsext_host_name(ssl, \"hello\"); }\n" LWS_HAVE_SSL_set_tlsext_host_name)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { STACK_OF(X509) *c = NULL; SSL_CTX *ctx = NULL; return (int)SSL_CTX_get_extra_chain_certs_only(ctx, &c); }\n" LWS_HAVE_SSL_EXTRA_CHAIN_CERTS)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { EVP_MD_CTX *md_ctx = NULL; EVP_MD_CTX_free(md_ctx); return 0; }\n" LWS_HAVE_EVP_MD_CTX_free)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { OPENSSL_STACK *x = NULL; return !x; } \n" LWS_HAVE_OPENSSL_STACK)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return SSL_CTX_set_ecdh_auto(ctx, 1); }\n" LWS_HAVE_SSL_CTX_SET_ECDH_AUTO)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL_CTX *ctx = NULL; return (int)SSL_CTX_set1_groups_list(ctx, \"prime256v1\"); }\n" LWS_HAVE_SSL_CTX_set1_groups_list)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return (int)SSL_set_tlsext_host_name(ssl, \"hello\"); }\n" LWS_HAVE_SSL_set_tlsext_host_name)
 # the negotiated key exchange group's name, for lws_tls_conn_info(): OpenSSL
 # 3.2+, or BoringSSL / AWS-LC
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get0_group_name(ssl); }\n" LWS_HAVE_SSL_get0_group_name)
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get_curve_name(SSL_get_curve_id(ssl)); }\n" LWS_HAVE_SSL_get_curve_name)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get0_group_name(ssl); }\n" LWS_HAVE_SSL_get0_group_name)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL *ssl = NULL; return !SSL_get_curve_name(SSL_get_curve_id(ssl)); }\n" LWS_HAVE_SSL_get_curve_name)
 # a macro before OpenSSL 3, so it can't be found by CHECK_FUNCTION_EXISTS
-CHECK_C_SOURCE_COMPILES("#include <openssl/evp.h>\n#include <openssl/rsa.h>\nint main(void) { return EVP_PKEY_CTX_set_rsa_oaep_md(NULL, EVP_sha256()); }\n" LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/evp.h>\n#include <openssl/rsa.h>\nint main(void) { return EVP_PKEY_CTX_set_rsa_oaep_md(NULL, EVP_sha256()); }\n" LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md)
+# a macro before OpenSSL 3 too; wolfSSL before 5.8.2 has no RSA-PSS on an
+# EVP_PKEY_CTX, and lws_genrsa's PSS fails there
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/evp.h>\n#include <openssl/rsa.h>\nint main(void) { return EVP_PKEY_CTX_set_rsa_pss_saltlen(NULL, -1); }\n" LWS_HAVE_EVP_PKEY_CTX_set_rsa_pss_saltlen)
 # OpenSSL 3.5+ ML-KEM, as used by lws_genkem: the forks lack some of it
-CHECK_C_SOURCE_COMPILES("#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(void) { EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, \"ML-KEM-768\", NULL); const char *s = OSSL_PKEY_PARAM_ML_KEM_SEED; (void)s; return EVP_PKEY_encapsulate_init(c, NULL) + EVP_PKEY_decapsulate_init(c, NULL); }\n" LWS_HAVE_OPENSSL_ML_KEM)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(void) { EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, \"ML-KEM-768\", NULL); const char *s = OSSL_PKEY_PARAM_ML_KEM_SEED; (void)s; return EVP_PKEY_encapsulate_init(c, NULL) + EVP_PKEY_decapsulate_init(c, NULL); }\n" LWS_HAVE_OPENSSL_ML_KEM)
 # OpenSSL 3.5+ ML-DSA, as used by lws_genmldsa: the forks lack some of it
-CHECK_C_SOURCE_COMPILES("#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(void) { EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, \"ML-DSA-65\", NULL); const char *s = OSSL_PKEY_PARAM_ML_DSA_SEED; (void)s; return EVP_PKEY_sign_message_init(c, NULL, NULL) + EVP_PKEY_verify_message_init(c, NULL, NULL); }\n" LWS_HAVE_OPENSSL_ML_DSA)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(void) { EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, \"ML-DSA-65\", NULL); const char *s = OSSL_PKEY_PARAM_ML_DSA_SEED; (void)s; return EVP_PKEY_sign_message_init(c, NULL, NULL) + EVP_PKEY_verify_message_init(c, NULL, NULL); }\n" LWS_HAVE_OPENSSL_ML_DSA)
 
 set(LWS_HAVE_SSL_set_tlsext_host_name 1 CACHE BOOL "" FORCE)
 set(LWS_HAVE_SSL_EXTRA_CHAIN_CERTS ${LWS_HAVE_SSL_EXTRA_CHAIN_CERTS} PARENT_SCOPE)
@@ -715,6 +728,7 @@ set(LWS_HAVE_SSL_CTX_set1_groups_list ${LWS_HAVE_SSL_CTX_set1_groups_list} PAREN
 set(LWS_HAVE_SSL_get0_group_name ${LWS_HAVE_SSL_get0_group_name} PARENT_SCOPE)
 set(LWS_HAVE_SSL_get_curve_name ${LWS_HAVE_SSL_get_curve_name} PARENT_SCOPE)
 set(LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md ${LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md} PARENT_SCOPE)
+set(LWS_HAVE_EVP_PKEY_CTX_set_rsa_pss_saltlen ${LWS_HAVE_EVP_PKEY_CTX_set_rsa_pss_saltlen} PARENT_SCOPE)
 set(LWS_HAVE_OPENSSL_ML_KEM ${LWS_HAVE_OPENSSL_ML_KEM} PARENT_SCOPE)
 set(LWS_HAVE_OPENSSL_ML_DSA ${LWS_HAVE_OPENSSL_ML_DSA} PARENT_SCOPE)
 CHECK_FUNCTION_EXISTS(${VARIA}ECDSA_SIG_set0 LWS_HAVE_ECDSA_SIG_set0 PARENT_SCOPE)
@@ -725,7 +739,7 @@ CHECK_FUNCTION_EXISTS(${VARIA}EC_POINT_is_on_curve LWS_HAVE_EC_POINT_is_on_curve
 lws_check_ssl_function(SSL_CTX_load_verify_file LWS_HAVE_SSL_CTX_load_verify_file)
 lws_check_ssl_function(SSL_CTX_load_verify_dir LWS_HAVE_SSL_CTX_load_verify_dir)
 
-CHECK_C_SOURCE_COMPILES("#include <openssl/ssl.h>\nint main(void) { SSL_set_quic_method(NULL, NULL); return 0; }\n" LWS_HAVE_SSL_SET_QUIC_METHOD)
+CHECK_C_SOURCE_COMPILES("${_lws_ssl_h}#include <openssl/ssl.h>\nint main(void) { SSL_set_quic_method(NULL, NULL); return 0; }\n" LWS_HAVE_SSL_SET_QUIC_METHOD)
 if (LWS_ROLE_QUIC AND NOT LWS_HAVE_SSL_SET_QUIC_METHOD AND NOT LWS_WITH_BORINGSSL AND NOT LWS_WITH_AWSLC AND NOT LWS_WITH_GNUTLS AND NOT LWS_WITH_WOLFSSL)
 	message(FATAL_ERROR "LWS_ROLE_QUIC (HTTP/3) requires BoringSSL, GnuTLS, WolfSSL, or the quictls fork of OpenSSL. Standard upstream OpenSSL is not supported because it lacks SSL_set_quic_method.")
 endif()
