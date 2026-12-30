@@ -177,6 +177,18 @@ lws_tls_quic_session(struct lws *wsi, lws_tls_quic_secret_cb cb)
 #if defined(LWS_WITH_CLIENT)
 	if (lwsi_role_client(wsi)) {
 		const char *cce = NULL;
+		lws_usec_t left = 0;
+
+		/*
+		 * Making the session can block for a long time: the first one
+		 * on a client ctx loads the OS trust store, which takes a
+		 * second or more on some tls libraries.  The grace h3 has
+		 * before the connection falls back to tcp is for the peer to
+		 * answer in, and nothing was sent yet: it keeps what it had
+		 * left when we started.
+		 */
+		if (lws_dll2_owner(&wsi->io->sul_h3_grace.list))
+			left = wsi->io->sul_h3_grace.us - lws_now_usecs();
 
 		/* creates the session only if there is none yet */
 		if (lws_client_create_tls(wsi, &cce, 0) == CCTLS_RETURN_ERROR) {
@@ -184,6 +196,11 @@ lws_tls_quic_session(struct lws *wsi, lws_tls_quic_secret_cb cb)
 				     cce ? cce : "unknown");
 			return -1;
 		}
+
+		if (left > 0 && lws_dll2_owner(&wsi->io->sul_h3_grace.list))
+			lws_sul_schedule(wsi->a.context, wsi->tsi,
+					 &wsi->io->sul_h3_grace,
+					 lws_client_h3_grace_cb, left);
 	} else
 #endif
 	{
