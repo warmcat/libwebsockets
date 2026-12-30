@@ -641,6 +641,27 @@ lws_genrsa_private_decrypt(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 }
 
 /*
+ * Selects the PSS salt length both lws_genrsa_hash_sign() and
+ * lws_genrsa_hash_sig_verify() use, -1 (= the digest's length).  A backend
+ * that can't select it on an EVP_PKEY_CTX, wolfSSL before 5.8.2, has no PSS
+ * there at all: the operation fails.
+ *
+ * Returns 1 if selected, else 0.
+ */
+static int
+rsa_evp_pss_saltlen(EVP_PKEY_CTX *pctx)
+{
+#if defined(LWS_HAVE_EVP_PKEY_CTX_set_rsa_pss_saltlen)
+	return EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -1) > 0;
+#else
+	(void)pctx;
+	lwsl_err("%s: this tls library has no RSA-PSS\n", __func__);
+
+	return 0;
+#endif
+}
+
+/*
  * Verify a signature over the digest `in` with a per-call EVP_PKEY_CTX, since
  * the padding mode, digest and PSS salt length can only be selected after the
  * verify operation has been initialized on it.
@@ -679,7 +700,7 @@ rsa_evp_hash_sig_verify(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 	     EVP_PKEY_CTX_set_rsa_padding(pctx, mode_map_sig[ctx->mode]) > 0 &&
 	     EVP_PKEY_CTX_set_signature_md(pctx, md) > 0 &&
 	     (ctx->mode != LGRSAM_PKCS1_OAEP_PSS ||
-	      EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -1) > 0) &&
+	      rsa_evp_pss_saltlen(pctx)) &&
 	     EVP_PKEY_verify(pctx, sig, sig_len, in,
 			     lws_genhash_size(hash_type)) == 1;
 
@@ -796,7 +817,7 @@ lws_genrsa_hash_sign(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 			    EVP_PKEY_CTX_set_rsa_padding(pctx,
 					    mode_map_sig[ctx->mode]) <= 0 ||
 			    EVP_PKEY_CTX_set_signature_md(pctx, md) <= 0 ||
-			    EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -1) <= 0 ||
+			    !rsa_evp_pss_saltlen(pctx) ||
 			    EVP_PKEY_sign(pctx, sig, &slen, in,
 					  (size_t)h) <= 0) {
 				lwsl_err("%s: PSS sign failed\n", __func__);
