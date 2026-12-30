@@ -424,6 +424,9 @@ much link to it instead of OpenSSL, giving a much smaller footprint.
 **NOTE**: wolfssl needs to be compiled using the `--enable-libwebsockets` flag for
 this to work.
 
+AES-GCM through lws (`lws_genaes`, so also JWE and QUIC) needs
+`--enable-aesgcm-stream`: without it lws refuses to start a GCM operation.
+
 @section wolf1 Compiling libwebsockets with wolfSSL
 
 ```
