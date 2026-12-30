@@ -304,6 +304,12 @@ int main(int argc, const char **argv)
 	info.port			= CONTEXT_PORT_NO_LISTEN;
 	info.vhost_name			= "cli";
 	info.protocols			= protocols_cli;
+	/*
+	 * It trusts nothing from the OS, whose trust store the first
+	 * connection would load: that takes long enough on some tls libraries
+	 * to be mistaken for a late move
+	 */
+	info.options		       |= LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS;
 	vh = lws_create_vhost(context, &info);
 	if (!vh) {
 		lwsl_err("Failed to create the client vhost\n");
