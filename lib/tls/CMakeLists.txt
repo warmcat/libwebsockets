@@ -713,6 +713,15 @@ if (LWS_ROLE_QUIC AND LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL AND NOT WIN32)
 	endif()
 endif()
 
+# What the server's SNI callback uses.  wolfSSL has all of it with OPENSSL_ALL;
+# with less, eg, only OPENSSL_EXTRA, vhosts sharing a listener are told apart
+# by the Host: of an h1 request alone.
+if (LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL)
+	CHECK_FUNCTION_EXISTS(wolfSSL_CTX_set_tlsext_servername_callback LWS_HAVE_wolfSSL_CTX_set_tlsext_servername_callback PARENT_SCOPE)
+	CHECK_FUNCTION_EXISTS(wolfSSL_set_SSL_CTX LWS_HAVE_wolfSSL_set_SSL_CTX PARENT_SCOPE)
+	CHECK_FUNCTION_EXISTS(wolfSSL_dup_CA_list LWS_HAVE_wolfSSL_dup_CA_list PARENT_SCOPE)
+endif()
+
 endif()
 endif()
 
