@@ -683,13 +683,13 @@ lws_tls_quic_api_test(void)
 	SSL_CTX *cctx = NULL, *sctx = NULL;
 	uint8_t c2s[4096], s2c[4096];
 	size_t c2s_len = 0, s2c_len = 0;
-	int iter = 0;
+	int iter = 0, ret = -1;
 	EVP_PKEY *pkey = NULL;
 	X509 *x509 = NULL;
 	BIGNUM *e = NULL;
 	RSA *rsa = NULL;
 
-	const uint8_t *recvd;
+	const uint8_t *recvd, *tp_client = NULL, *tp_server = NULL;
 	size_t recvd_len;
 	uint8_t ctp[] = { 0x01, 0x02, 0x03, 0x04 };
 	uint8_t stp[] = { 0x05, 0x06, 0x07, 0x08 };
@@ -769,6 +769,14 @@ lws_tls_quic_api_test(void)
 	lws_tls_quic_set_transport_parameters(&wsi_client, ctp, sizeof(ctp));
 	lws_tls_quic_set_transport_parameters(&wsi_server, stp, sizeof(stp));
 
+	/*
+	 * Ours to free: no fake wsi is closed to do it, and with the test
+	 * secret cb the handshake reuses quic_tp_send for where its output
+	 * goes, so by the end it doesn't point at these any more
+	 */
+	tp_client = wsi_client.io->tls.quic_tp_send;
+	tp_server = wsi_server.io->tls.quic_tp_send;
+
 	/* Start the handshake by advancing the client with no input */
 	c2s_len = sizeof(c2s);
 	lws_tls_quic_advance_handshake(&wsi_client, 0, NULL, 0, c2s, &c2s_len);
@@ -813,17 +821,12 @@ lws_tls_quic_api_test(void)
 	}
 
 	lwsl_notice("Transport parameters successfully exchanged\n");
-
-	SSL_free(wsi_client.io->tls.ssl);
-	SSL_free(wsi_server.io->tls.ssl);
-	X509_free(x509);
-	EVP_PKEY_free(pkey);
-	BN_free(e);
-	SSL_CTX_free(cctx);
-	SSL_CTX_free(sctx);
-	return 0;
+	ret = 0;
 
 fail:
+	lws_free((void *)tp_client);
+	lws_free((void *)tp_server);
+
 	if (wsi_client.io->tls.ssl) SSL_free(wsi_client.io->tls.ssl);
 	if (wsi_server.io->tls.ssl) SSL_free(wsi_server.io->tls.ssl);
 	if (x509) X509_free(x509);
@@ -831,7 +834,8 @@ fail:
 	if (e) BN_free(e);
 	if (cctx) SSL_CTX_free(cctx);
 	if (sctx) SSL_CTX_free(sctx);
-	return -1;
+
+	return ret;
 }
 
 int
