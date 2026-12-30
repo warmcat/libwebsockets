@@ -29,12 +29,17 @@
  * The server's ALPN api came with OpenSSL 1.0.2.  wolfSSL claims an older
  * OpenSSL, eg, 1.0.1 with OPENSSL_ALL, but has the api in some builds: then
  * the build found it.
+ *
+ * A connection that negotiated h2 is served by the vhost its SNI name picked,
+ * there is no moving it by Host: afterwards as on h1.  So a wolfSSL server
+ * that can't pick the vhost by SNI stays without ALPN.
  */
 #if defined(OPENSSL_VERSION_NUMBER) && \
     (OPENSSL_VERSION_NUMBER >= 0x10002000L || \
      (defined(LWS_HAVE_SSL_CTX_set_alpn_select_cb) && \
       defined(LWS_HAVE_SSL_select_next_proto) && \
-      defined(LWS_HAVE_SSL_get0_alpn_selected)))
+      defined(LWS_HAVE_SSL_get0_alpn_selected))) && \
+    !(defined(USE_WOLFSSL) && defined(OPENSSL_NO_TLSEXT))
 #define LWS_OPENSSL_HAS_ALPN
 #endif
 
