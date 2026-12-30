@@ -943,26 +943,6 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 
 	/* basic openssl init already happened in context init */
 
-	/* choose the most recent spin of the api */
-#if defined(LWS_HAVE_TLS_CLIENT_METHOD)
-	method = (SSL_METHOD *)TLS_client_method();
-#elif defined(LWS_HAVE_TLSV1_2_CLIENT_METHOD)
-	method = (SSL_METHOD *)TLSv1_2_client_method();
-#else
-	method = (SSL_METHOD *)SSLv23_client_method();
-#endif
-
-	if (!method) {
-		const char *es;
-		char buf[256];
-
-		error = ERR_peek_error();
-		es = ERR_error_string(LWS_TLS_ERR_CAST(ERR_get_error()), buf);
-		lwsl_err("problem creating ssl method %lu: %s\n",
-			error, es);
-		return 1;
-	}
-
 	/*
 	 * OpenSSL client contexts are quite expensive, because they bring in
 	 * the system certificate bundle for each one.  So if you have multiple
@@ -1103,7 +1083,31 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 			}
 		} lws_end_foreach_dll_safe(p, tp);
 
-	/* no existing one the same... create new client SSL_CTX */
+	/*
+	 * no existing one the same... create new client SSL_CTX
+	 *
+	 * Choose the most recent spin of the api.  wolfSSL allocates the
+	 * method, and it is the ctx that frees it: so get it only here, where
+	 * nothing lies between it and the SSL_CTX_new() that takes it.
+	 */
+#if defined(LWS_HAVE_TLS_CLIENT_METHOD)
+	method = (SSL_METHOD *)TLS_client_method();
+#elif defined(LWS_HAVE_TLSV1_2_CLIENT_METHOD)
+	method = (SSL_METHOD *)TLSv1_2_client_method();
+#else
+	method = (SSL_METHOD *)SSLv23_client_method();
+#endif
+
+	if (!method) {
+		const char *es;
+		char buf[256];
+
+		error = ERR_peek_error();
+		es = ERR_error_string(LWS_TLS_ERR_CAST(ERR_get_error()), buf);
+		lwsl_err("problem creating ssl method %lu: %s\n",
+			error, es);
+		return 1;
+	}
 
 	errno = 0;
 	ERR_clear_error();
