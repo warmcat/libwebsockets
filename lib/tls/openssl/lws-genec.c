@@ -40,6 +40,26 @@
 
 #if defined(USE_WOLFSSL)
 #include "openssl/ecdh.h"
+#if defined(LWS_HAVE_wc_ed25519_make_public)
+#include <wolfssl/wolfcrypt/ed25519.h>
+#endif
+#if defined(LWS_HAVE_wc_ed448_make_public)
+#include <wolfssl/wolfcrypt/ed448.h>
+#endif
+#endif
+
+/*
+ * How this backend does EdDSA, if it does: the OpenSSL family through EVP
+ * with a raw key, except LibreSSL, and wolfSSL, where what its EVP can do
+ * with one changes with its version, through wolfCrypt's own Ed25519 and
+ * Ed448, which have not.  lws_geneddsa_create() fails where there is neither.
+ */
+#if defined(USE_WOLFSSL)
+#if defined(LWS_HAVE_wc_ed25519_make_public)
+#define LWS_GENEDDSA_WOLFSSL
+#endif
+#elif defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER)
+#define LWS_GENEDDSA_EVP
 #endif
 
 /*
@@ -452,6 +472,11 @@ lws_genec_keypair_destroy(EVP_PKEY_CTX **pctx)
 	*pctx = NULL;
 }
 
+#if defined(LWS_GENEDDSA_WOLFSSL)
+static void
+lws_geneddsa_wolfssl_destroy(struct lws_genec_ctx *ctx);
+#endif
+
 void
 lws_genec_destroy(struct lws_genec_ctx *ctx)
 {
@@ -459,6 +484,9 @@ lws_genec_destroy(struct lws_genec_ctx *ctx)
 		lws_genec_keypair_destroy(&ctx->ctx[0]);
 	if (ctx->ctx[1])
 		lws_genec_keypair_destroy(&ctx->ctx[1]);
+#if defined(LWS_GENEDDSA_WOLFSSL)
+	lws_geneddsa_wolfssl_destroy(ctx);
+#endif
 
 	ctx->has_private = 0;
 	ctx->created_mark = 0;
@@ -1042,6 +1070,7 @@ int
 lws_geneddsa_create(struct lws_genec_ctx *ctx, struct lws_context *context,
 		    const struct lws_ec_curves *curve_table)
 {
+#if defined(LWS_GENEDDSA_EVP) || defined(LWS_GENEDDSA_WOLFSSL)
 	/* the caller must hand us a zeroed ctx; a still-live ctx is a misuse */
 	if (ctx->created_mark == LWS_GENEC_CTX_CREATED_MARK)
 		return -1;
@@ -1053,9 +1082,13 @@ lws_geneddsa_create(struct lws_genec_ctx *ctx, struct lws_context *context,
 	ctx->created_mark = LWS_GENEC_CTX_CREATED_MARK;
 
 	return 0;
+#else
+	/* no EdDSA in this tls library: say so here, like the other backends */
+	return -1;
+#endif
 }
 
-#if defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_WOLFSSL)
+#if defined(LWS_GENEDDSA_EVP) || defined(LWS_GENEDDSA_WOLFSSL)
 /*
  * The producers of e[CRV] disagree about whether the element length counts the
  * NUL (jwk.c does not, lws_gen*_new_keypair() does), so accept both... but
@@ -1075,11 +1108,333 @@ lws_geneddsa_crv_is(const struct lws_gencrypto_keyelem *el, const char *name)
 }
 #endif
 
+#if defined(LWS_GENEDDSA_WOLFSSL)
+
+/*
+ * The key lives in wolfCrypt's own key object, which ctx->wolfssl_eddsa points
+ * to.  Ed448 is there if wolfSSL was built with it.
+ */
+
+struct lws_geneddsa_wolfssl {
+	union {
+		ed25519_key		ed25519;
+#if defined(LWS_HAVE_wc_ed448_make_public)
+		ed448_key		ed448;
+#endif
+	} u;
+	char				is448;
+};
+
+/* the larger of the two curves' sizes */
+#define LWS_GENEDDSA_WOLFSSL_MAX_KEY 57
+
+static void
+lws_geneddsa_wolfssl_destroy(struct lws_genec_ctx *ctx)
+{
+	struct lws_geneddsa_wolfssl *k =
+			(struct lws_geneddsa_wolfssl *)ctx->wolfssl_eddsa;
+
+	if (!k)
+		return;
+
+#if defined(LWS_HAVE_wc_ed448_make_public)
+	if (k->is448)
+		wc_ed448_free(&k->u.ed448);
+	else
+#endif
+		wc_ed25519_free(&k->u.ed25519);
+
+	lws_explicit_bzero(k, sizeof(*k));
+	lws_free(k);
+	ctx->wolfssl_eddsa = NULL;
+}
+
+/*
+ * Returns 0 for Ed25519, 1 for Ed448, or -1 if this wolfSSL doesn't have the
+ * curve
+ */
+static int
+lws_geneddsa_wolfssl_curve(const char *name)
+{
+	if (!strcmp(name, "Ed25519"))
+		return 0;
+#if defined(LWS_HAVE_wc_ed448_make_public)
+	if (!strcmp(name, "Ed448"))
+		return 1;
+#endif
+
+	return -1;
+}
+
+/*
+ * Makes the ctx's key from the private key d, or if there is none, from the
+ * public key x.  The public key that belongs to d is computed from it, as the
+ * EVP backends do, and is written to pub if that is given
+ * (LWS_GENEDDSA_WOLFSSL_MAX_KEY bytes of room).
+ *
+ * Any key the ctx already had is replaced, if the new one is good.
+ */
+static int
+lws_geneddsa_wolfssl_import(struct lws_genec_ctx *ctx, int is448,
+			    const uint8_t *d, size_t d_len,
+			    const uint8_t *x, size_t x_len, uint8_t *pub)
+{
+	uint8_t p[LWS_GENEDDSA_WOLFSSL_MAX_KEY];
+	struct lws_geneddsa_wolfssl *k;
+	int n = -1;
+
+	k = lws_zalloc(sizeof(*k), __func__);
+	if (!k)
+		return -1;
+
+	k->is448 = (char)is448;
+
+#if defined(LWS_HAVE_wc_ed448_make_public)
+	if (is448) {
+		if (wc_ed448_init(&k->u.ed448)) {
+			lws_free(k);
+			return -1;
+		}
+
+		if (d_len) {
+			if (d_len == ED448_KEY_SIZE &&
+			    !wc_ed448_import_private_only(d, (word32)d_len,
+							  &k->u.ed448) &&
+			    !wc_ed448_make_public(&k->u.ed448, p,
+						  ED448_PUB_KEY_SIZE) &&
+			    !wc_ed448_import_public(p, ED448_PUB_KEY_SIZE,
+						    &k->u.ed448)) {
+				if (pub)
+					memcpy(pub, p, ED448_PUB_KEY_SIZE);
+				n = 0;
+			}
+		} else
+			if (x_len == ED448_PUB_KEY_SIZE &&
+			    !wc_ed448_import_public(x, (word32)x_len,
+						    &k->u.ed448))
+				n = 0;
+
+		if (n)
+			wc_ed448_free(&k->u.ed448);
+	} else
+#endif
+	{
+		if (wc_ed25519_init(&k->u.ed25519)) {
+			lws_free(k);
+			return -1;
+		}
+
+		if (d_len) {
+			if (d_len == ED25519_KEY_SIZE &&
+			    !wc_ed25519_import_private_only(d, (word32)d_len,
+							    &k->u.ed25519) &&
+			    !wc_ed25519_make_public(&k->u.ed25519, p,
+						    ED25519_PUB_KEY_SIZE) &&
+			    !wc_ed25519_import_public(p, ED25519_PUB_KEY_SIZE,
+						      &k->u.ed25519)) {
+				if (pub)
+					memcpy(pub, p, ED25519_PUB_KEY_SIZE);
+				n = 0;
+			}
+		} else
+			if (x_len == ED25519_PUB_KEY_SIZE &&
+			    !wc_ed25519_import_public(x, (word32)x_len,
+						      &k->u.ed25519))
+				n = 0;
+
+		if (n)
+			wc_ed25519_free(&k->u.ed25519);
+	}
+
+	if (n) {
+		lwsl_err("%s: key import failed\n", __func__);
+		lws_explicit_bzero(k, sizeof(*k));
+		lws_free(k);
+
+		return -1;
+	}
+
+	/* last-set-wins: the new key is good, so any old one goes */
+
+	lws_geneddsa_wolfssl_destroy(ctx);
+	ctx->wolfssl_eddsa = k;
+	ctx->has_private = !!d_len;
+
+	return 0;
+}
+
+static int
+lws_geneddsa_wolfssl_set_key(struct lws_genec_ctx *ctx,
+			     const struct lws_gencrypto_keyelem *el)
+{
+	int is448;
+
+	if (ctx->genec_alg != LEGENEC_EDDSA)
+		return -1;
+
+	if (lws_geneddsa_crv_is(&el[LWS_GENCRYPTO_OKP_KEYEL_CRV], "Ed25519"))
+		is448 = lws_geneddsa_wolfssl_curve("Ed25519");
+	else if (lws_geneddsa_crv_is(&el[LWS_GENCRYPTO_OKP_KEYEL_CRV], "Ed448"))
+		is448 = lws_geneddsa_wolfssl_curve("Ed448");
+	else
+		return -1;
+
+	if (is448 < 0)
+		return -1;
+
+	if (!el[LWS_GENCRYPTO_OKP_KEYEL_D].len &&
+	    !el[LWS_GENCRYPTO_OKP_KEYEL_X].len)
+		return -1;
+
+	return lws_geneddsa_wolfssl_import(ctx, is448,
+					   el[LWS_GENCRYPTO_OKP_KEYEL_D].buf,
+					   el[LWS_GENCRYPTO_OKP_KEYEL_D].len,
+					   el[LWS_GENCRYPTO_OKP_KEYEL_X].buf,
+					   el[LWS_GENCRYPTO_OKP_KEYEL_X].len,
+					   NULL);
+}
+
+static int
+lws_geneddsa_wolfssl_new_keypair(struct lws_genec_ctx *ctx,
+				 const char *curve_name,
+				 struct lws_gencrypto_keyelem *el)
+{
+	uint8_t d[LWS_GENEDDSA_WOLFSSL_MAX_KEY], x[LWS_GENEDDSA_WOLFSSL_MAX_KEY];
+	int is448, ret = -1;
+	size_t len;
+
+	if (ctx->genec_alg != LEGENEC_EDDSA || !ctx->context)
+		return -1;
+
+	is448 = lws_geneddsa_wolfssl_curve(curve_name);
+	if (is448 < 0)
+		return -1;
+
+	/* an EdDSA private key is random bytes, the size of the public one */
+
+	len = is448 ? 57 : 32;
+
+	if (lws_get_random(ctx->context, d, len) != len)
+		goto bail;
+
+	if (lws_geneddsa_wolfssl_import(ctx, is448, d, len, NULL, 0, x))
+		goto bail;
+
+	/*
+	 * CRV, X and D for the caller... a failure can't leave him with a
+	 * half-populated el[] he believes is a key
+	 */
+
+	el[LWS_GENCRYPTO_OKP_KEYEL_CRV].len = (uint32_t)strlen(curve_name) + 1;
+	el[LWS_GENCRYPTO_OKP_KEYEL_CRV].buf =
+			lws_malloc(el[LWS_GENCRYPTO_OKP_KEYEL_CRV].len, "okp");
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].len = (uint32_t)len;
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].buf = lws_malloc(len, "okpx");
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].len = (uint32_t)len;
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].buf = lws_malloc(len, "okpd");
+
+	if (!el[LWS_GENCRYPTO_OKP_KEYEL_CRV].buf ||
+	    !el[LWS_GENCRYPTO_OKP_KEYEL_X].buf ||
+	    !el[LWS_GENCRYPTO_OKP_KEYEL_D].buf) {
+		lws_gencrypto_destroy_elements(el,
+					       LWS_GENCRYPTO_OKP_KEYEL_COUNT);
+		lws_geneddsa_wolfssl_destroy(ctx);
+		ctx->has_private = 0;
+		goto bail;
+	}
+
+	memcpy(el[LWS_GENCRYPTO_OKP_KEYEL_CRV].buf, curve_name,
+	       el[LWS_GENCRYPTO_OKP_KEYEL_CRV].len);
+	memcpy(el[LWS_GENCRYPTO_OKP_KEYEL_X].buf, x, len);
+	memcpy(el[LWS_GENCRYPTO_OKP_KEYEL_D].buf, d, len);
+
+	ret = 0;
+
+bail:
+	lws_explicit_bzero(d, sizeof(d));
+
+	return ret;
+}
+
+static int
+lws_geneddsa_wolfssl_verify(struct lws_genec_ctx *ctx, const uint8_t *in,
+			    size_t in_len, const uint8_t *sig, size_t sig_len)
+{
+	struct lws_geneddsa_wolfssl *k =
+			(struct lws_geneddsa_wolfssl *)ctx->wolfssl_eddsa;
+	int n, res = 0;
+
+	if (ctx->genec_alg != LEGENEC_EDDSA || !k || in_len > 0x7fffffff)
+		return -1;
+
+#if defined(LWS_HAVE_wc_ed448_make_public)
+	if (k->is448) {
+		if (sig_len != ED448_SIG_SIZE)
+			return -1;
+
+		n = wc_ed448_verify_msg(sig, (word32)sig_len, in,
+					(word32)in_len, &res, &k->u.ed448,
+					NULL, 0);
+	} else
+#endif
+	{
+		if (sig_len != ED25519_SIG_SIZE)
+			return -1;
+
+		n = wc_ed25519_verify_msg(sig, (word32)sig_len, in,
+					  (word32)in_len, &res, &k->u.ed25519);
+	}
+
+	return n || res != 1 ? -1 : 0;
+}
+
+static int
+lws_geneddsa_wolfssl_sign(struct lws_genec_ctx *ctx, const uint8_t *in,
+			  size_t in_len, uint8_t *sig, size_t sig_len)
+{
+	struct lws_geneddsa_wolfssl *k =
+			(struct lws_geneddsa_wolfssl *)ctx->wolfssl_eddsa;
+	word32 olen;
+	int n;
+
+	if (ctx->genec_alg != LEGENEC_EDDSA || !k || !ctx->has_private ||
+	    in_len > 0x7fffffff)
+		return -1;
+
+#if defined(LWS_HAVE_wc_ed448_make_public)
+	if (k->is448) {
+		if (sig_len < ED448_SIG_SIZE)
+			return -1;
+
+		olen = ED448_SIG_SIZE;
+		n = wc_ed448_sign_msg(in, (word32)in_len, sig, &olen,
+				      &k->u.ed448, NULL, 0);
+	} else
+#endif
+	{
+		if (sig_len < ED25519_SIG_SIZE)
+			return -1;
+
+		olen = ED25519_SIG_SIZE;
+		n = wc_ed25519_sign_msg(in, (word32)in_len, sig, &olen,
+					&k->u.ed25519);
+	}
+
+	if (n) {
+		lwsl_err("%s: signing failed\n", __func__);
+
+		return -1;
+	}
+
+	return (int)olen;
+}
+#endif
+
 int
 lws_geneddsa_set_key(struct lws_genec_ctx *ctx,
 		     const struct lws_gencrypto_keyelem *el)
 {
-#if defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_WOLFSSL)
+#if defined(LWS_GENEDDSA_EVP)
 	EVP_PKEY *pkey = NULL;
 	int nid = NID_undef;
 
@@ -1131,6 +1486,8 @@ lws_geneddsa_set_key(struct lws_genec_ctx *ctx,
 	ctx->has_private = !!el[LWS_GENCRYPTO_OKP_KEYEL_D].len;
 
 	return 0;
+#elif defined(LWS_GENEDDSA_WOLFSSL)
+	return lws_geneddsa_wolfssl_set_key(ctx, el);
 #else
 	return -1;
 #endif
@@ -1140,7 +1497,7 @@ int
 lws_geneddsa_new_keypair(struct lws_genec_ctx *ctx, const char *curve_name,
 			 struct lws_gencrypto_keyelem *el)
 {
-#if defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_WOLFSSL)
+#if defined(LWS_GENEDDSA_EVP)
 	EVP_PKEY *pkey = NULL;
 	EVP_PKEY_CTX *pctx = NULL;
 	int nid = NID_undef;
@@ -1223,6 +1580,8 @@ bail:
 	if (pkey)
 		EVP_PKEY_free(pkey);
 	return -1;
+#elif defined(LWS_GENEDDSA_WOLFSSL)
+	return lws_geneddsa_wolfssl_new_keypair(ctx, curve_name, el);
 #else
 	return -1;
 #endif
@@ -1232,7 +1591,7 @@ int
 lws_geneddsa_hash_sig_verify_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
 				 size_t in_len, const uint8_t *sig, size_t sig_len)
 {
-#if defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_WOLFSSL)
+#if defined(LWS_GENEDDSA_EVP)
 	EVP_MD_CTX *mdctx = NULL;
 	int ret = -1;
 
@@ -1253,6 +1612,8 @@ lws_geneddsa_hash_sig_verify_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
 bail:
 	EVP_MD_CTX_free(mdctx);
 	return ret;
+#elif defined(LWS_GENEDDSA_WOLFSSL)
+	return lws_geneddsa_wolfssl_verify(ctx, in, in_len, sig, sig_len);
 #else
 	return -1;
 #endif
@@ -1262,7 +1623,7 @@ int
 lws_geneddsa_hash_sign_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
 			   size_t in_len, uint8_t *sig, size_t sig_len)
 {
-#if defined(EVP_PKEY_ED25519) && !defined(LIBRESSL_VERSION_NUMBER) && !defined(USE_WOLFSSL)
+#if defined(LWS_GENEDDSA_EVP)
 	EVP_MD_CTX *mdctx = NULL;
 
 	if (ctx->genec_alg != LEGENEC_EDDSA)
@@ -1289,6 +1650,8 @@ lws_geneddsa_hash_sign_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
 bail:
 	EVP_MD_CTX_free(mdctx);
 	return -1;
+#elif defined(LWS_GENEDDSA_WOLFSSL)
+	return lws_geneddsa_wolfssl_sign(ctx, in, in_len, sig, sig_len);
 #else
 	return -1;
 #endif

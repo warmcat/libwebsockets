@@ -64,9 +64,9 @@ combinations are acceptable by querying the parsed JW structs).
 
  - ECDH
  - ECDSA
- - EdDSA (requires building with OpenSSL `LWS_WITH_OPENSSL`)
+ - EdDSA (on the OpenSSL, wolfSSL and openHiTLS backends)
  - P256 / P384 / P521 (sic) curves
- - Ed25519 / Ed448 curves (requires building with OpenSSL `LWS_WITH_OPENSSL`)
+ - Ed25519 / Ed448 curves (on the OpenSSL, wolfSSL and openHiTLS backends)
 
 ## Using the generic layer
 
@@ -148,7 +148,7 @@ The JOSE RFCs define specific short names for different algorithms
 ---|---|---
 |RS256, RS384, RS512|SHA256/384/512|RSA
 |ES256, ES384, ES521|SHA256/384/512|EC
-|EdDSA|None|Ed25519 or Ed448 (Requires OpenSSL)
+|EdDSA|None|Ed25519 or Ed448 (OpenSSL, wolfSSL or openHiTLS)
 
 ### JWE
 

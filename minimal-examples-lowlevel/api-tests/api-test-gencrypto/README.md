@@ -34,6 +34,14 @@ hash it was given and uses SHA-1 on both sides.
 wolfSSL is such a backend: it only does OAEP with SHA-1, so lws refuses any
 other OAEP hash on it, and there the test checks that it does.
 
+## EdDSA known answers
+
+On the backends that have EdDSA, `lws-genec.c` signs the RFC 8032 Ed25519 and
+Ed448 test vectors and must get the RFC's signatures, EdDSA being
+deterministic.  The public key alone must verify them, refuse a changed
+message or signature, and not sign; a generated key must sign what its public
+part verifies.  Ed448 is skipped where the backend only has Ed25519.
+
 ## AES key wrap known answers
 
 On the backends that do RFC 3394 key wrap (`LWS_GAESM_KW`), `lws-genaes.c`

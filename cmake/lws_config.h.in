@@ -140,6 +140,8 @@
 #cmakedefine LWS_HAVE_X509_get_key_usage
 #cmakedefine LWS_HAVE_wolfSSL_check_ip_address
 #cmakedefine LWS_HAVE_wc_AesKeyWrap
+#cmakedefine LWS_HAVE_wc_ed25519_make_public
+#cmakedefine LWS_HAVE_wc_ed448_make_public
 #cmakedefine LWS_HAVE_X509_VERIFY_PARAM_set1_host
 #cmakedefine LWS_LIBRARY_VERSION "${LWS_LIBRARY_VERSION}"
 #define LWS_LOGGING_BITFIELD_CLEAR ${LWS_LOGGING_BITFIELD_CLEAR}
