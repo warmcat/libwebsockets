@@ -33,6 +33,12 @@ hash it was given and uses SHA-1 on both sides.
 wolfSSL is such a backend: it only does OAEP with SHA-1, so lws refuses any
 other OAEP hash on it, and there the test checks that it does.
 
+## AES key wrap known answers
+
+On the backends that do RFC 3394 key wrap (`LWS_GAESM_KW`), `lws-genaes.c`
+wraps and unwraps the RFC's 128- and 256-bit test vectors, and checks that a
+wrapped key with one bit changed does not unwrap.
+
 ## mbedtls cipher list mapping
 
 On the mbedtls backend only, `lws-mbedtls-cipherlist.c` creates vhosts with
