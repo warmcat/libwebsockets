@@ -808,20 +808,17 @@ dloss_cache_write(dloss_t *m, struct lws_context *cx)
 }
 
 /*
- * A still-valid copy of the whole asset payload came from the cache.  Stash
- * it and take the same steps as a fetch that just delivered its whole
- * payload, so layout and render proceed identically with no network at all.
- * Returns nonzero if the payload could not be used.
+ * A still-valid copy of the whole asset payload came from the cache, and
+ * dloss_rx_stash() has it.  Take the same steps as a fetch that just
+ * delivered its whole payload, so layout and render proceed identically with
+ * no network at all.  Returns nonzero if the payload could not be used.
  */
 
 static int
-dloss_cache_feed(dloss_t *m, const uint8_t *data, size_t size)
+dloss_cache_feed(dloss_t *m)
 {
 	struct lws_context *cx = lws_ss_get_context(m->ss);
 	lws_stateful_ret_t r;
-
-	if (dloss_rx_stash(m, data, size))
-		return 1;
 
 	/* nothing more is coming on this asset */
 
@@ -1587,41 +1584,57 @@ dloss_start(const lws_dlo_ss_create_info_t *i, const char *url, uint8_t type,
 	 */
 
 	if (dloss->hl && i->cx->dlo_asset_l1) {
+		int hit = 0, unusable = 0;
 		const void *data;
-		size_t size;
+		size_t size = 0;
 
-		if (!lws_cache_item_get(i->cx->dlo_asset_l1, url, &data, &size)) {
+		/*
+		 * The payload is the cache's.  Another service thread may
+		 * replace or expire it once the cache is not locked, as
+		 * anything may when we return to the event loop: so all that
+		 * happens while it is locked is our taking a copy.
+		 */
 
+		lws_cache_lock(i->cx->dlo_asset_l1); /* ---------- cache { */
+		hit = !lws_cache_item_get(i->cx->dlo_asset_l1, url, &data,
+					  &size);
+		if (hit) {
+			/* it is not written back to where it came from */
 			dloss->no_cache = 1;
 
 			if (type == LWSDLOSS_TYPE_CSS) {
-				/* the payload is only valid until we return
-				 * to the event loop: take a copy */
-
 				dloss->cache_hit = lws_malloc(size, __func__);
-				if (!dloss->cache_hit)
-					goto fail;
-				memcpy(dloss->cache_hit, data, size);
-				dloss->cache_hit_len = size;
+				if (dloss->cache_hit) {
+					memcpy(dloss->cache_hit, data, size);
+					dloss->cache_hit_len = size;
+				} else
+					unusable = 1;
+			} else
+				unusable = dloss_rx_stash(dloss, data, size);
+		}
+		lws_cache_unlock(i->cx->dlo_asset_l1); /* --------- } cache */
 
-				lws_dll2_add_tail(&dloss->active_asset_list,
-						  &i->cx->active_assets);
+		if (unusable) {
+			lwsl_cx_warn(i->cx, "cache payload unusable: %s", url);
+			goto fail;
+		}
 
+		if (hit) {
+			lws_dll2_add_tail(&dloss->active_asset_list,
+					  &i->cx->active_assets);
+
+			if (type == LWSDLOSS_TYPE_CSS) {
 				lws_sul_schedule(i->cx, 0, &dloss->sul,
 						 dloss_css_cache_feed_cb, 1);
 
-				lwsl_cx_notice(i->cx,
-					       "asset cache hit (css): %s "
-					       "(%u bytes)",
-					       url, (unsigned int)size);
+				lwsl_cx_notice(i->cx, "asset cache hit (css): "
+					       "%s (%u bytes)", url,
+					       (unsigned int)size);
 
 				return 0;
 			}
 
-			lws_dll2_add_tail(&dloss->active_asset_list,
-					  &i->cx->active_assets);
-
-			if (dloss_cache_feed(dloss, data, size)) {
+			if (dloss_cache_feed(dloss)) {
 				lwsl_cx_warn(i->cx, "cache payload unusable: %s",
 					     url);
 				lws_dll2_remove(&dloss->active_asset_list);
@@ -1992,20 +2005,71 @@ dloss_flow_restart(lws_flow_t *flow)
 }
 
 /*
- * Re-stash one tracked image's payload from the asset cache and give it a
- * fresh decoder, so its next render decodes from the top
+ * Re-stash one tracked image's payload from the asset cache.  This is called
+ * with the cache locked, since the payload is the cache's: it only copies.
  */
 
 static int
-dloss_renew(dloss_t *ds, const void *data, size_t size)
+dloss_renew_stash(dloss_t *ds, const void *data, size_t size)
 {
 	switch (ds->type) {
 	case LWSDLOSS_TYPE_JPEG:
 		dloss_flow_restart(&ds->u.u.dlo_jpeg->flow);
-		if (lws_buflist_append_segment(&ds->u.u.dlo_jpeg->flow.bl,
-					       data, size) < 0)
-			return 1;
 
+		return lws_buflist_append_segment(&ds->u.u.dlo_jpeg->flow.bl,
+						  data, size) < 0;
+
+	case LWSDLOSS_TYPE_PNG:
+		dloss_flow_restart(&ds->u.u.dlo_png->flow);
+
+		return lws_buflist_append_segment(&ds->u.u.dlo_png->flow.bl,
+						  data, size) < 0;
+
+#if defined(LWS_WITH_GIF)
+	case LWSDLOSS_TYPE_GIF:
+		/* the retained payload was freed at frame end: take it back
+		 * from the cache and retarget to the top */
+
+		ds->u.u.dlo_gif->pos = 0;
+		ds->u.u.dlo_gif->whole_done = 0;
+		lws_display_dlo_gif_rx(ds->u.u.dlo_gif, data, size);
+
+		return 0;
+#endif
+
+	default:
+		return 1;
+	}
+}
+
+/*
+ * Renew one tracked image from the asset cache: its payload re-stashed, and
+ * a fresh decoder, so its next render decodes from the top.  Returns nonzero
+ * if it could not be, eg, it's gone from the cache too.
+ */
+
+static int
+dloss_renew(struct lws_context *cx, dloss_t *ds)
+{
+	const void *data;
+	size_t size = 0;
+	int r;
+
+	/*
+	 * Another service thread may replace or expire the payload once the
+	 * cache is not locked: our copy of it is taken while it is
+	 */
+
+	lws_cache_lock(cx->dlo_asset_l1); /* --------------------- cache { */
+	r = lws_cache_item_get(cx->dlo_asset_l1, ds->url, &data, &size) ||
+	    dloss_renew_stash(ds, data, size);
+	lws_cache_unlock(cx->dlo_asset_l1); /* -------------------- } cache */
+
+	if (r)
+		return 1;
+
+	switch (ds->type) {
+	case LWSDLOSS_TYPE_JPEG:
 		/*
 		 * A fresh decoder starts with no dimensions, which the
 		 * renderers treat as an empty image: parse the header so it
@@ -2023,14 +2087,9 @@ dloss_renew(dloss_t *ds, const void *data, size_t size)
 		lws_flow_feed(&ds->u.u.dlo_jpeg->flow);
 		lws_display_dlo_jpeg_metadata_scan(ds->u.u.dlo_jpeg);
 		ds->u.u.dlo_jpeg->rc.resident = size + (16 * 1024);
-		return 0;
+		break;
 
 	case LWSDLOSS_TYPE_PNG:
-		dloss_flow_restart(&ds->u.u.dlo_png->flow);
-		if (lws_buflist_append_segment(&ds->u.u.dlo_png->flow.bl,
-					       data, size) < 0)
-			return 1;
-
 		lws_upng_free(&ds->u.u.dlo_png->png);
 		ds->u.u.dlo_png->png = lws_upng_new();
 		if (!ds->u.u.dlo_png->png)
@@ -2041,22 +2100,13 @@ dloss_renew(dloss_t *ds, const void *data, size_t size)
 		lws_flow_feed(&ds->u.u.dlo_png->flow);
 		lws_display_dlo_png_metadata_scan(ds->u.u.dlo_png);
 		ds->u.u.dlo_png->rc.resident = size + (32 * 1024);
-		return 0;
-
-#if defined(LWS_WITH_GIF)
-	case LWSDLOSS_TYPE_GIF:
-		/* the retained payload was freed at frame end: take it back
-		 * from the cache and retarget to the top */
-
-		ds->u.u.dlo_gif->pos = 0;
-		ds->u.u.dlo_gif->whole_done = 0;
-		lws_display_dlo_gif_rx(ds->u.u.dlo_gif, data, size);
-		return 0;
-#endif
+		break;
 
 	default:
-		return 1;
+		break;
 	}
+
+	return 0;
 }
 
 #endif /* LWS_WITH_DLO_ASSET_CACHE */
@@ -2078,17 +2128,11 @@ lws_dlo_ss_renew_image(struct lws_context *cx, lws_dlo_t *dlo)
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&cx->active_assets)) {
 		dloss_t *ds = lws_container_of(d, dloss_t, active_asset_list);
-		const void *data;
-		size_t size;
 
 		if (!ds->u.u.dlo_png || &ds->u.u.dlo_png->dlo != dlo)
 			continue;
 
-		if (lws_cache_item_get(cx->dlo_asset_l1, ds->url, &data,
-				       &size))
-			return 1; /* it's gone from the cache too */
-
-		return dloss_renew(ds, data, size);
+		return dloss_renew(cx, ds);
 	} lws_end_foreach_dll(d);
 #else
 	(void)cx;
@@ -2117,19 +2161,15 @@ lws_dlo_ss_renew_images(struct lws_context *cx)
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&cx->active_assets)) {
 		dloss_t *ds = lws_container_of(d, dloss_t, active_asset_list);
-		const void *data;
-		size_t size;
 
 		if (!ds->u.u.dlo_png || !ds->hl)
 			continue;
 
-		if (lws_cache_item_get(cx->dlo_asset_l1, ds->url, &data, &size))
-			/* not in the cache: it will render as far as its
-			 * decode state allows */
-			continue;
-
-		if (dloss_renew(ds, data, size))
-			continue;
+		/*
+		 * One that is not in the cache any more renders as far as
+		 * its decode state allows
+		 */
+		(void)dloss_renew(cx, ds);
 	} lws_end_foreach_dll_safe(d, d1);
 #else
 	(void)cx;
