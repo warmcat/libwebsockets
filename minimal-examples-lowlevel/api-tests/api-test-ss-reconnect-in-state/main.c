@@ -13,6 +13,11 @@
  *    connects again from inside DISCONNECTED, while that connection is still
  *    being closed, and the new connection is the stream's from then on: what
  *    the stream asks to send goes out on it, and the server's echo comes back
+ *
+ *  - the stream is then destroyed while it's connected, which gives it
+ *    DISCONNECTED as well.  Connecting from inside that, or asking to send
+ *    from inside DESTROYING, is refused with LWSSSSRET_DESTROY_ME, and no
+ *    connection is started for a stream that is about to be freed
  */
 
 #include <libwebsockets.h>
@@ -20,6 +25,8 @@
 #include <signal.h>
 
 #define MSG_MAX		16
+/* how long we watch for a connection nobody should be making */
+#define QUIET_US	(300 * LWS_US_PER_MS)
 #define NOT_ASKED	(-100)
 
 static struct lws_context *context;
@@ -27,8 +34,9 @@ static lws_sorted_usec_list_t sul_step, sul_timeout;
 static lws_state_notify_link_t nl;
 static struct lws_ss_handle *ss;
 static const char *server = "127.0.0.1";
-static int port = 7691, srv_conns, connected, disconnected, echoed,
-	   r_first = NOT_ASKED, result = 1;
+static int port = 7691, srv_conns, connected, disconnected, echoed, in_destroy,
+	   r_first = NOT_ASKED, r_disconnected = NOT_ASKED,
+	   r_destroying = NOT_ASKED, result = 1;
 
 /*
  * The ws server: it hangs up on its first connection when that says
@@ -90,18 +98,37 @@ finish(int ok)
 	lws_default_loop_exit(context);
 }
 
-/* the stream is connected and working: it goes, from outside its callbacks */
+/* the stream went a while ago: did anything connect on its behalf since? */
 
 static void
-destroy_cb(lws_sorted_usec_list_t *sul)
+quiet_cb(lws_sorted_usec_list_t *sul)
 {
-	lws_ss_destroy(&ss);
-
 	if (srv_conns != 2)
 		lwsl_err("%s: %d connections reached the server, not 2\n",
 			 __func__, srv_conns);
 
 	finish(srv_conns == 2);
+}
+
+/* the stream is connected and working: it goes, from outside its callbacks */
+
+static void
+destroy_cb(lws_sorted_usec_list_t *sul)
+{
+	in_destroy = 1;
+	lws_ss_destroy(&ss);
+	in_destroy = 0;
+
+	if (r_disconnected != LWSSSSRET_DESTROY_ME ||
+	    r_destroying != LWSSSSRET_DESTROY_ME) {
+		lwsl_err("%s: inside destroy, connect in DISCONNECTED gave %d, "
+			 "request_tx in DESTROYING %d\n", __func__,
+			 r_disconnected, r_destroying);
+		finish(0);
+		return;
+	}
+
+	lws_sul_schedule(context, 0, &sul_step, quiet_cb, QUIET_US);
 }
 
 /*
@@ -158,9 +185,16 @@ rc_state(void *userobj, void *h_src, lws_ss_constate_t state,
 		return lws_ss_request_tx(m->ss);
 
 	case LWSSSCS_DISCONNECTED:
+		disconnected++;
 		/* the pattern under test: connect again from in here */
-		if (!disconnected++)
+		if (in_destroy)
+			r_disconnected = (int)lws_ss_client_connect(m->ss);
+		else
 			r_first = (int)lws_ss_client_connect(m->ss);
+		break;
+
+	case LWSSSCS_DESTROYING:
+		r_destroying = (int)lws_ss_request_tx(m->ss);
 		break;
 
 	default:

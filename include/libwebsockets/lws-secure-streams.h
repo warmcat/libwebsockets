@@ -320,6 +320,11 @@ lws_ss_create(struct lws_context *context, int tsi, const lws_ss_info_t *ssi,
  * \param ppss: pointer to lws_ss_t pointer to be destroyed
  *
  * Destroys the lws_ss_t pointed to by \p *ppss, and sets \p *ppss to NULL.
+ *
+ * The stream's state callback hears LWSSSCS_DISCONNECTED first, if it was
+ * connected, and then LWSSSCS_DESTROYING, from inside this call.  The stream
+ * can't be given anything new to do from there: lws_ss_client_connect() and
+ * lws_ss_request_tx() return LWSSSSRET_DESTROY_ME for it.
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_ss_destroy(struct lws_ss_handle **ppss);
@@ -333,7 +338,8 @@ lws_ss_destroy(struct lws_ss_handle **ppss);
  * write on this stream, the \p *tx callback will occur with an empty buffer for
  * the stream owner to fill in.
  *
- * Returns 0 or LWSSSSRET_DESTROY_ME
+ * Returns 0 or LWSSSSRET_DESTROY_ME, which is also what a stream that is
+ * already being destroyed returns, see lws_ss_destroy().
  */
 LWS_VISIBLE LWS_EXTERN lws_ss_state_return_t LWS_WARN_UNUSED_RESULT
 lws_ss_request_tx(struct lws_ss_handle *pss);
@@ -366,6 +372,10 @@ lws_ss_request_tx_len(struct lws_ss_handle *pss, unsigned long len);
  *
  * LWSSSSRET_OK means the connection is ongoing.
  *
+ * It may be called from inside the stream's state callback, eg, to connect
+ * again from LWSSSCS_DISCONNECTED.  If that DISCONNECTED was because the
+ * stream is being destroyed, see lws_ss_destroy(), nothing is started and
+ * LWSSSSRET_DESTROY_ME is returned.
  */
 LWS_VISIBLE LWS_EXTERN lws_ss_state_return_t LWS_WARN_UNUSED_RESULT
 lws_ss_client_connect(struct lws_ss_handle *h);

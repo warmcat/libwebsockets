@@ -1085,8 +1085,14 @@ _lws_ss_client_connect(lws_ss_handle_t *h, int is_retry, void *conn_if_sspc_onw)
 
 	lws_service_assert_loop_thread(h->context, h->tsi);
 
-	if (h->destroy_pending)
-		/* the user code already gave up on this stream */
+	if (h->destroy_pending || h->destroying)
+		/*
+		 * The user code already gave up on this stream; or it is
+		 * being destroyed, and this is from the state callback
+		 * telling it so, eg, the DISCONNECTED a connected stream
+		 * gets first.  A connection started now would be left
+		 * pointing at the freed stream.
+		 */
 		return LWSSSSRET_DESTROY_ME;
 
 	if (!h->policy) {
@@ -1627,7 +1633,8 @@ lws_ss_adopt_raw(struct lws_ss_handle *h, lws_sock_file_fd_type fd)
     lws_adopt_desc_t desc;
     struct lws *wsi;
 
-    if (!h->policy || !h->policy->protocol)
+    /* a stream being destroyed takes no new connection */
+    if (h->destroying || !h->policy || !h->policy->protocol)
 		return 1;
 
     ssp = ss_pcols[(int)h->policy->protocol];
@@ -2606,8 +2613,13 @@ _lws_ss_request_tx(lws_ss_handle_t *h)
 
 	lws_service_assert_loop_thread(h->context, h->tsi);
 
-	if (h->destroy_pending)
-		/* the user code already gave up on this stream */
+	if (h->destroy_pending || h->destroying)
+		/*
+		 * The user code already gave up on this stream, or it is
+		 * being destroyed: nothing more can be sent on it, and it
+		 * must not start connecting for it, see
+		 * _lws_ss_client_connect()
+		 */
 		return LWSSSSRET_DESTROY_ME;
 
 	if (h->wsi) {
