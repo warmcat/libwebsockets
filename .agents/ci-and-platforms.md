@@ -315,27 +315,39 @@ platforms" of one backend's dimension is usually a version split.
      known answer made by another library shows it: a round trip passes;
    - what the EVP layer lacks is often in wolfCrypt under its own name:
      RFC3394 key wrap is `wc_AesKeyWrap()` (`--enable-aeskeywrap`), there
-     is no `EVP_aes_128_wrap()`;
+     is no `EVP_aes_128_wrap()`; EdDSA is `wc_ed25519_*` / `wc_ed448_*`
+     (its EVP has none before 5.9); OAEP with a chosen hash is
+     `wc_RsaPublicEncrypt_ex()` / `wc_RsaPrivateDecrypt_ex()` on the
+     `RsaKey` at `rsa->internal`.  That key's blinding rng is only there
+     once wolfSSL's own RSA apis needed it (5.9.6; 5.8 sets it at
+     `RSA_new()`): without one a private operation fails with -236;
    - giving a GCM ctx its key and iv puts its tag length back to 16, so
      the tag to check goes in after them; and tags under
      `WOLFSSL_MIN_AUTH_TAG_SZ` (12) can be made but never checked;
    - a point set straight into an `EC_KEY`'s `pub_key` member does not
      reach the wolfCrypt key behind it: a public-only key made that way
      can't become an `EVP_PKEY`.  `EC_KEY_set_public_key()` does it;
+   - before 5.9, with `WC_RNG_SEED_CB` (`--enable-all`) no rng can be
+     seeded until `wolfSSL_Init()`: key generation and `RSA_new()` fail.
+     An lws context always does that init on wolfSSL now; tests that
+     passed only where `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` was set, or
+     on 5.9.6, were showing this.  Sai's wolfSSL is such a build, so check
+     wolfSSL changes on 5.8.0 with its options, not only on a newer one;
    - its own `--enable-libwebsockets` defines `OPENSSL_NO_EC`: lws then
      leaves out the server's ECDH curve setup and the ACME ECDSA CSR, but
      not `lws_genec`, which works on it.
- - **`api-test-gencrypto` was not built on wolfSSL until 2026-12**, and
-   JOSE / COSE / GENCRYPTO are in no Sai wolfSSL build: a "passing"
-   wolfSSL run says nothing about them.  `api-test-jose` and
-   `api-test-cose` still fail there on EdDSA (not implemented for
-   wolfSSL) and RSA-OAEP-256.
+ - **JOSE / COSE / GENCRYPTO on wolfSSL** are only in the Sai config
+   `wolfssl-jose-cose`; `default-wolfssl` says nothing about them.
+   `api-test-gencrypto` was not built on wolfSSL at all until 2026-12.
  - **Reproducing Sai's wolfSSL build**: it is configured as
    `READMEs/README.quic.md` says, and runs the tests.  Where there are
    no autotools, wolfSSL's cmake build with `-DWOLFSSL_USER_SETTINGS=yes
    -DWOLFSSL_QUIC=yes` and a `user_settings.h` holding the defines of
    the autoconf build's `wolfssl/options.h` (less the asm ones of
    another arch) is close; install the same list as `wolfssl/options.h`.
+   5.8.0 also needs `-DWOLFSSL_EXPERIMENTAL=yes -DWOLFSSL_MLKEM=yes` to
+   compile its ML-KEM, and the `user_settings.h` include path in
+   `CMAKE_ASM_FLAGS` as well as `CMAKE_C_FLAGS`.
    A set of defines is a wolfSSL version's: one from a newer wolfSSL
    doesn't build an older one.
 
