@@ -82,6 +82,36 @@ bail:
 }
 #endif
 
+#if defined(USE_WOLFSSL)
+/*
+ * A key imported without its private part has a zero d, and no factors.
+ * wolfSSL does a private key operation with that all the same, and reports
+ * success with a result that means nothing: so those ask this first.
+ *
+ * Returns 0 if the key has a private part.
+ */
+static int
+rsa_wolfssl_no_private(struct lws_genrsa_ctx *ctx, const char *who)
+{
+	const BIGNUM *d = NULL;
+
+	if (ctx->rsa) {
+#if defined(LWS_HAVE_RSA_SET0_KEY)
+		RSA_get0_key(ctx->rsa, NULL, NULL, &d);
+#else
+		d = ctx->rsa->d;
+#endif
+	}
+
+	if (d && !BN_is_zero(d))
+		return 0;
+
+	lwsl_err("%s: the key has no private part\n", who);
+
+	return 1;
+}
+#endif
+
 /*
  * The EVP_PKEY the ctx was created around, to make per-call EVP_PKEY_CTX from
  * (wolfSSL has no EVP_PKEY_CTX_get0_pkey())
@@ -516,8 +546,15 @@ lws_genrsa_private_encrypt(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 	}
 	return (int)out_len;
 #else
-	int n = RSA_private_encrypt(SSL_SIZE_T_CAST(in_len), in, out, ctx->rsa,
-			        mode_map_crypt[ctx->mode]);
+	int n;
+
+#if defined(USE_WOLFSSL)
+	if (rsa_wolfssl_no_private(ctx, __func__))
+		return -1;
+#endif
+
+	n = RSA_private_encrypt(SSL_SIZE_T_CAST(in_len), in, out, ctx->rsa,
+				mode_map_crypt[ctx->mode]);
 	if (n < 0) {
 		lwsl_err("%s: RSA_private_encrypt failed\n", __func__);
 		lws_tls_err_describe_clear();
@@ -585,6 +622,11 @@ lws_genrsa_private_decrypt(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 #if !defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM)
 	if (rsa_legacy_crypt_ok(ctx)) {
 		int n;
+
+#if defined(USE_WOLFSSL)
+		if (rsa_wolfssl_no_private(ctx, __func__))
+			return -1;
+#endif
 
 		/*
 		 * RSA_private_decrypt() bounds `out` by the modulus size, not
@@ -761,6 +803,11 @@ lws_genrsa_hash_sign(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 
 	if (n < 0)
 		return -1;
+
+#if defined(USE_WOLFSSL)
+	if (rsa_wolfssl_no_private(ctx, __func__))
+		return -1;
+#endif
 
 	switch(ctx->mode) {
 	case LGRSAM_PKCS1_1_5:
