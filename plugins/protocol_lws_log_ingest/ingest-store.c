@@ -29,8 +29,6 @@
 
 #include "private.h"
 
-/* sources we keep state on, past this the least recent is forgotten */
-#define LI_SRCS_MAX		1024
 /* how often we expire old lines */
 #define LI_EXPIRE_US		(3600ll * LWS_US_PER_SEC)
 /* how many old lines we delete at a time */
@@ -177,7 +175,8 @@ bail:
 void
 li_store_close(struct vhd *vhd)
 {
-	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1, vhd->srcs.head) {
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&vhd->srcs)) {
 		li_src_t *s = lws_container_of(d, li_src_t, list);
 
 		lws_dll2_remove(&s->list);
@@ -215,6 +214,73 @@ li_store_rename(struct vhd *vhd, int64_t src_id, const char *was,
 	return r;
 }
 
+/* the source of that instance, if we have state on it */
+
+li_src_t *
+li_store_src_find(struct vhd *vhd, const char *inst)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&vhd->srcs)) {
+		li_src_t *src = lws_container_of(d, li_src_t, list);
+
+		if (!strcmp(src->inst, inst))
+			return src;
+	} lws_end_foreach_dll(d);
+
+	return NULL;
+}
+
+/*
+ * Forget the source we heard from least recently, of those no connected
+ * shipper holds.  If each one is held there's nothing to forget, and there
+ * are only as many sources as there are shippers connected.
+ */
+
+static void
+li_store_src_forget(struct vhd *vhd)
+{
+	lws_start_foreach_dll_back(struct lws_dll2 *, d,
+				   lws_dll2_get_tail(&vhd->srcs)) {
+		li_src_t *src = lws_container_of(d, li_src_t, list);
+
+		if (!src->holds) {
+			lws_dll2_remove(&src->list);
+			free(src);
+			return;
+		}
+	} lws_end_foreach_dll_back(d);
+}
+
+/*
+ * A shipper holds its source for as long as it's connected, so the source
+ * isn't forgotten under it.  Unheld, what li_store_src() gave is only good
+ * until the next source is asked for.
+ */
+
+void
+li_store_src_hold(li_src_t *src)
+{
+	src->holds++;
+}
+
+void
+li_store_src_release(struct vhd *vhd, li_src_t *src)
+{
+	if (!src->holds || --src->holds)
+		return;
+
+	lws_dll2_remove(&src->list);
+
+	/* there are more than we keep, since they were all held: it goes */
+	if (lws_dll2_count(&vhd->srcs) >= LI_SRCS_MAX) {
+		free(src);
+		return;
+	}
+
+	/* we heard from it until just now */
+	lws_dll2_add_head(&src->list, &vhd->srcs);
+}
+
 /*
  * The source a shipper is, by its instance: found, or added.  An instance
  * that comes back claiming to be another kind is refused; one going by
@@ -231,24 +297,21 @@ li_store_src(struct vhd *vhd, const char *kind, const char *host,
 	int renamed = 0;
 	li_src_t *src;
 
-	lws_start_foreach_dll(struct lws_dll2 *, d, vhd->srcs.head) {
-		src = lws_container_of(d, li_src_t, list);
+	src = li_store_src_find(vhd, inst);
+	if (src) {
+		if (strcmp(src->kind, kind))
+			return NULL;
+		if (strcmp(src->host, host) &&
+		    li_store_rename(vhd, src->src_id, src->host, host))
+			return NULL;
+		lws_strncpy(src->host, host, sizeof(src->host));
 
-		if (!strcmp(src->inst, inst)) {
-			if (strcmp(src->kind, kind))
-				return NULL;
-			if (strcmp(src->host, host) &&
-			    li_store_rename(vhd, src->src_id, src->host, host))
-				return NULL;
-			lws_strncpy(src->host, host, sizeof(src->host));
+		/* most recently used goes to the head */
+		lws_dll2_remove(&src->list);
+		lws_dll2_add_head(&src->list, &vhd->srcs);
 
-			/* most recently used goes to the head */
-			lws_dll2_remove(&src->list);
-			lws_dll2_add_head(&src->list, &vhd->srcs);
-
-			return src;
-		}
-	} lws_end_foreach_dll(d);
+		return src;
+	}
 
 	if (sqlite3_prepare_v2(vhd->pdb, "INSERT OR IGNORE INTO sources "
 			"(kind, host, inst, first_us, last_us) VALUES "
@@ -286,12 +349,8 @@ li_store_src(struct vhd *vhd, const char *kind, const char *host,
 	    (renamed && li_store_rename(vhd, src_id, oldhost, host)))
 		return NULL;
 
-	if (vhd->srcs.count >= LI_SRCS_MAX) {
-		/* forget the one we heard from least recently */
-		src = lws_container_of(vhd->srcs.tail, li_src_t, list);
-		lws_dll2_remove(&src->list);
-		free(src);
-	}
+	if (lws_dll2_count(&vhd->srcs) >= LI_SRCS_MAX)
+		li_store_src_forget(vhd);
 
 	src = malloc(sizeof(*src));
 	if (!src)

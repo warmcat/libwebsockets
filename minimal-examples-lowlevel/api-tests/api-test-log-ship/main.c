@@ -24,6 +24,10 @@
  *
  *  - a shipper with the wrong secret is disconnected, and never listed
  *
+ *  - the ingestor only keeps state on so many sources: once it has heard from
+ *    that many more, it has forgotten a shipper that connected and went, but
+ *    not ours, which is still connected
+ *
  *  - the shipper connects and sends nothing until a session is started
  *
  *  - a session starting 30s in the past gets a line logged before it started,
@@ -65,6 +69,7 @@
 #define POLL_US		(200 * LWS_US_PER_MS)
 #define RAISED_POLL_US	(10 * LWS_US_PER_MS)
 #define SESSION_SECS	3
+#define PASSER_INST	"00000000000000aa"
 
 /* the level the session raises us to: the most the build has, past notice */
 #if (_LWS_ENABLED_LOGS) & LLL_INFO
@@ -93,6 +98,9 @@ enum {
 	ST_NO_GRANT,		/* GET sources, not the api's grant: 403 */
 	ST_NOT_JSON,		/* POST sessions as text/plain: 415 */
 	ST_BAD_SECRET,		/* a shipper with the wrong secret */
+	ST_PASSER,		/* a shipper with it, until it's taken */
+	ST_PASSED,		/* until the ingestor saw it go */
+	ST_FLOOD,		/* as many more sources as are kept */
 	ST_NOTHING_YET,		/* GET logs: nothing was sent */
 	ST_START,		/* POST sessions, from 30s ago */
 	ST_RAISED,		/* until the shipper has the window */
@@ -118,15 +126,26 @@ enum {
 static struct lws_context *context;
 static struct lws_vhost *vh;
 static lws_sorted_usec_list_t sul_step;
-static struct lws *bad_wsi;
+static struct lws *ship_wsi;
+static struct vhd *ivhd;
+static const char *hello;
 static const char *server = "127.0.0.1";
-static int port = 7700, state, tries, status, fails, bad_closed, done;
+static int port = 7700, state, tries, status, fails, ship_closed, done;
 static char rx[RX_MAX], body[512], session[LI_SESSION_LEN + 1],
 	    session2[LI_SESSION_LEN + 1], path[256], host[65];
 static size_t rx_len;
 static uint64_t session_until, marker_us;
 static struct lws_log_ship *ls;
 static char url[128], always;
+
+/* what a shipper of our own says: one without the secret, and one with it */
+
+static const char hello_bad[] = "{\"schema\":\"lws-log-ship-hello\","
+	"\"secret\":\"guess\",\"kind\":\"intruder\",\"host\":\"x\","
+	"\"inst\":\"0123456789abcdef\"}",
+hello_passer[] = "{\"schema\":\"lws-log-ship-hello\","
+	"\"secret\":\"" SECRET "\",\"kind\":\"passer\",\"host\":\"x\","
+	"\"inst\":\"" PASSER_INST "\"}";
 
 #define RENAMED		"renamed-host"
 #define SHIP_HOST	"api-test-host"
@@ -283,8 +302,17 @@ answered(void)
 		/* only one shipper may be listed, and it's ours */
 		if (status != 200 || strstr(rx, "intruder"))
 			fail("shipper with the wrong secret was listed");
-		else
-			next(ST_NOTHING_YET, 1);
+		else {
+			/* next, we look at what the ingestor keeps */
+			ivhd = (struct vhd *)lws_protocol_vh_priv_get(vh,
+					lws_vhost_name_to_protocol(vh,
+						LWS_LOG_SHIP_WS_PROTOCOL));
+			ship_closed = 0;
+			if (!ivhd)
+				fail("no ingestor");
+			else
+				next(ST_PASSER, 1);
+		}
 		return;
 
 	case ST_NOTHING_YET:
@@ -411,10 +439,14 @@ answered(void)
 	}
 }
 
+/* a shipper of our own, that says the hello it's given */
+
 static void
-bad_shipper(void)
+shipper(const char *says)
 {
 	struct lws_client_connect_info i;
+
+	hello = says;
 
 	memset(&i, 0, sizeof(i));
 	i.context	= context;
@@ -425,16 +457,52 @@ bad_shipper(void)
 	i.host		= server;
 	i.origin	= server;
 	i.protocol	= LWS_LOG_SHIP_WS_PROTOCOL;
-	i.local_protocol_name = "bad-shipper";
-	i.pwsi		= &bad_wsi;
+	i.local_protocol_name = "shipper";
+	i.pwsi		= &ship_wsi;
 
 	if (!lws_client_connect_via_info(&i))
-		fail("bad shipper connect");
+		fail("shipper connect");
+}
+
+/*
+ * The ingestor hears from as many more sources as it keeps state on: it has
+ * to forget one for each, the least recent that no connected shipper is.
+ * It's what it keeps in memory we're after, so they don't stay in the db,
+ * where every answer after would list them.
+ */
+
+static void
+flood(void)
+{
+	uint64_t now = lws_log_ship_utc_us();
+	unsigned int n;
+	char inst[17];
+
+	if (sqlite3_exec(ivhd->pdb, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+		fail("flood");
+		return;
+	}
+	for (n = 0; n < LI_SRCS_MAX; n++) {
+		lws_snprintf(inst, sizeof(inst), "%016x", 0x1000u + n);
+		if (!li_store_src(ivhd, "flood", "x", inst, now))
+			break;
+	}
+	sqlite3_exec(ivhd->pdb, "ROLLBACK", NULL, NULL, NULL);
+
+	if (n != LI_SRCS_MAX)
+		fail("flood");
+	else if (li_store_src_find(ivhd, PASSER_INST))
+		fail("the shipper that went wasn't forgotten");
+	else if (!li_store_src_find(ivhd, lws_log_ship_inst(lws_log_ship_get())))
+		fail("our shipper was forgotten while connected");
+	else
+		next(ST_NOTHING_YET, 1);
 }
 
 static void
 step(lws_sorted_usec_list_t *sul)
 {
+	li_src_t *src;
 	char p[160];
 
 	switch (state) {
@@ -451,12 +519,12 @@ step(lws_sorted_usec_list_t *sul)
 		post("/api/sessions", "text/plain", "{}");
 		break;
 	case ST_BAD_SECRET:
-		if (!bad_wsi && !bad_closed) {
-			bad_shipper();
+		if (!ship_wsi && !ship_closed) {
+			shipper(hello_bad);
 			lws_sul_schedule(context, 0, &sul_step, step, POLL_US);
 			break;
 		}
-		if (!bad_closed) {
+		if (!ship_closed) {
 			if (++tries == POLL_TRIES)
 				fail("shipper with the wrong secret stayed");
 			else
@@ -465,6 +533,40 @@ step(lws_sorted_usec_list_t *sul)
 			break;
 		}
 		get("/api/sources", 1);
+		break;
+	case ST_PASSER:
+		if (!ship_wsi && !ship_closed) {
+			shipper(hello_passer);
+			lws_sul_schedule(context, 0, &sul_step, step, POLL_US);
+			break;
+		}
+		src = li_store_src_find(ivhd, PASSER_INST);
+		if (!ship_closed && src && src->holds) {
+			/* the ingestor took it: now it goes */
+			lws_set_timeout(ship_wsi, PENDING_TIMEOUT_USER_OK,
+					LWS_TO_KILL_ASYNC);
+			next(ST_PASSED, POLL_US);
+			break;
+		}
+		if (ship_closed || ++tries == POLL_TRIES)
+			fail("shipper with the secret wasn't taken");
+		else
+			lws_sul_schedule(context, 0, &sul_step, step, POLL_US);
+		break;
+	case ST_PASSED:
+		/* it's still known, but nobody is connected as it */
+		src = li_store_src_find(ivhd, PASSER_INST);
+		if (src && !src->holds) {
+			next(ST_FLOOD, 1);
+			break;
+		}
+		if (!src || ++tries == POLL_TRIES)
+			fail("the ingestor didn't see the shipper go");
+		else
+			lws_sul_schedule(context, 0, &sul_step, step, POLL_US);
+		break;
+	case ST_FLOOD:
+		flood();
 		break;
 	case ST_NOTHING_YET:
 		get("/api/logs?from=-120&grep=log-ship-marker", 1);
@@ -678,8 +780,10 @@ callback_api_client(struct lws *wsi, enum lws_callback_reasons reason,
 		break;
 
 	case LWS_CALLBACK_RECEIVE_CLIENT_HTTP_READ:
-		if (rx_len + len >= sizeof(rx))
+		if (rx_len + len >= sizeof(rx)) {
+			fail("answer too long");
 			return -1;
+		}
 		memcpy(rx + rx_len, in, len);
 		rx_len += len;
 		rx[rx_len] = '\0';
@@ -701,31 +805,31 @@ callback_api_client(struct lws *wsi, enum lws_callback_reasons reason,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
-/* a shipper that doesn't know the secret */
+/* a shipper of our own, saying its one hello */
 
 static int
-callback_bad_shipper(struct lws *wsi, enum lws_callback_reasons reason,
-		     void *user, void *in, size_t len)
+callback_shipper(struct lws *wsi, enum lws_callback_reasons reason,
+		 void *user, void *in, size_t len)
 {
-	static const char hello[] = "{\"schema\":\"lws-log-ship-hello\","
-		"\"secret\":\"guess\",\"kind\":\"intruder\",\"host\":\"x\","
-		"\"inst\":\"0123456789abcdef\"}";
-	uint8_t buf[LWS_PRE + sizeof(hello)];
+	uint8_t buf[LWS_PRE + sizeof(hello_passer)];
+	size_t n;
 
 	switch (reason) {
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
 		lws_callback_on_writable(wsi);
 		break;
 	case LWS_CALLBACK_CLIENT_WRITEABLE:
-		memcpy(buf + LWS_PRE, hello, sizeof(hello) - 1);
-		if (lws_write(wsi, buf + LWS_PRE, sizeof(hello) - 1,
-			      LWS_WRITE_TEXT) != (int)sizeof(hello) - 1)
+		n = strlen(hello);
+		if (n > sizeof(buf) - LWS_PRE)
+			return -1;
+		memcpy(buf + LWS_PRE, hello, n);
+		if (lws_write(wsi, buf + LWS_PRE, n, LWS_WRITE_TEXT) != (int)n)
 			return -1;
 		break;
 	case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
 	case LWS_CALLBACK_CLIENT_CLOSED:
-		bad_closed = 1;
-		bad_wsi = NULL;
+		ship_closed = 1;
+		ship_wsi = NULL;
 		break;
 	default:
 		break;
@@ -737,7 +841,7 @@ callback_bad_shipper(struct lws *wsi, enum lws_callback_reasons reason,
 static const struct lws_protocols protocols[] = {
 	LWS_PLUGIN_PROTOCOL_LWS_LOG_INGEST,
 	{ "api-client", callback_api_client, 0, 0, 0, NULL, 0 },
-	{ "bad-shipper", callback_bad_shipper, 0, 0, 0, NULL, 0 },
+	{ "shipper", callback_shipper, 0, 0, 0, NULL, 0 },
 	{ "stamper", callback_stamper, 0, 0, 0, NULL, 0 },
 	LWS_PROTOCOL_LIST_TERM
 };

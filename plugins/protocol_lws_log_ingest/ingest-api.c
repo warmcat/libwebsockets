@@ -645,20 +645,13 @@ li_sources(struct vhd *vhd, struct pss *pss, struct lws *wsi, li_out_t *o)
 	out_printf(o, "{\"connected\":[");
 	if (vhd->own) {
 		const char *inst = lws_log_ship_inst(vhd->own);
-		long long id = -1;
-
 		/* its id, if it has stored lines yet */
-		lws_start_foreach_dll(struct lws_dll2 *, d, vhd->srcs.head) {
-			li_src_t *s = lws_container_of(d, li_src_t, list);
+		li_src_t *s = li_store_src_find(vhd, inst);
 
-			if (!strcmp(s->inst, inst))
-				id = (long long)s->src_id;
-		} lws_end_foreach_dll(d);
-
-		if (id < 0)
+		if (!s)
 			out_printf(o, "{\"id\":null");
 		else
-			out_printf(o, "{\"id\":%lld", id);
+			out_printf(o, "{\"id\":%lld", (long long)s->src_id);
 		out_printf(o, ",\"kind\":\"%s\",\"host\":\"%s\",\"inst\":\"%s\","
 			   "\"local\":true,\"window_until\":", vhd->own_kind,
 			   vhd->own_host, inst);
