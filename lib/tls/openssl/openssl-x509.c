@@ -1255,13 +1255,6 @@ lws_x509_jwk_privkey_pem(struct lws_context *cx, struct lws_jwk *jwk,
 		if (m) {
 			lwsl_err("%s: privkey doesn't match jwk pubkey\n",
 				 __func__);
-#if defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM)
-			BN_clear_free(dummy[0]);
-			BN_clear_free(dummy[1]);
-			BN_clear_free(dummy[4]);
-			BN_clear_free(dummy[5]);
-			BN_clear_free(mpi);
-#endif
 			goto bail1;
 		}
 
@@ -1301,13 +1294,6 @@ lws_x509_jwk_privkey_pem(struct lws_context *cx, struct lws_jwk *jwk,
 			goto bail1;
 		}
 		BN_bn2bin(dummy[5], jwk->e[LWS_GENCRYPTO_RSA_KEYEL_Q].buf);
-#if defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM)
-		BN_clear_free(dummy[0]);
-		BN_clear_free(dummy[1]);
-		BN_clear_free(dummy[4]);
-		BN_clear_free(dummy[5]);
-		BN_clear_free(mpi);
-#endif
 		break;
 	default:
 		lwsl_err("%s: JWK has unknown kty %d\n", __func__, jwk->kty);
@@ -1325,6 +1311,17 @@ bail1:
 #endif
 
 bail:
+#if defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM)
+	/*
+	 * With this api the RSA elements are copies that are ours, the
+	 * private ones among them, whichever way we leave
+	 */
+	BN_clear_free(dummy[0]);
+	BN_clear_free(dummy[1]);
+	BN_clear_free(dummy[4]);
+	BN_clear_free(dummy[5]);
+	BN_clear_free(mpi);
+#endif
 	EVP_PKEY_free(pkey);
 
 	return ret;
