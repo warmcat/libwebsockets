@@ -1007,6 +1007,16 @@ test_genrsa_pss(struct lws_context *context)
 	memset(&priv_ctx, 0, sizeof(priv_ctx));
 	memset(&pub_ctx, 0, sizeof(pub_ctx));
 
+#if defined(USE_WOLFSSL) && !defined(LWS_HAVE_EVP_PKEY_CTX_set_rsa_pss_saltlen)
+	/*
+	 * wolfSSL before 5.8.2 has no way to ask for PSS: lws fails the sign
+	 * and the verify there
+	 */
+	lwsl_notice("%s: this wolfSSL has no RSA-PSS, skipping\n", __func__);
+
+	return 0;
+#endif
+
 	test_genrsa_pss_key_elements(priv);
 	test_genrsa_prepare_public_elements(pub, priv);
 
