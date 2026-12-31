@@ -1390,6 +1390,8 @@ __lws_async_dns_server_add(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 /*
  * require: context lock
  *
+ * dsrv goes, however many times it was added.
+ *
  * The queries waiting on dsrv fail, but nobody is told from in here.  The
  * requesters' callbacks are user code: they can ask something else at once,
  * change the nameserver list again, or drop other queries, while we, and
@@ -1401,16 +1403,7 @@ __lws_async_dns_server_add(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 static void
 __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
 {
-	lws_async_dns_t *dns;
-
-	if (!dsrv)
-		return;
-
-	dsrv->refcount--;
-	if (dsrv->refcount)
-		return;
-
-	dns = (lws_async_dns_t *)lws_dll2_owner(&dsrv->list);
+	lws_async_dns_t *dns = (lws_async_dns_t *)lws_dll2_owner(&dsrv->list);
 
 	/* first of all, so nothing new can choose it, or find it to add to */
 	lws_dll2_remove(&dsrv->list);
@@ -1479,7 +1472,8 @@ __lws_async_dns_server_remove(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 {
 	lws_async_dns_server_t *dsrv = __lws_async_dns_server_find(dns, sa46);
 
-	if (!dsrv)
+	/* it stays for as long as anyone else who added it wants it */
+	if (!dsrv || --dsrv->refcount)
 		return;
 
 	__lws_async_dns_server_destroy(dsrv);
@@ -2300,23 +2294,16 @@ clean(struct lws_dll2 *d, void *user)
 	return 0;
 }
 
+/*
+ * The context is going down, and the queries are gone already: the
+ * nameserver goes whoever added it, and however many times
+ */
+
 static int
 ns_clean(struct lws_dll2 *d, void *user)
 {
-	lws_async_dns_server_t *dsrv = lws_container_of(d,
-					lws_async_dns_server_t, list);
-	lws_async_dns_t *dns = (lws_async_dns_t *)lws_dll2_owner(&dsrv->list);
-
-	/* Since waiting queue is now on dns, we can't iterate dsrv->waiting. We should just let dns deinit handle the global queue. But we can clean up any queries specifically bound to this server if not broadsiding. */
-	lws_start_foreach_dll_safe(struct lws_dll2 *, dwait, dwait1,
-				   lws_dll2_get_head(&dns->waiting)) {
-		lws_adns_q_t *q = lws_container_of(dwait, lws_adns_q_t, list);
-		if (q->dsrv == dsrv && !q->broadsiding) {
-			clean(dwait, user);
-		}
-	} lws_end_foreach_dll_safe(dwait, dwait1);
-
-	__lws_async_dns_server_destroy(dsrv);
+	__lws_async_dns_server_destroy(lws_container_of(d,
+					lws_async_dns_server_t, list));
 
 	return 0;
 }

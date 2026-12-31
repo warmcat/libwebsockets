@@ -29,6 +29,10 @@
  *    second time for that; it puts the nameserver back and "again.test" has
  *    to be answered.
  *
+ * Each pass ends by adding the nameserver a second time, and the context is
+ * destroyed like that: the nameserver has to go with it, which a leak checker
+ * confirms.
+ *
  * The test runs under ctest, which gives the fake nameserver's port in
  * LWS_ASYNCDNS_PORT, the port the resolver asks its nameservers on, and the
  * resolv.conf we write in LWS_ASYNCDNS_RESOLV_CONF, so the platform's own
@@ -250,7 +254,14 @@ lookup_cb(struct lws *wsi, const char *ads, const struct addrinfo *result,
 		break;
 
 	default:
-		lws_default_loop_exit(cx);
+		/*
+		 * The context is destroyed holding the nameserver twice over,
+		 * which leaves nothing behind for a leak checker to find
+		 */
+		if (!lws_async_dns_server_add(cx, &ns_sa46))
+			fail("can't add the nameserver a second time");
+		else
+			lws_default_loop_exit(cx);
 		break;
 	}
 
