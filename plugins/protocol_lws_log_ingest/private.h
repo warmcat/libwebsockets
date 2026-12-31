@@ -48,6 +48,11 @@
 #define LI_TAG_MAX		32
 /* a line's time may be this far from ours */
 #define LI_SKEW_MAX_US		(24ll * 3600 * LWS_US_PER_SEC)
+/*
+ * sources we keep state on: past this, the least recent that no connected
+ * shipper holds is forgotten
+ */
+#define LI_SRCS_MAX		1024
 
 typedef struct li_session {
 	lws_dll2_t		list;		/* vhd->sessions, the open ones */
@@ -67,7 +72,10 @@ typedef struct li_window {
 	char			session[LI_SESSION_LEN + 1];
 } li_window_t;
 
-/* what we know of a source while we're hearing from it */
+/*
+ * What we know of a source while we're hearing from it.  Each shipper
+ * connected as it holds it, and it's only forgotten while none does.
+ */
 
 typedef struct li_src {
 	lws_dll2_t		list;		/* vhd->srcs, most recent first */
@@ -75,6 +83,7 @@ typedef struct li_src {
 	uint64_t		rate_start_us;
 	unsigned int		rate_lines;
 	unsigned int		over_rate;
+	unsigned int		holds;		/* by connected shippers */
 	char			inst[17];
 	char			kind[LI_KIND_MAX + 1];
 	char			host[LI_HOST_MAX + 1];
@@ -135,7 +144,7 @@ struct pss {
 
 	/* a shipper */
 	struct lejp_ctx		ctx;
-	li_src_t		*src;		/* once it said hello */
+	li_src_t		*src;		/* held, once it said hello */
 	li_line_t		line;
 	li_window_t		sent;		/* the window we last sent */
 	char			schema[32];
@@ -171,8 +180,14 @@ li_store_open(struct vhd *vhd, const char *path);
 void
 li_store_close(struct vhd *vhd);
 li_src_t *
+li_store_src_find(struct vhd *vhd, const char *inst);
+li_src_t *
 li_store_src(struct vhd *vhd, const char *kind, const char *host,
 	     const char *inst, uint64_t now);
+void
+li_store_src_hold(li_src_t *src);
+void
+li_store_src_release(struct vhd *vhd, li_src_t *src);
 int
 li_store_begin(struct vhd *vhd);
 int

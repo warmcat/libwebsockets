@@ -452,6 +452,8 @@ li_hello(struct vhd *vhd, struct pss *pss)
 		return -1;
 	}
 
+	/* it's ours until we close */
+	li_store_src_hold(pss->src);
 	pss->authed = 1;
 	lws_dll2_add_tail(&pss->list, &vhd->shippers);
 	lwsl_vhost_notice(vhd->vh, "shipper %s %s, inst %s connected",
@@ -780,6 +782,10 @@ callback_lws_log_ingest(struct lws *wsi, enum lws_callback_reasons reason,
 			lwsl_vhost_notice(vhd->vh, "shipper %s %s, inst %s "
 					  "went", pss->kind, pss->host,
 					  pss->inst);
+		if (pss->src) {
+			li_store_src_release(vhd, pss->src);
+			pss->src = NULL;
+		}
 		lws_dll2_remove(&pss->list);
 		break;
 
