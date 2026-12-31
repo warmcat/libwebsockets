@@ -520,7 +520,6 @@ lws_adns_q_finishing(lws_adns_q_t *q)
 	return lws_dll2_owner(&q->list) == &q->dns->finishing;
 }
 
-#if LWS_MAX_SMP > 1
 static void
 lws_adns_q_finish_cb(lws_sorted_usec_list_t *sul)
 {
@@ -529,17 +528,37 @@ lws_adns_q_finish_cb(lws_sorted_usec_list_t *sul)
 	lws_async_dns_complete(q, q->finish_found ? q->firstcache : NULL);
 	lws_adns_q_destroy(q);
 }
+
+/*
+ * q is over, with its results in q->firstcache if found, else failed, but
+ * its requesters can't be told from where we are.  q stops here: it leaves
+ * the waiting list, so no more answers or writes find it, and its own thread
+ * finishes it from its event loop as soon as it gets there.  Until then a
+ * requester going away can still cancel it as usual.
+ */
+
+static void
+lws_adns_q_finish_later(lws_adns_q_t *q, int found)
+{
+	q->finish_found = !!found;
+	lws_adns_q_sul_cancel(q, &q->write_sul);
+	lws_adns_q_sul_cancel(q, &q->deadline_sul);
+#if defined(LWS_WITH_SYS_ASYNC_DNS_DNSSEC)
+	/* nor may a validation it waited on come back to it */
+	lws_adns_dnssec_q_destroy(q);
 #endif
+	lws_dll2_remove(&q->list);
+	lws_dll2_add_tail(&q->list, &q->dns->finishing);
+	lws_adns_q_sul_schedule(q, &q->sul, lws_adns_q_finish_cb, 0);
+}
 
 /*
  * q is over, with its results in c (which is q->firstcache), or failed if c is
  * NULL: tell its requesters and destroy it.
  *
  * The requesters must hear about it on q's own service thread, where they
- * live.  If we are on another, eg, the one the answer arrived on, q stops
- * here: it leaves the waiting list, so no more answers or writes find it,
- * and its own thread finishes it as soon as it wakes.  Until then a
- * requester going away can still cancel it as usual.
+ * live.  If we are on another, eg, the one the answer arrived on, its own
+ * thread finishes it as soon as it wakes.
  */
 
 void
@@ -556,17 +575,7 @@ lws_adns_q_finish(lws_adns_q_t *q, lws_adns_cache_t *c)
 		int tsi = lws_pthread_self_to_tsi(q->context);
 
 		if (tsi >= 0 && tsi != q->tsi) {
-			q->finish_found = !!c;
-			lws_adns_q_sul_cancel(q, &q->write_sul);
-			lws_adns_q_sul_cancel(q, &q->deadline_sul);
-#if defined(LWS_WITH_SYS_ASYNC_DNS_DNSSEC)
-			/* nor may a validation it waited on come back to it */
-			lws_adns_dnssec_q_destroy(q);
-#endif
-			lws_dll2_remove(&q->list);
-			lws_dll2_add_tail(&q->list, &q->dns->finishing);
-			lws_adns_q_sul_schedule(q, &q->sul,
-						lws_adns_q_finish_cb, 0);
+			lws_adns_q_finish_later(q, !!c);
 
 			return;
 		}
@@ -1378,7 +1387,16 @@ __lws_async_dns_server_add(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 	return s;
 }
 
-/* require: context lock */
+/*
+ * require: context lock
+ *
+ * The queries waiting on dsrv fail, but nobody is told from in here.  The
+ * requesters' callbacks are user code: they can ask something else at once,
+ * change the nameserver list again, or drop other queries, while we, and
+ * whoever is walking the nameservers to call us, are in the middle of the
+ * lists that changes.  Each is finished from its own event loop instead,
+ * when dsrv is long gone.
+ */
 
 static void
 __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
@@ -1394,17 +1412,36 @@ __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
 
 	dns = (lws_async_dns_t *)lws_dll2_owner(&dsrv->list);
 
+	/* first of all, so nothing new can choose it, or find it to add to */
+	lws_dll2_remove(&dsrv->list);
+
 	if (dns) {
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				lws_dll2_get_head(&dns->waiting)) {
 			lws_adns_q_t *q = lws_container_of(d, lws_adns_q_t, list);
 
-			if (q->dsrv == dsrv) {
-				/* this query will never be answered, clean it up cleanly */
-				lwsl_cx_notice(dns->cx, "failing query attached to removed DNS server");
-				q->dsrv = NULL;
-				lws_adns_q_finish(q, NULL);
+			if (q->dsrv != dsrv)
+				continue;
+
+			q->dsrv = NULL;
+
+			if (q->completing)
+				/*
+				 * We were called from one of its requesters'
+				 * callbacks: it is being finished already
+				 */
+				continue;
+
+			lwsl_cx_notice(dns->cx, "%s: its nameserver was removed",
+				       (const char *)&q[1]);
+
+			/* what it had of an answer so far is no use alone */
+			if (q->firstcache) {
+				lws_adns_cache_destroy(q->firstcache);
+				q->firstcache = NULL;
 			}
+
+			lws_adns_q_finish_later(q, 0);
 		} lws_end_foreach_dll_safe(d, d1);
 
 		/* nor may one finishing on its own thread remember it */
@@ -1415,12 +1452,11 @@ __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
 			if (q->dsrv == dsrv)
 				q->dsrv = NULL;
 		} lws_end_foreach_dll(d);
-	}
 
-	if (dns)
 		/*
-		 * Any sockets to it still held are a broadsiding query's, whose
-		 * own nameserver is another: they are no use any more
+		 * The sockets to it are no use any more: the queries still
+		 * holding one, those we just failed and those raced to
+		 * every nameserver, whose own is another, see it is gone
 		 */
 		lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 					   lws_dll2_get_head(&dns->socks)) {
@@ -1430,8 +1466,7 @@ __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
 			if (s->dsrv == dsrv)
 				lws_adns_sock_retire(s);
 		} lws_end_foreach_dll_safe(d, d1);
-
-	lws_dll2_remove(&dsrv->list);
+	}
 
 	if (dsrv->adapt)
 		lws_adapt_destroy(&dsrv->adapt);

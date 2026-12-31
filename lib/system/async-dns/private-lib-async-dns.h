@@ -187,6 +187,9 @@ typedef int (*lws_async_dns_find_t)(const char *name, void *opaque,
  * DNSSEC zone it waits on settle there.  Either way it finishes through
  * lws_adns_q_finish(), which hands it to its own thread to tell the
  * requesters, so they are only ever called back on the thread they live on.
+ * A nameserver may be removed on any thread, and from anywhere: the queries
+ * waiting on it are always handed to their own thread's event loop to fail,
+ * so no requester is called back from inside the removal.
  *
  * A thread touching a sul that may be on another pt's list does it with that
  * pt's lock: lws_sul_schedule() takes it, lws_sul_cancel_tsi() for cancels.
