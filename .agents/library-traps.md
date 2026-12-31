@@ -792,6 +792,15 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    A "UAF from a stale _safe next" is really an assert DoS / revisit
    (G-312, api-test-h2-parked-rx).  Walks whose body can free arbitrary
    members move the list to a local owner and take from its head.
+ - A sweep that fails queued work must not call its owners back from
+   inside the sweep.  The callback is user code: it can add to the head of
+   the list being walked, which the walk doesn't revisit, free the cached
+   next, re-enter whoever called the sweep, or be the very completion the
+   sweep was called from.  Take the thing going away out of reach first,
+   then hand each victim to its own event loop.  Async-dns removing a
+   nameserver does it with `lws_adns_q_finish_later()`, and leaves a query
+   with `q->completing` to whoever is finishing it
+   (api-test-async-dns-ns-remove).
 
 ## Client connect
 
