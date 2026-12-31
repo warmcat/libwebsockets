@@ -713,6 +713,248 @@ bail:
 	return 1;
 }
 
+/*
+ * EdDSA known answers, on the backends that have EdDSA: RFC 8032 7.1 TEST 2
+ * for Ed25519 and the 7.4 one-octet vector for Ed448.  EdDSA signatures are
+ * deterministic, so signing with the private key has to give the RFC's
+ * signature, byte for byte.  Not every backend with Ed25519 has Ed448.
+ */
+
+static const struct {
+	const char	*crv;
+	const char	*d;
+	const char	*x;
+	const char	*msg;
+	const char	*sig;
+} eddsa_kats[] = {
+	{
+		"Ed25519",
+		"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+		"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+		"72",
+		"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+		"085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+	}, {
+		"Ed448",
+		"c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463a"
+		"fbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+		"43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c086"
+		"6aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+		"03",
+		"26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f435"
+		"2541b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779805e0dbcc0aae1cb"
+		"cee1afb2e027df36bc04dcecbf154336c19f0af7e0a6472905e799f1953d2a0f"
+		"f3348ab21aa4adafd1d234441cf807c03a00"
+	}
+};
+
+static int
+test_geneddsa_kat(struct lws_context *context, unsigned int i)
+{
+	/* an OKP key's elements are the first of an EC key's */
+	struct lws_gencrypto_keyelem el[LWS_GENCRYPTO_EC_KEYEL_COUNT],
+				     gen[LWS_GENCRYPTO_EC_KEYEL_COUNT];
+	uint8_t d[57], x[57], msg[4], sig[114], out[114 + 8];
+	int d_len, x_len, msg_len, sig_len, n, ret = 1;
+	struct lws_genec_ctx ctx;
+
+	memset(&ctx, 0, sizeof(ctx));
+	memset(gen, 0, sizeof(gen));
+
+	d_len = lws_hex_to_byte_array(eddsa_kats[i].d, d, sizeof(d));
+	x_len = lws_hex_to_byte_array(eddsa_kats[i].x, x, sizeof(x));
+	msg_len = lws_hex_to_byte_array(eddsa_kats[i].msg, msg, sizeof(msg));
+	sig_len = lws_hex_to_byte_array(eddsa_kats[i].sig, sig, sizeof(sig));
+	if (d_len <= 0 || x_len != d_len || msg_len <= 0 || sig_len <= 0)
+		return 1;
+
+	/* with only the private key: it has to make the RFC's signature */
+
+	memset(el, 0, sizeof(el));
+	el[LWS_GENCRYPTO_OKP_KEYEL_CRV].buf = (uint8_t *)eddsa_kats[i].crv;
+	el[LWS_GENCRYPTO_OKP_KEYEL_CRV].len =
+				(uint32_t)strlen(eddsa_kats[i].crv);
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].buf = d;
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].len = (uint32_t)d_len;
+
+	if (lws_geneddsa_create(&ctx, context, NULL))
+		return 1;
+
+	if (lws_geneddsa_set_key(&ctx, el)) {
+		lws_genec_destroy(&ctx);
+		if (i) {
+			lwsl_notice("%s: no %s on this backend, skipping\n",
+				    __func__, eddsa_kats[i].crv);
+			return 0;
+		}
+		lwsl_err("%s: %s: private key refused\n", __func__,
+			 eddsa_kats[i].crv);
+		return 1;
+	}
+
+	/* a buffer too small for the signature can't be signed into */
+
+	if (lws_geneddsa_hash_sign_jws(&ctx, msg, (size_t)msg_len, out,
+				       (size_t)sig_len - 1) >= 0) {
+		lwsl_err("%s: %s: signed into a short buffer\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	n = lws_geneddsa_hash_sign_jws(&ctx, msg, (size_t)msg_len, out,
+				       sizeof(out));
+	if (n != sig_len || memcmp(out, sig, (size_t)sig_len)) {
+		lwsl_err("%s: %s: wrong signature, len %d\n", __func__,
+			 eddsa_kats[i].crv, n);
+		goto bail;
+	}
+
+	lws_genec_destroy(&ctx);
+
+	/* with only the public key: it verifies exactly that, and can't sign */
+
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].buf = NULL;
+	el[LWS_GENCRYPTO_OKP_KEYEL_D].len = 0;
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].buf = x;
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].len = (uint32_t)x_len;
+
+	if (lws_geneddsa_create(&ctx, context, NULL))
+		return 1;
+
+	if (lws_geneddsa_set_key(&ctx, el)) {
+		lwsl_err("%s: %s: public key refused\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	if (lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, sig,
+					     (size_t)sig_len)) {
+		lwsl_err("%s: %s: the RFC signature doesn't verify\n",
+			 __func__, eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	if (lws_geneddsa_hash_sign_jws(&ctx, msg, (size_t)msg_len, out,
+				       sizeof(out)) >= 0) {
+		lwsl_err("%s: %s: signed with a public key\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	if (!lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, sig,
+					      (size_t)sig_len - 1)) {
+		lwsl_err("%s: %s: a truncated signature verifies\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	sig[3] ^= 0x10;
+	n = lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, sig,
+					     (size_t)sig_len);
+	sig[3] ^= 0x10;
+	if (!n) {
+		lwsl_err("%s: %s: a changed signature verifies\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	msg[0] ^= 1;
+	n = lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, sig,
+					     (size_t)sig_len);
+	msg[0] ^= 1;
+	if (!n) {
+		lwsl_err("%s: %s: a changed message verifies\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	/* a key of the wrong size for the curve is no key */
+
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].len--;
+	n = lws_geneddsa_set_key(&ctx, el);
+	el[LWS_GENCRYPTO_OKP_KEYEL_X].len++;
+	if (!n) {
+		lwsl_err("%s: %s: a short public key was taken\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	lws_genec_destroy(&ctx);
+
+	/* a generated key signs, and its public part alone verifies that */
+
+	if (lws_geneddsa_create(&ctx, context, NULL))
+		return 1;
+
+	if (lws_geneddsa_new_keypair(&ctx, eddsa_kats[i].crv, gen) ||
+	    gen[LWS_GENCRYPTO_OKP_KEYEL_X].len != (uint32_t)x_len ||
+	    gen[LWS_GENCRYPTO_OKP_KEYEL_D].len != (uint32_t)d_len) {
+		lwsl_err("%s: %s: keygen failed\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	n = lws_geneddsa_hash_sign_jws(&ctx, msg, (size_t)msg_len, out,
+				       sizeof(out));
+	lws_genec_destroy(&ctx);
+	if (n != sig_len) {
+		lwsl_err("%s: %s: generated key didn't sign\n", __func__,
+			 eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	el[LWS_GENCRYPTO_OKP_KEYEL_X] = gen[LWS_GENCRYPTO_OKP_KEYEL_X];
+
+	if (lws_geneddsa_create(&ctx, context, NULL) ||
+	    lws_geneddsa_set_key(&ctx, el) ||
+	    lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, out,
+					     (size_t)sig_len)) {
+		lwsl_err("%s: %s: generated key's signature doesn't verify\n",
+			 __func__, eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	/* ...and the RFC key's signature is not the generated key's */
+
+	if (!lws_geneddsa_hash_sig_verify_jws(&ctx, msg, (size_t)msg_len, sig,
+					      (size_t)sig_len)) {
+		lwsl_err("%s: %s: another key's signature verifies\n",
+			 __func__, eddsa_kats[i].crv);
+		goto bail;
+	}
+
+	ret = 0;
+
+bail:
+	lws_genec_destroy(&ctx);
+	lws_genec_destroy_elements(gen);
+
+	return ret;
+}
+
+static int
+test_geneddsa(struct lws_context *context)
+{
+	struct lws_genec_ctx probe;
+	unsigned int i;
+
+	/* some backends have no EdDSA at all: they say so at create */
+
+	memset(&probe, 0, sizeof(probe));
+	if (lws_geneddsa_create(&probe, context, NULL)) {
+		lwsl_notice("%s: no EdDSA on this backend, skipping\n",
+			    __func__);
+		return 0;
+	}
+	lws_genec_destroy(&probe);
+
+	for (i = 0; i < LWS_ARRAY_SIZE(eddsa_kats); i++)
+		if (test_geneddsa_kat(context, i))
+			return 1;
+
+	return 0;
+}
+
 int
 test_genec(struct lws_context *context)
 {
@@ -732,6 +974,9 @@ test_genec(struct lws_context *context)
 		goto bail;
 
 	if (test_genec6(context))
+		goto bail;
+
+	if (test_geneddsa(context))
 		goto bail;
 
 	/* end */

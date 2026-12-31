@@ -436,7 +436,9 @@ For the rest of the generic crypto apis and JOSE on wolfSSL:
  - a GCM tag shorter than wolfSSL's own floor is refused: 12 bytes, unless it
    was built with another `WOLFSSL_MIN_AUTH_TAG_SZ`;
  - RSA-OAEP is only done with SHA-1: JWE `RSA-OAEP`, but not `RSA-OAEP-256`;
- - there is no EdDSA.
+ - EdDSA is done by wolfCrypt directly, with the curves wolfSSL was built
+   with: `--enable-ed25519`, `--enable-ed448`.  Without Ed25519 there is no
+   EdDSA.
 
 QUIC and HTTP/3 need more from wolfSSL, and make a vhost that does them
 TLS 1.3 only: see READMEs/README.quic.md.

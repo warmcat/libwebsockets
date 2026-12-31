@@ -75,6 +75,9 @@ struct lws_genec_ctx {
 	CRYPT_EAL_PkeyCtx *ctx[2];
 #else
 	EVP_PKEY_CTX *ctx[2];
+#if defined(USE_WOLFSSL)
+	void *wolfssl_eddsa; /* the EdDSA key, held by wolfCrypt */
+#endif
 #endif
 	struct lws_context *context;
 	const struct lws_ec_curves *curve_table;
@@ -258,6 +261,9 @@ lws_genecdsa_hash_sign_jws(struct lws_genec_ctx *ctx, const uint8_t *in,
  * Initializes a geneddsa.  \p ctx follows the same lifetime rules as for
  * lws_genecdh_create(): zeroed before first use, and create over a ctx that
  * is still live fails until lws_genec_destroy() is called on it.
+ *
+ * It also fails if the tls library has no EdDSA lws can use: that is how to
+ * find out.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_geneddsa_create(struct lws_genec_ctx *ctx, struct lws_context *context,
