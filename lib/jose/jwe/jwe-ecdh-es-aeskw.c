@@ -302,10 +302,11 @@ lws_jwe_encrypt_ecdh(struct lws_jwe *jwe, char *temp, int *temp_len,
 		el.buf = derived;
 		el.len = (unsigned int)jwe->jose.alg->keybits_fixed / 8;
 
-		if (lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_KW, &el,
-					1, NULL)) {
-
+		n = lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_KW, &el,
+				      1, NULL);
+		if (n) {
 			lwsl_notice("%s: lws_genaes_create\n", __func__);
+			ret = lws_jwe_ret_unsupported(n);
 			goto bail;
 		}
 
@@ -430,7 +431,7 @@ lws_jwe_encrypt_ecdh_cbc_hs(struct lws_jwe *jwe, char *temp, int *temp_len)
 	ss_len = lws_jwe_encrypt_ecdh(jwe, temp + (ot - *temp_len), temp_len, cek);
 	if (ss_len < 0) {
 		lwsl_err("%s: lws_jwe_encrypt_ecdh failed\n", __func__);
-		return -1;
+		return lws_jwe_ret_unsupported(ss_len);
 	}
 
 	/* cek contains the unwrapped CEK.  EKEY may contain wrapped CEK */
@@ -597,10 +598,11 @@ lws_jwe_auth_and_decrypt_ecdh(struct lws_jwe *jwe)
 		el.buf = derived;
 		el.len = (unsigned int)jwe->jose.alg->keybits_fixed / 8;
 
-		if (lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_KW,
-				      &el, 1, NULL)) {
-
+		n = lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_KW,
+				      &el, 1, NULL);
+		if (n) {
 			lwsl_notice("%s: lws_genaes_create\n", __func__);
+			ret = lws_jwe_ret_unsupported(n);
 			goto bail;
 		}
 

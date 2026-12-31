@@ -2854,6 +2854,10 @@ bail:
 	return ret;
 }
 
+/*
+ * Returns 0 with the JWE in compact, 1 with nothing there if this tls library
+ * can't do the alg, and -1 if it failed
+ */
 static int
 test_akw_encrypt(struct lws_context *context, const char *test_name,
 		 const char *alg, const char *enc, const char *ciphertext,
@@ -2913,9 +2917,8 @@ test_akw_encrypt(struct lws_context *context, const char *test_name,
 
 	n = lws_jwe_encrypt(&jwe, lws_concat_temp(temp, temp_len),
 			    &temp_len);
-		if (n == -2) {
-		lwsl_notice("%s: selftest skipped (unsupported algorithm)\n", __func__);
-		ret = 0;
+	if (n == -2) {
+		ret = 1;
 		goto bail;
 	}
 	if (n < 0) {
@@ -2941,9 +2944,8 @@ test_akw_encrypt(struct lws_context *context, const char *test_name,
 	}
 
 	n = lws_jwe_render_compact(&jwe, compact, (unsigned int)compact_len);
-		if (n == -2) {
-		lwsl_notice("%s: selftest skipped (unsupported algorithm)\n", __func__);
-		ret = 0;
+	if (n == -2) {
+		ret = 1;
 		goto bail;
 	}
 	if (n < 0) {
@@ -2955,13 +2957,37 @@ test_akw_encrypt(struct lws_context *context, const char *test_name,
 	ret = 0;
 bail:
 	lws_jwe_destroy(&jwe);
-	if (ret)
+	if (ret > 0)
+		/* nothing was made: the caller has no JWE to go on with */
+		lwsl_notice("%s: selftest %s skipped (unsupported algorithm)\n",
+			    __func__, test_name);
+	else if (ret)
 		lwsl_err("%s: selftest %s failed +++++++++++++++++++\n",
 			__func__, test_name);
 	else
 		lwsl_notice("%s: selftest %s OK\n", __func__, test_name);
 
 	return ret;
+}
+/*
+ * Encrypt with the key, then decrypt what that made.  Returns 0 if that
+ * worked, or if this tls library can't do the alg at all, else -1.
+ */
+static int
+test_akw_roundtrip(struct lws_context *context, const char *test_name,
+		   const char *alg, const char *enc, const char *key)
+{
+	char compact[4096];
+	int n;
+
+	n = test_akw_encrypt(context, test_name, alg, enc, akw_ptext, key,
+			     compact, sizeof(compact));
+	if (n > 0)
+		return 0;
+	if (n)
+		return -1;
+
+	return test_akw_decrypt(context, test_name, compact, key);
 }
 #endif /* !BEARSSL */
 
@@ -3049,9 +3075,6 @@ bail:
 int
 test_jwe(struct lws_context *context)
 {
-#if !defined(LWS_WITH_BEARSSL)
-	char compact[4096];
-#endif
 	int n = 0;
 
 	n |= test_jwe_json_complete(context) < 0;
@@ -3197,53 +3220,26 @@ test_jwe(struct lws_context *context)
 
 	/* AESKW encrypt then confirm decrypt */
 
-	if (!test_akw_encrypt(context, "ed-128kw_128", "A128KW", "A128CBC-HS256",
-			akw_ptext, akw_key_128, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-128kw_128", compact, akw_key_128) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-128kw_192", "A128KW", "A192CBC-HS384",
-			akw_ptext, akw_key_128, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-128kw_192", compact, akw_key_128) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-128kw_256", "A128KW", "A256CBC-HS512",
-			akw_ptext, akw_key_128, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-128kw_256", compact, akw_key_128) < 0;
-	else
-		n |= 1;
+	n |= test_akw_roundtrip(context, "ed-128kw_128", "A128KW", "A128CBC-HS256",
+				akw_key_128) < 0;
+	n |= test_akw_roundtrip(context, "ed-128kw_192", "A128KW", "A192CBC-HS384",
+				akw_key_128) < 0;
+	n |= test_akw_roundtrip(context, "ed-128kw_256", "A128KW", "A256CBC-HS512",
+				akw_key_128) < 0;
 
-	if (!test_akw_encrypt(context, "ed-192kw_128", "A192KW", "A128CBC-HS256",
-			akw_ptext, akw_key_192, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-192kw_128", compact, akw_key_192) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-192kw_192", "A192KW", "A192CBC-HS384",
-			akw_ptext, akw_key_192, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-192kw_192", compact, akw_key_192) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-192kw_256", "A192KW", "A256CBC-HS512",
-			akw_ptext, akw_key_192, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-192kw_256", compact, akw_key_192) < 0;
-	else
-		n |= 1;
+	n |= test_akw_roundtrip(context, "ed-192kw_128", "A192KW", "A128CBC-HS256",
+				akw_key_192) < 0;
+	n |= test_akw_roundtrip(context, "ed-192kw_192", "A192KW", "A192CBC-HS384",
+				akw_key_192) < 0;
+	n |= test_akw_roundtrip(context, "ed-192kw_256", "A192KW", "A256CBC-HS512",
+				akw_key_192) < 0;
 
-	if (!test_akw_encrypt(context, "ed-256kw_128", "A256KW", "A128CBC-HS256",
-			akw_ptext, akw_key_256, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-256kw_128", compact, akw_key_256) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-256kw_192", "A256KW", "A192CBC-HS384",
-			akw_ptext, akw_key_256, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-256kw_192", compact, akw_key_256) < 0;
-	else
-		n |= 1;
-	if (!test_akw_encrypt(context, "ed-256kw_256", "A256KW", "A256CBC-HS512",
-			akw_ptext, akw_key_256, compact, sizeof(compact)))
-		n |= test_akw_decrypt(context, "ed-256kw_256", compact, akw_key_256) < 0;
-	else
-		n |= 1;
+	n |= test_akw_roundtrip(context, "ed-256kw_128", "A256KW", "A128CBC-HS256",
+				akw_key_256) < 0;
+	n |= test_akw_roundtrip(context, "ed-256kw_192", "A256KW", "A192CBC-HS384",
+				akw_key_256) < 0;
+	n |= test_akw_roundtrip(context, "ed-256kw_256", "A256KW", "A256CBC-HS512",
+				akw_key_256) < 0;
 #endif /* !BEARSSL */
 
 	n |= test_jwe_r256a128_jwe_openssl(context) < 0;

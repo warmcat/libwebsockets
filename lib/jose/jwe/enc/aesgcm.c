@@ -77,11 +77,12 @@ lws_jwe_encrypt_gcm(struct lws_jwe *jwe,
 	el.buf = enc_cek;
 	el.len = jwe->jose.enc_alg->keybits_fixed / 8;
 
-	if (lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_GCM,
-			      &el, LWS_GAESP_NO_PADDING, NULL)) {
+	n = lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_GCM,
+			      &el, LWS_GAESP_NO_PADDING, NULL);
+	if (n) {
 		lwsl_err("%s: lws_genaes_create failed\n", __func__);
 
-		return -1;
+		return lws_jwe_ret_unsupported(n);
 	}
 
 	/* aad */
@@ -143,11 +144,12 @@ lws_jwe_auth_and_decrypt_gcm(struct lws_jwe *jwe,
 	el.buf = enc_cek;
 	el.len = jwe->jose.enc_alg->keybits_fixed / 8;
 
-	if (lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_GCM,
-			      &el, LWS_GAESP_NO_PADDING, NULL)) {
+	n = lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_GCM,
+			      &el, LWS_GAESP_NO_PADDING, NULL);
+	if (n) {
 		lwsl_err("%s: lws_genaes_create failed\n", __func__);
 
-		return -1;
+		return lws_jwe_ret_unsupported(n);
 	}
 
 	n = lws_genaes_crypt(&aesctx, aad, (unsigned int)aad_len,

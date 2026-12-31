@@ -118,7 +118,9 @@ lws_jwe_json_parse(struct lws_jwe *jwe, const uint8_t *buf, int len,
  * the data was picked from, eg, from a Complete JWE JSON serialization, a
  * flattened one, or a Compact Serialization.
  *
- * Returns decrypt length, or -1 for failure.
+ * Returns decrypt length, or negative for failure: -2 if the tls library lws
+ * was built with can't do the JWE's alg or enc at all (eg, it has no AES key
+ * wrap), otherwise -1.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_jwe_auth_and_decrypt(struct lws_jwe *jwe, char *temp, int *temp_len);
@@ -133,7 +135,8 @@ lws_jwe_auth_and_decrypt(struct lws_jwe *jwe, char *temp, int *temp_len);
  * May be called up to LWS_JWS_MAX_RECIPIENTS times to encrypt the same CEK
  * multiple ways on the same JWE payload.
  *
- * returns the amount of temp used, or -1 for error.
+ * returns the amount of temp used, or negative for error: -2 if the tls
+ * library lws was built with can't do the alg or enc at all, otherwise -1.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_jwe_encrypt(struct lws_jwe *jwe, char *temp, int *temp_len);

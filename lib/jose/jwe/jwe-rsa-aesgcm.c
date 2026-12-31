@@ -99,6 +99,7 @@ lws_jwe_encrypt_rsa_aes_gcm(struct lws_jwe *jwe, char *temp, int *temp_len)
 	if (n < 0) {
 		lwsl_err("%s: lws_jwe_encrypt_gcm failed\n",
 			 __func__);
+		ret = lws_jwe_ret_unsupported(n);
 		goto bail;
 	}
 
@@ -214,7 +215,7 @@ lws_jwe_auth_and_decrypt_rsa_aes_gcm(struct lws_jwe *jwe)
 	if (n < 0) {
 		lwsl_err("%s: lws_jwe_auth_and_decrypt_gcm_hs failed\n",
 			 __func__);
-		return -1;
+		return lws_jwe_ret_unsupported(n);
 	}
 
 	/*
