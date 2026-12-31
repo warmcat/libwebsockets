@@ -30,6 +30,12 @@ created for its own OAEP hash and fail with the other one: OAEP encryption is
 randomized, so a round trip alone can't catch a backend that ignores the OAEP
 hash it was given and uses SHA-1 on both sides.
 
+## AES key wrap known answers
+
+On the backends that do RFC 3394 key wrap (`LWS_GAESM_KW`), `lws-genaes.c`
+wraps and unwraps the RFC's 128- and 256-bit test vectors, and checks that a
+wrapped key with one bit changed does not unwrap.
+
 ## X25519 known answers
 
 `lws-genx25519.c` checks `lws_x25519()` against the RFC 7748 test vectors (the

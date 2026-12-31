@@ -29,11 +29,20 @@
 #if defined(LWS_WITH_JOSE)
 #include "private-lib-jose.h"
 #endif
+#if defined(LWS_HAVE_wc_AesKeyWrap)
+#include <wolfssl/wolfcrypt/aes.h>
+#endif
 
 /*
  * Care: many openssl apis return 1 for success.  These are translated to the
  * lws convention of 0 for success.
  */
+
+#if defined(USE_WOLFSSL)
+#define LWS_GENAES_NO_KW "AES key wrap needs wolfSSL --enable-aeskeywrap"
+#else
+#define LWS_GENAES_NO_KW "your OpenSSL lacks AES wrap apis, update it"
+#endif
 
 /*
  * The shortest GCM tag we take is 4 bytes, like the other backends (C-362).
@@ -45,6 +54,49 @@
 #define LWS_GENAES_GCM_TAG_MIN WOLFSSL_MIN_AUTH_TAG_SZ
 #else
 #define LWS_GENAES_GCM_TAG_MIN 4
+#endif
+
+#if defined(LWS_HAVE_wc_AesKeyWrap)
+/*
+ * wolfSSL has no EVP cipher for RFC3394 key wrap, it has its own api that does
+ * the whole wrap or unwrap in one step from the raw key.  So a key wrap ctx
+ * has no EVP ctx behind it on wolfSSL: lws_genaes_create() only notes the key,
+ * and this does the work.
+ *
+ * The lws api has no output length: wrapping writes len + 8 bytes at out and
+ * unwrapping len - 8.  Unwrapping fails if the result does not authenticate.
+ */
+static int
+lws_genaes_wolfssl_kw(struct lws_genaes_ctx *ctx, const uint8_t *in,
+		      size_t len, uint8_t *out)
+{
+	int n;
+
+	/* whole 64-bit blocks, at least two of key, and the iv if wrapped */
+
+	if (!in || !out || (len & 7) || len > 0x10000 ||
+	    len < (ctx->op == LWS_GAESO_ENC ? 16u : 24u)) {
+		lwsl_err("%s: bad args, len %d\n", __func__, (int)len);
+
+		return -1;
+	}
+
+	if (ctx->op == LWS_GAESO_ENC)
+		n = wc_AesKeyWrap(ctx->k->buf, (word32)ctx->k->len, in,
+				  (word32)len, out, (word32)len + 8, NULL);
+	else
+		n = wc_AesKeyUnWrap(ctx->k->buf, (word32)ctx->k->len, in,
+				    (word32)len, out, (word32)len - 8, NULL);
+
+	if (n < 0) {
+		lwsl_notice("%s: %s failed: %d\n", __func__,
+			    ctx->op == LWS_GAESO_ENC ? "wrap" : "unwrap", n);
+
+		return -1;
+	}
+
+	return 0;
+}
 #endif
 
 int
@@ -75,6 +127,22 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 	}
 #endif
 
+#if defined(LWS_HAVE_wc_AesKeyWrap)
+	if (mode == LWS_GAESM_KW) {
+		/* no EVP ctx for this: see lws_genaes_wolfssl_kw() */
+		if (el->len != 16 && el->len != 24 && el->len != 32) {
+			lwsl_err("%s: unsupported AES size %d bits\n", __func__,
+				 (int)el->len * 8);
+
+			return -1;
+		}
+		ctx->k = el;
+		ctx->op = op;
+
+		return 0;
+	}
+#endif
+
 	ctx->ctx = EVP_CIPHER_CTX_new();
 	if (!ctx->ctx)
 		return -1;
@@ -96,8 +164,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			ctx->cipher = EVP_aes_128_wrap();
 			break;
 #else
-			lwsl_err("%s: your OpenSSL lacks AES wrap apis, update it\n",
-				 __func__);
+			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -152,8 +219,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			ctx->cipher = EVP_aes_192_wrap();
 			break;
 #else
-			lwsl_err("%s: your OpenSSL lacks AES wrap apis, update it\n",
-				 __func__);
+			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -206,8 +272,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			ctx->cipher = EVP_aes_256_wrap();
 			break;
 #else
-			lwsl_err("%s: your OpenSSL lacks AES wrap apis, update it\n",
-				 __func__);
+			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -469,6 +534,11 @@ lws_genaes_crypt(struct lws_genaes_ctx *ctx,
 		 uint8_t *stream_block_16, size_t *nc_or_iv_off, int taglen)
 {
 	int n = 0, olen;
+
+#if defined(LWS_HAVE_wc_AesKeyWrap)
+	if (ctx->mode == LWS_GAESM_KW)
+		return lws_genaes_wolfssl_kw(ctx, in, len, out);
+#endif
 
 	if (ctx->mode == LWS_GAESM_CBC)
 		return lws_genaes_cbc_crypt(ctx, in, len, out,

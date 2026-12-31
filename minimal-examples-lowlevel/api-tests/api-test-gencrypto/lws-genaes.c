@@ -1732,6 +1732,121 @@ test_genaes_cbc_padding(void)
 	return 0;
 }
 
+/*
+ * RFC3394 key wrap, on the backends that have it: the RFC's own 4.1 and 4.6
+ * test vectors.  Wrapping is deterministic, so what we make has to match the
+ * vector, the vector has to unwrap to the key, and a vector with one bit
+ * changed must not unwrap at all.
+ */
+#if defined(LWS_WITH_GNUTLS) || defined(LWS_HAVE_wc_AesKeyWrap) || \
+    (defined(LWS_WITH_MBEDTLS) && !defined(LWS_HAVE_MBEDTLS_V4) && \
+     defined(LWS_HAVE_mbedtls_internal_aes_encrypt)) || \
+    (!defined(LWS_WITH_MBEDTLS) && !defined(LWS_WITH_BORINGSSL) && \
+     defined(LWS_HAVE_EVP_aes_128_wrap))
+#define LWS_TEST_GENAES_KW
+
+static const uint8_t kw_kek[] = {
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+	0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+}, kw_key[] = {
+	0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+	0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+}, kw_128_128[] = {
+	0x1f, 0xa6, 0x8b, 0x0a, 0x81, 0x12, 0xb4, 0x47,
+	0xae, 0xf3, 0x4b, 0xd8, 0xfb, 0x5a, 0x7b, 0x82,
+	0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5
+}, kw_256_256[] = {
+	0x28, 0xc9, 0xf4, 0x04, 0xc4, 0xb8, 0x10, 0xf4,
+	0xcb, 0xcc, 0xb3, 0x5c, 0xfb, 0x87, 0xf8, 0x26,
+	0x3f, 0x57, 0x86, 0xe2, 0xd8, 0x0e, 0xd3, 0x26,
+	0xcb, 0xc7, 0xf0, 0xe7, 0x1a, 0x99, 0xf4, 0x3b,
+	0xfb, 0x98, 0x8b, 0x9b, 0x7a, 0x02, 0xdd, 0x21
+};
+
+/* returns 0 if the wrap / unwrap of len bytes of in worked, leaving it in out */
+
+static int
+test_genaes_kw_one(enum enum_aes_operation op, size_t kek_len,
+		   const uint8_t *in, size_t len, uint8_t *out)
+{
+	struct lws_gencrypto_keyelem e;
+	struct lws_genaes_ctx ctx;
+	int n;
+
+	e.buf = (uint8_t *)kw_kek;
+	e.len = (uint32_t)kek_len;
+
+	if (lws_genaes_create(&ctx, op, LWS_GAESM_KW, &e, 0, NULL)) {
+		lwsl_err("%s: lws_genaes_create failed\n", __func__);
+
+		return -1;
+	}
+
+	n = lws_genaes_crypt(&ctx, in, len, out, NULL, NULL, NULL, 0);
+
+	return lws_genaes_destroy(&ctx, NULL, 0) || n;
+}
+
+static int
+test_genaes_kw(void)
+{
+	static const struct {
+		const uint8_t	*wrapped;
+		size_t		len;	/* of the key and of the kek */
+	} v[] = {
+		{ kw_128_128, 16 },
+		{ kw_256_256, 32 },
+	};
+	uint8_t res[sizeof(kw_256_256)], bad[sizeof(kw_256_256)];
+	unsigned int n;
+
+	for (n = 0; n < LWS_ARRAY_SIZE(v); n++) {
+		size_t wl = v[n].len + 8;
+
+		if (test_genaes_kw_one(LWS_GAESO_ENC, v[n].len, kw_key,
+				       v[n].len, res) ||
+		    lws_timingsafe_bcmp(res, v[n].wrapped, (uint32_t)wl)) {
+			lwsl_err("%s: %d: wrap failed\n", __func__, (int)n);
+
+			return -1;
+		}
+
+		memset(res, 0, sizeof(res));
+		if (test_genaes_kw_one(LWS_GAESO_DEC, v[n].len, v[n].wrapped,
+				       wl, res) ||
+		    lws_timingsafe_bcmp(res, kw_key, (uint32_t)v[n].len)) {
+			lwsl_err("%s: %d: unwrap failed\n", __func__, (int)n);
+
+			return -1;
+		}
+
+		memcpy(bad, v[n].wrapped, wl);
+		bad[wl - 1] ^= 1;
+		if (!test_genaes_kw_one(LWS_GAESO_DEC, v[n].len, bad, wl,
+					res)) {
+			lwsl_err("%s: %d: altered key unwrapped\n", __func__,
+				 (int)n);
+
+			return -1;
+		}
+	}
+
+	/* nothing but whole 64-bit blocks can be wrapped */
+
+	if (!test_genaes_kw_one(LWS_GAESO_ENC, 16, kw_key, 20, res)) {
+		lwsl_err("%s: wrapped a ragged key\n", __func__);
+
+		return -1;
+	}
+
+	return 0;
+}
+#endif
+
 int
 test_genaes(struct lws_context *context)
 {
@@ -1787,6 +1902,10 @@ test_genaes(struct lws_context *context)
 		goto bail;
 	if (test_genaes_cbc_padding())
 		goto bail;
+#if defined(LWS_TEST_GENAES_KW)
+	if (test_genaes_kw())
+		goto bail;
+#endif
 
 	/* end */
 
