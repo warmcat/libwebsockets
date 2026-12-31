@@ -146,7 +146,8 @@ struct lws_genaes_ctx {
  * Creates an AES context with a key associated with it, formed from
  * the key elements in \p el.
  *
- * Returns 0 for OK or nonzero for error.
+ * Returns 0 for OK or nonzero for error: -2 if the tls library lws was built
+ * with has no such mode, which is not the same for every build of it.
  *
  * This and related APIs operate identically with OpenSSL or mbedTLS backends.
  */

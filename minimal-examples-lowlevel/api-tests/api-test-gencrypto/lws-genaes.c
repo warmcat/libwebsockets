@@ -1259,7 +1259,12 @@ lws_genaes_run_gcm_hex_case(const struct lws_genaes_gcm_hex_case *tc)
 	e.buf = key;
 	e.len = (uint32_t)key_len;
 
-	if (lws_genaes_create(&ctx, LWS_GAESO_ENC, LWS_GAESM_GCM, &e, 0, NULL)) {
+	n = lws_genaes_create(&ctx, LWS_GAESO_ENC, LWS_GAESM_GCM, &e, 0, NULL);
+	if (n == -2) {
+		lwsl_notice("%s: GCM unsupported\n", __func__);
+		return 0;
+	}
+	if (n) {
 		lwsl_err("%s: %s enc create failed\n", __func__, tc->name);
 		return -1;
 	}
