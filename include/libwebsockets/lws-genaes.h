@@ -198,7 +198,9 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen);
  * \param iv_or_nonce_ctr_or_data_unit_16: NULL, iv, nonce_ctr16, or data_unit16
  * \param stream_block_16: NULL, or 16-byte stream block (CTR), or tag (GCM)
  * \param nc_or_iv_off: NULL or pointer to nc, or iv_off
- * \param taglen: length of tag
+ * \param taglen: length of tag, for GCM 4 to 16 bytes.  wolfSSL has its own
+ *		  floor, 12 unless it was built with another
+ *		  WOLFSSL_MIN_AUTH_TAG_SZ, and a shorter tag is refused there
  *
  * Encrypts or decrypts using the AES mode set when the ctx was created.
  * The last three arguments have different meanings depending on the mode:

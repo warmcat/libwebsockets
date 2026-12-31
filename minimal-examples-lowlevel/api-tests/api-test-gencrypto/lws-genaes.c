@@ -1267,7 +1267,12 @@ lws_genaes_run_gcm_hex_case(const struct lws_genaes_gcm_hex_case *tc)
 	e.buf = key;
 	e.len = (uint32_t)key_len;
 
-	if (lws_genaes_create(&ctx, LWS_GAESO_ENC, LWS_GAESM_GCM, &e, 0, NULL)) {
+	n = lws_genaes_create(&ctx, LWS_GAESO_ENC, LWS_GAESM_GCM, &e, 0, NULL);
+	if (n == -2) {
+		lwsl_notice("%s: GCM unsupported\n", __func__);
+		return 0;
+	}
+	if (n) {
 		lwsl_err("%s: %s enc create failed\n", __func__, tc->name);
 		return -1;
 	}
@@ -1413,6 +1418,14 @@ test_genaes_branch_matrix(void)
 		  "13836338abcfc03b89dd93f1dd691b01",
 		  "b13b49e06b9e615a86d4c17ac10da212",
 		  "ac8af4dc584da9a6" },
+		/* the same with 12 bytes of its tag */
+		{ "gcm128-kat-12",
+		  "af2904e234458af8ce0d616866c981fc",
+		  "ef6381fdeb7877845f46edcd",
+		  "41946f4a8304875ab3db0dec08d6c990",
+		  "13836338abcfc03b89dd93f1dd691b01",
+		  "b13b49e06b9e615a86d4c17ac10da212",
+		  "ac8af4dc584da9a6db922850" },
 		{ "gcm192-empty",
 		  "aa740abfadcda779220d3b406c5d7ec09a77fe9d94104539",
 		  "ab2265b4c168955561f04315",
@@ -1457,11 +1470,20 @@ test_genaes_branch_matrix(void)
 		}
 	}
 
-	for (n = 0; n < LWS_ARRAY_SIZE(gcm_cases); n++)
+	for (n = 0; n < LWS_ARRAY_SIZE(gcm_cases); n++) {
+#if defined(USE_WOLFSSL) && defined(WOLFSSL_MIN_AUTH_TAG_SZ)
+		/*
+		 * wolfSSL has its own floor for the tag, 12 bytes unless it
+		 * was built otherwise
+		 */
+		if (strlen(gcm_cases[n].tag_hex) < 2 * WOLFSSL_MIN_AUTH_TAG_SZ)
+			continue;
+#endif
 		if (lws_genaes_run_gcm_hex_case(&gcm_cases[n])) {
 			lwsl_err("%s: gcm_cases[%d] failed\n", __func__, n);
 			return -1;
 		}
+	}
 
 	for (n = 0; n < LWS_ARRAY_SIZE(padding_cases); n++)
 		if (lws_genaes_run_padding_hex_case(&padding_cases[n])) {

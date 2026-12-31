@@ -35,6 +35,18 @@
  * lws convention of 0 for success.
  */
 
+/*
+ * The shortest GCM tag we take is 4 bytes, like the other backends (C-362).
+ * wolfSSL has a floor of its own that it was built with, 12 bytes unless told
+ * otherwise: it would make a shorter tag, but never check one.
+ */
+#if defined(USE_WOLFSSL) && defined(WOLFSSL_MIN_AUTH_TAG_SZ) && \
+    WOLFSSL_MIN_AUTH_TAG_SZ > 4
+#define LWS_GENAES_GCM_TAG_MIN WOLFSSL_MIN_AUTH_TAG_SZ
+#else
+#define LWS_GENAES_GCM_TAG_MIN 4
+#endif
+
 int
 lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 		  enum enum_aes_modes mode, struct lws_gencrypto_keyelem *el,
@@ -53,12 +65,13 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 	 * nothing from Update: it keeps all it is given and writes the lot at
 	 * Final, however much that is.  We return each piece as it is given,
 	 * and have no buffer for Final to fill (it would overrun the scratch
-	 * one in lws_genaes_destroy()), so there is no GCM with this wolfSSL.
+	 * one in lws_genaes_destroy()), so there is no GCM with this wolfSSL:
+	 * -2 is what an unsupported mode gets.
 	 */
 	if (mode == LWS_GAESM_GCM) {
 		lwsl_err("%s: GCM needs wolfSSL --enable-aesgcm-stream\n",
 			 __func__);
-		return -1;
+		return -2;
 	}
 #endif
 
@@ -372,10 +385,15 @@ lws_genaes_openssl_init(struct lws_genaes_ctx *ctx, const uint8_t *iv)
 		n = EVP_EncryptInit_ex(ctx->ctx, NULL, NULL, ctx->k->buf, iv);
 		break;
 	case LWS_GAESO_DEC:
-		if (ctx->mode == LWS_GAESM_GCM)
-			EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_TAG,
-					    ctx->taglen, ctx->tag);
 		n = EVP_DecryptInit_ex(ctx->ctx, NULL, NULL, ctx->k->buf, iv);
+		/*
+		 * The tag to check against goes in after the key and iv:
+		 * wolfSSL puts the tag length back to 16 when it is given
+		 * those, so a shorter tag set before them never matches.
+		 */
+		if (n && ctx->mode == LWS_GAESM_GCM)
+			n = EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_TAG,
+						ctx->taglen, ctx->tag) == 1;
 		break;
 	}
 
@@ -482,7 +500,8 @@ lws_genaes_crypt(struct lws_genaes_ctx *ctx,
 			 * Same bound as the mbedtls backend (C-362).
 			 */
 
-			if (taglen < 4 || (size_t)taglen > sizeof(ctx->tag)) {
+			if (taglen < LWS_GENAES_GCM_TAG_MIN ||
+			    (size_t)taglen > sizeof(ctx->tag)) {
 				lwsl_err("%s: bad taglen %d\n", __func__,
 					 taglen);
 
