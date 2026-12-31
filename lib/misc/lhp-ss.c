@@ -473,12 +473,25 @@ lws_lhp_ss_browse_filter(struct lws_context *cx,
 
 	if (cx->dlo_asset_l1 && strncmp(url, "file://", 7)) {
 		const void *d;
-		size_t l;
+		size_t l = 0;
+		int hit, r = 0;
 
-		if (!lws_cache_item_get(cx->dlo_asset_l1, url, &d, &l)) {
+		/*
+		 * The document is the cache's.  Another service thread may
+		 * replace or expire it once the cache is not locked: our
+		 * copy of it is taken while it is.
+		 */
+
+		lws_cache_lock(cx->dlo_asset_l1); /* ------------- cache { */
+		hit = !lws_cache_item_get(cx->dlo_asset_l1, url, &d, &l);
+		if (hit)
+			r = lws_buflist_append_segment(&m->flow.bl, d, l) < 0;
+		lws_cache_unlock(cx->dlo_asset_l1); /* ------------ } cache */
+
+		if (hit) {
 			m->from_cache = 1;
 
-			if (lws_buflist_append_segment(&m->flow.bl, d, l) < 0)
+			if (r)
 				goto bail2;
 
 			m->flow.state = LWSDLOFLOW_STATE_READ_COMPLETED;

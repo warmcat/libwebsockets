@@ -757,6 +757,16 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 	lws_cookie_lower(cache_name, c->l[CE_DOMAIN]);
 
 	/*
+	 * The jar is shared by all the service threads.  What it holds for
+	 * this name is only ours to look at while its lock is held: another
+	 * thread may replace or expire it.  And nobody may store a cookie of
+	 * this name between our deciding what may happen to the old one, and
+	 * doing it.  So the lock is held from here until ours is stored.
+	 */
+
+	lws_cache_lock(l1); /* -------------------------------------- l1 { */
+
+	/*
 	 * RFC 6265bis 5.7: a plaintext response may not replace, or delete, a
 	 * Secure cookie of the same name, domain and path
 	 */
@@ -765,7 +775,7 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 	    !lws_cookie_parse_nsc(&old, po, psize) && old.f[CE_SECURE]) {
 		lwsl_notice("%s: plaintext may not overwrite Secure cookie\n",
 			    __func__);
-		goto exit;
+		goto exit_unlock;
 	}
 
 	/*
@@ -804,7 +814,7 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 		lwsl_cookie("%s: dropping already-expired cookie\n", __func__);
 		(void)lws_cache_item_remove(l1, cache_name);
 		ret = 0;
-		goto exit;
+		goto exit_unlock;
 	}
 
 	size += c->l[CE_NAME] + c->l[CE_VALUE] + c->l[CE_DOMAIN] + c->l[CE_PATH];
@@ -813,7 +823,7 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 		lwsl_err("%s: OOM\n", __func__);
 
 		ret = -1;
-		goto exit;
+		goto exit_unlock;
 	}
 
 	lws_snprintf(cookie_string, size, LWS_COOKIE_NSC_FORMAT,
@@ -845,7 +855,7 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 					strlen(cookie_string),
 					expiry_us, NULL)) {
 		ret = -1;
-		goto exit;
+		goto exit_unlock;
 	}
 
 #if defined(LWS_COOKIE_DEBUG)
@@ -862,6 +872,9 @@ lws_cookie_write_nsc(struct lws *wsi, struct lws_cookie *c)
 			 cache_name, (unsigned long long)size);
 	}
 #endif
+
+exit_unlock:
+	lws_cache_unlock(l1); /* ------------------------------------- } l1 */
 
 exit:
 	lws_free(cookie_string);

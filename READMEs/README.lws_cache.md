@@ -143,6 +143,22 @@ Apis are provided to get the blob related to a specific key, if it exists at
 any cache layer.  Again this should use L1, it will bring a copy of the item
 into L1 if one is not already there, so it can be accessed from heap.
 
+The pointer you get is into the cache, not to a copy.  It is good until you
+return to the event loop.  If other service threads may use the same cache
+(`LWS_MAX_SMP` > 1), one of them may destroy the item as soon as the call
+returns, so hold the cache lock until you are done with it:
+
+```
+	lws_cache_lock(cache);
+	if (!lws_cache_item_get(cache, key, &data, &size) &&
+	    size <= sizeof(mine))
+		memcpy(mine, data, size);
+	lws_cache_unlock(cache);
+```
+
+Only copy or look at the payload while holding it; don't call other lws apis.
+The same goes for the results of a lookup, below.
+
 ## Lookup with wildcards
 
 ```

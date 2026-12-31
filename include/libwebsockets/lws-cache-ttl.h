@@ -93,7 +93,9 @@ lws_cache_unlock(struct lws_cache_ttl_lru *cache);
  * \param expiry: the usec time that the object will autodestroy, in the time of
  *		  the cache's service thread (info.tsi): that is lws_now_usecs()
  *		  unless the app gives the time with lws_service_set_now()
- * \param ppay: NULL, or a pointer to a void * to be set to the L1 payload
+ * \param ppay: NULL, or a pointer to a void * to be set to the L1 payload.  As
+ *		with lws_cache_item_get(), if other service threads may use the
+ *		same cache it is only good while lws_cache_lock() is held
  *
  * If an item with the key already exists, it is destroyed before allocating a
  * new one.
@@ -160,7 +162,9 @@ typedef struct lws_cache_match {
  * The results pointer is only valid until the next call on the cache: getting
  * a listed item that is not in L1 writes it there, which may evict the result
  * set itself, or an item it names, which also destroys the result set.  So
- * copy the results before getting the items they list.
+ * copy the results before getting the items they list.  As with
+ * lws_cache_item_get(), if other service threads may use the same cache,
+ * hold lws_cache_lock() from before this call until you have the copy.
  *
  * Returns 0 if proceeded alright, or nonzero if error.  If there was an error,
  * any partial results set has been deallocated cleanly before returning.
@@ -183,6 +187,11 @@ lws_cache_lookup(struct lws_cache_ttl_lru *cache, const char *wildcard_key,
  *
  * Notice the cache payload is a blob of the given size.  If you are storing
  * strings, there is no NUL termination unless you stored them with it.
+ *
+ * \p pdata points into the cache, not at a copy.  With LWS_MAX_SMP > 1, if
+ * other service threads may use the same cache, it is only good while
+ * lws_cache_lock() is held: take that before this call and keep it until you
+ * are done with the payload, eg, have copied it.
  *
  * Returns 0 if successful.
  */
