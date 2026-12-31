@@ -2067,6 +2067,83 @@ bail:
  * be rejected cleanly.
  */
 
+/*
+ * ECDH-ES encryption to a peer public key that is not a point on its curve:
+ * the encrypt makes its ephemeral key first, and then has to refuse the peer's.
+ * It must fail, and leave nothing of the ephemeral key behind: a failed
+ * lws_jwe_encrypt() once cleared the recipient slot holding it without freeing
+ * it, which only LeakSanitizer shows.
+ */
+static int
+test_ecdhes_encrypt_bad_peer(struct lws_context *context)
+{
+	char temp[3072], peer[512], *p;
+	int n, ret = -1, temp_len = sizeof(temp);
+	struct lws_jwe jwe;
+
+#if defined(LWS_WITH_BEARSSL)
+	(void)context;
+	lwsl_notice("%s: skipped on BearSSL (no AES Key Wrap pieces)\n",
+		    __func__);
+	return 0;
+#endif
+
+	/* the P-256 test key, with the first char of its y changed */
+
+	lws_strncpy(peer, ecdhes_t1_peer_p256_public_key, sizeof(peer));
+	p = strstr(peer, "\"y\":\"");
+	if (!p)
+		return -1;
+	p[5] = p[5] == 'A' ? 'B' : 'A';
+
+	lws_jwe_init(&jwe, context);
+
+	if (lws_jws_dup_element(&jwe.jws.map, LJWS_JOSE,
+				lws_concat_temp(temp, temp_len), &temp_len,
+				ecdhes_t1_jose_hdr_es_128,
+				strlen(ecdhes_t1_jose_hdr_es_128), 0))
+		goto bail;
+
+	if (lws_jwe_parse_jose(&jwe.jose, ecdhes_t1_jose_hdr_es_128,
+			       (int)strlen(ecdhes_t1_jose_hdr_es_128),
+			       lws_concat_temp(temp, temp_len), &temp_len) < 0) {
+		lwsl_err("%s: JOSE parse failed\n", __func__);
+		goto bail;
+	}
+
+	if (lws_jwk_import(&jwe.jwk, NULL, NULL, peer, strlen(peer)) < 0) {
+		/* refusing the key at import is as good */
+		ret = 0;
+		goto bail;
+	}
+
+	if (lws_jws_dup_element(&jwe.jws.map, LJWE_CTXT,
+				lws_concat_temp(temp, temp_len), &temp_len,
+				ecdhes_t1_plaintext,
+				strlen(ecdhes_t1_plaintext),
+				lws_gencrypto_padded_length(LWS_AES_CBC_BLOCKLEN,
+						strlen(ecdhes_t1_plaintext))))
+		goto bail;
+
+	n = lws_jwe_encrypt(&jwe, lws_concat_temp(temp, temp_len), &temp_len);
+	if (n >= 0) {
+		lwsl_err("%s: encrypted to a point off the curve\n", __func__);
+		goto bail;
+	}
+
+	ret = 0;
+
+bail:
+	lws_jwe_destroy(&jwe);
+	if (ret)
+		lwsl_err("%s: selftest failed +++++++++++++++++++\n",
+			 __func__);
+	else
+		lwsl_notice("%s: selftest OK\n", __func__);
+
+	return ret;
+}
+
 static int
 test_ecdhes_ekey_oversize(struct lws_context *context)
 {
@@ -3020,6 +3097,10 @@ test_jwe(struct lws_context *context)
 	n |= test_ecdhes_t1(context, ecdhes_t1_jose_hdr_esakw256_256,
 			    ecdhes_t1_peer_p256_public_key,
 			    ecdhes_t1_peer_p256_private_key) < 0;
+
+	/* an encrypt that fails after making its ephemeral key frees it */
+
+	n |= test_ecdhes_encrypt_bad_peer(context) < 0;
 
 	/* F-029: oversized attacker EKEY must be rejected on decrypt */
 
