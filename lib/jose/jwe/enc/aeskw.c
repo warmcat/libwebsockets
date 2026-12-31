@@ -96,11 +96,11 @@ lws_jwe_encrypt_aeskw_cbc_hs(struct lws_jwe *jwe, char *temp, int *temp_len)
 	/* 2) Encrypt the JWE Encrypted Key: RFC3394 Key Wrap uses 64 bit blocks
 	 *    and 128-bit input key*/
 
-	if (lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_KW,
-			      jwe->jws.jwk->e, 1, NULL)) {
-
+	n = lws_genaes_create(&aesctx, LWS_GAESO_ENC, LWS_GAESM_KW,
+			      jwe->jws.jwk->e, 1, NULL);
+	if (n) {
 		lwsl_notice("%s: lws_genaes_create\n", __func__);
-		return -1;
+		return lws_jwe_ret_unsupported(n);
 	}
 
 	/* tag size is determined by enc cipher key length */
@@ -170,11 +170,11 @@ lws_jwe_auth_and_decrypt_aeskw_cbc_hs(struct lws_jwe *jwe)
 
 	/* 1) Decrypt the JWE Encrypted Key to get the raw MAC / CEK */
 
-	if (lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_KW,
-			      jwe->jws.jwk->e, 1, NULL)) {
-
+	n = lws_genaes_create(&aesctx, LWS_GAESO_DEC, LWS_GAESM_KW,
+			      jwe->jws.jwk->e, 1, NULL);
+	if (n) {
 		lwsl_notice("%s: lws_genaes_create\n", __func__);
-		return -1;
+		return lws_jwe_ret_unsupported(n);
 	}
 
 	/*

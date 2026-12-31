@@ -25,6 +25,15 @@
 #define LWS_AESGCM_IV 12
 #define LWS_AESGCM_TAG 16
 
+/*
+ * What a JWE step returns when what it called failed with _n: -2 if that said
+ * the tls library has no such algorithm or mode, as lws_genaes_create() does,
+ * and -1 for any other failure.  lws_jwe_encrypt() and
+ * lws_jwe_auth_and_decrypt() pass the -2 on to their caller, who can then
+ * tell "not in this build" from a bad key or a bad JWE.
+ */
+#define lws_jwe_ret_unsupported(_n) ((_n) == -2 ? -2 : -1)
+
 /* jwe-rsa-aescbc.c */
 
 int
