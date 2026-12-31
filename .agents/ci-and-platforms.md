@@ -347,7 +347,29 @@ platforms" of one backend's dimension is usually a version split.
      which older wolfSSL lacks, and a single-label name is refused;
    - before 5.8.2 there is no RSA-PSS on an `EVP_PKEY_CTX`: lws builds,
      and its PSS sign and verify fail;
-   - `lws_x509_create_cert()` is not implemented on it.
+   - `lws_x509_create_cert()` is not implemented on it;
+   - an api being there and returning success does not mean it did
+     anything: `EVP_PKEY_CTX_set_rsa_oaep_md()` is accepted and its
+     `EVP_PKEY_encrypt()` / `decrypt()` do SHA-1 OAEP regardless, and a
+     private key operation on an RSA with a zero d "works".  Only a
+     known answer made by another library shows it: a round trip passes;
+   - what the EVP layer lacks is often in wolfCrypt under its own name:
+     RFC3394 key wrap is `wc_AesKeyWrap()` (`--enable-aeskeywrap`), there
+     is no `EVP_aes_128_wrap()`;
+   - giving a GCM ctx its key and iv puts its tag length back to 16, so
+     the tag to check goes in after them; and tags under
+     `WOLFSSL_MIN_AUTH_TAG_SZ` (12) can be made but never checked;
+   - a point set straight into an `EC_KEY`'s `pub_key` member does not
+     reach the wolfCrypt key behind it: a public-only key made that way
+     can't become an `EVP_PKEY`.  `EC_KEY_set_public_key()` does it;
+   - its own `--enable-libwebsockets` defines `OPENSSL_NO_EC`: lws then
+     leaves out the server's ECDH curve setup and the ACME ECDSA CSR, but
+     not `lws_genec`, which works on it.
+ - **`api-test-gencrypto` was not built on wolfSSL until 2026-12**, and
+   JOSE / COSE / GENCRYPTO are in no Sai wolfSSL build: a "passing"
+   wolfSSL run says nothing about them.  `api-test-jose` and
+   `api-test-cose` still fail there on EdDSA (not implemented for
+   wolfSSL) and RSA-OAEP-256.
  - **Reproducing Sai's wolfSSL build**: it is configured as
    `READMEs/README.quic.md` says, and runs the tests.  Where there are
    no autotools, wolfSSL's cmake build with `-DWOLFSSL_USER_SETTINGS=yes
