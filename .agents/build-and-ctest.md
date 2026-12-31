@@ -213,6 +213,13 @@
    (eg `-R "quic|h3"` takes `ki_hc_srv`) fails it by construction, and
    `--repeat until-fail` does the same to fixtures.  Check with the full
    suite, or loop ctest runs instead of `--repeat`.
+ - **Never put `st_` in a `-R` regex to "bring the fixtures".**  ctest
+   adds the setup and the cleanup of every fixture a selected test
+   requires by itself.  Naming `st_` starts all of them, and the ones no
+   selected test requires get no `ki_*`: 14 servers stayed alive after
+   each such run, in trees that were deleted since, and the next full run
+   failed exactly those 14 `ki_*` while its tests passed against the old
+   servers.  After any filtered run, `ps` for `<tree>/bin/` leftovers.
  - **Load-only failures are real bugs.**  Sai runs every test under
    `ctest -j8`.  To reproduce, run CPU burners (`while :; do :; done`
    loops, killed by PID afterwards) and loop the single test binary 30 to
