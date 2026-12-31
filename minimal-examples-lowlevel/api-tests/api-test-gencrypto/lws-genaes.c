@@ -1464,6 +1464,21 @@ test_genaes_branch_matrix(void)
 		if (basic_cases[n].mode == LWS_GAESM_XTS)
 			continue;
 #endif
+#if defined(USE_WOLFSSL)
+		/* wolfSSL only has the modes it was built with */
+#if !defined(LWS_HAVE_EVP_aes_128_xts)
+		if (basic_cases[n].mode == LWS_GAESM_XTS)
+			continue;
+#endif
+#if !defined(LWS_HAVE_EVP_aes_128_ecb)
+		if (basic_cases[n].mode == LWS_GAESM_ECB)
+			continue;
+#endif
+#if !defined(LWS_HAVE_EVP_aes_128_ctr)
+		if (basic_cases[n].mode == LWS_GAESM_CTR)
+			continue;
+#endif
+#endif
 		if (lws_genaes_run_hex_case(&basic_cases[n])) {
 			lwsl_err("%s: basic_cases[%d] failed\n", __func__, n);
 			return -1;

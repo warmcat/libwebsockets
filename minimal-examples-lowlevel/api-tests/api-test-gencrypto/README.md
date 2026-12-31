@@ -6,7 +6,8 @@ which works the same whatever the tls backend is.
 ## RSA-PSS coverage
 
 `lws-genrsa.c` contains an RSA-PSS section covering the JWS `PS256`, `PS384`
-and `PS512` algs, which runs on every tls backend.  For each alg it
+and `PS512` algs, which runs on every tls backend except wolfSSL before 5.8.2,
+which has no RSA-PSS lws can use.  For each alg it
 
  - signs and verifies a round trip with the generic RSA apis in
    `LGRSAM_PKCS1_OAEP_PSS` mode (PSS salts randomly, so a signature we make
