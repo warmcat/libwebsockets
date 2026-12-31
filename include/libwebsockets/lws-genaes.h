@@ -154,7 +154,8 @@ struct lws_genaes_ctx {
  * and reports the plaintext length without it (see lws_genaes_final()).  It
  * is refused for LWS_GAESM_ECB, and ignored by the stream and AEAD modes.
  *
- * Returns 0 for OK or nonzero for error.
+ * Returns 0 for OK or nonzero for error: -2 if the tls library lws was built
+ * with has no such mode, which is not the same for every build of it.
  *
  * This and related APIs operate identically with OpenSSL or mbedTLS backends.
  */

@@ -104,7 +104,8 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 		  enum enum_aes_modes mode, struct lws_gencrypto_keyelem *el,
 		  enum enum_aes_padding padding, void *engine)
 {
-	int n = 0;
+	/* -2 is what a mode this tls library doesn't have gets */
+	int n = 0, ret = -1;
 
 	ctx->ctx = NULL;
 	ctx->mode = mode;
@@ -165,6 +166,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			break;
 #else
 			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
+			ret = -2;
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -220,6 +222,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			break;
 #else
 			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
+			ret = -2;
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -273,6 +276,7 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 			break;
 #else
 			lwsl_err("%s: " LWS_GENAES_NO_KW "\n", __func__);
+			ret = -2;
 			goto bail;
 #endif
 		case LWS_GAESM_CBC:
@@ -363,7 +367,8 @@ lws_genaes_create(struct lws_genaes_ctx *ctx, enum enum_aes_operation op,
 bail:
 	EVP_CIPHER_CTX_free(ctx->ctx);
 	ctx->ctx = NULL;
-	return -1;
+
+	return ret;
 }
 
 int
