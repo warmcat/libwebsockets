@@ -927,6 +927,16 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    interface names like "lo") is refused unless
    `.ss_proxy_tcp_allow_remote` is set.  The tcp link has no client
    authentication.
+ - **A stream's state callback may connect again from inside
+   DISCONNECTED or UNREACHABLE**, while the old wsi is still inside
+   `__lws_close_free_wsi()`: the handle then has a new wsi and the old
+   one still points at the handle.  Whatever reaches a handle through a
+   closing wsi must check `h->wsi == wsi` before clearing `h->wsi` or
+   telling the handle anything; the ss protocol handlers and the close
+   path both do (api-test-ss-reconnect-in-state).  The same callbacks
+   come from inside `lws_ss_destroy()`: there `lws_ss_client_connect()`
+   and `lws_ss_request_tx()` return DESTROY_ME and start nothing.  sspc
+   only reconnects its proxy link from a sul, so it has no equivalent.
  - Server `LWSSSCS_SERVER_UPGRADE` goes to the accepted stream: CREATING,
    CONNECTING, SERVER_UPGRADE, CONNECTED.
  - A body-carrying SS method with a tx callback but no known length is
