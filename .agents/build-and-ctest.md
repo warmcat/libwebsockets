@@ -136,6 +136,10 @@
 
 ## Running ctest
 
+ - **`ctest -E <regex>` drops fixtures it matches by name**, and the tests
+   needing them then fail for want of their peer: `-E dns` takes
+   `st_tf_dns` away from `ss-tf`.  Rerun a failure from a filtered run by
+   itself (`-R '^ss-tf$'` brings its fixtures) before believing it.
  - **Watch for stale fixtures.**  The fixture scripts
    (`scripts/ctest-background*.sh`) keep each fixture's pid and log under
    its own build tree's `Testing/fixtures/`.  But a killed or interrupted
