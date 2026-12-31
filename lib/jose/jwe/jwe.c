@@ -513,9 +513,20 @@ bail:
 
 	if (ret) {
 		if (jwe->jose.recipients >= 0 && jwe->jose.recipients <
-				(int)LWS_ARRAY_SIZE(jwe->jose.recipient))
-			memset(&jwe->jose.recipient[jwe->jose.recipients], 0,
-			       sizeof(jwe->jose.recipient[0]));
+				(int)LWS_ARRAY_SIZE(jwe->jose.recipient)) {
+			struct lws_jws_recpient *r =
+				&jwe->jose.recipient[jwe->jose.recipients];
+
+			/*
+			 * The attempt can have left keys in the slot, eg, the
+			 * ephemeral one ECDH-ES makes, with its private part
+			 * if it failed early: they go before the slot is
+			 * cleared, nothing else points to them.
+			 */
+			lws_jwk_destroy(&r->jwk_ephemeral);
+			lws_jwk_destroy(&r->jwk);
+			memset(r, 0, sizeof(*r));
+		}
 	} else
 		jwe->jose.recipients++;
 
