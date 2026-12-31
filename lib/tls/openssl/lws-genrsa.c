@@ -412,10 +412,14 @@ cleanup_1:
  * for JWE "RSA-OAEP-256", has to be selected on an EVP_PKEY_CTX, the only
  * path used on OpenSSL 3.  A backend that can't select it there must fail
  * the operation rather than quietly use SHA-1.
+ *
+ * wolfSSL is one that can't, although it has EVP_PKEY_CTX_set_rsa_oaep_md()
+ * and it reports success: its EVP_PKEY_encrypt() and EVP_PKEY_decrypt() do
+ * OAEP with SHA-1 whatever digest they were told to use.
  */
 
 #if defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM) || \
-    defined(LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md)
+    (defined(LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md) && !defined(USE_WOLFSSL))
 #define LWS_GENRSA_EVP_CRYPT
 #endif
 
