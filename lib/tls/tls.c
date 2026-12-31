@@ -24,6 +24,20 @@
 
 #include "private-lib-core.h"
 #include "private-lib-tls.h"
+
+/*
+ * The server's ALPN api came with OpenSSL 1.0.2.  wolfSSL claims an older
+ * OpenSSL, eg, 1.0.1 with OPENSSL_ALL, but has the api in some builds: then
+ * the build found it.
+ */
+#if defined(OPENSSL_VERSION_NUMBER) && \
+    (OPENSSL_VERSION_NUMBER >= 0x10002000L || \
+     (defined(LWS_HAVE_SSL_CTX_set_alpn_select_cb) && \
+      defined(LWS_HAVE_SSL_select_next_proto) && \
+      defined(LWS_HAVE_SSL_get0_alpn_selected)))
+#define LWS_OPENSSL_HAS_ALPN
+#endif
+
 #if defined(LWS_WITH_OPENHITLS)
 #include "openhitls/private.h"
 #endif
@@ -351,8 +365,7 @@ lws_tls_quic_confirm_peer(struct lws *wsi, char *ebuf, size_t ebuf_len)
 
 #if (!defined(LWS_WITH_MBEDTLS) && !defined(LWS_WITH_BEARSSL) && \
 	!defined(LWS_WITH_SCHANNEL) && !defined(LWS_WITH_OPENHITLS) && \
-	defined(OPENSSL_VERSION_NUMBER) && \
-				  OPENSSL_VERSION_NUMBER >= 0x10002000L)
+	defined(LWS_OPENSSL_HAS_ALPN))
 static int
 alpn_cb(SSL *s, const unsigned char **out, unsigned char *outlen,
 	const unsigned char *in, unsigned int inlen, void *arg)
@@ -648,8 +661,8 @@ lws_tls_restrict_return(struct lws *wsi)
 void
 lws_context_init_alpn(struct lws_vhost *vhost)
 {
-#if defined(LWS_WITH_MBEDTLS) || defined(LWS_WITH_BEARSSL) || (defined(OPENSSL_VERSION_NUMBER) && \
-				  OPENSSL_VERSION_NUMBER >= 0x10002000L) || \
+#if defined(LWS_WITH_MBEDTLS) || defined(LWS_WITH_BEARSSL) || \
+				  defined(LWS_OPENSSL_HAS_ALPN) || \
 				  defined(LWS_WITH_GNUTLS) || defined(LWS_WITH_OPENHITLS)
 	const char *alpn_comma = vhost->context->tls.alpn_default;
 	char alpn_tcp[64], alpn_quic[64];
@@ -706,14 +719,14 @@ lws_context_init_alpn(struct lws_vhost *vhost)
 		 "but not supported by OpenSSL 0x%lx\n",
 		 OPENSSL_VERSION_NUMBER);
 #endif
-#endif // OPENSSL_VERSION_NUMBER >= 0x10002000L
+#endif // LWS_OPENSSL_HAS_ALPN
 }
 
 int
 lws_tls_server_conn_alpn(struct lws *wsi)
 {
-#if defined(LWS_WITH_MBEDTLS) || defined(LWS_WITH_BEARSSL) || (defined(OPENSSL_VERSION_NUMBER) && \
-				  OPENSSL_VERSION_NUMBER >= 0x10002000L) || \
+#if defined(LWS_WITH_MBEDTLS) || defined(LWS_WITH_BEARSSL) || \
+				  defined(LWS_OPENSSL_HAS_ALPN) || \
 				  defined(LWS_WITH_GNUTLS) || defined(LWS_WITH_OPENHITLS)
 	const unsigned char *name = NULL;
 	char cstr[10];
