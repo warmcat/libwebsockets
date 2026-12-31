@@ -80,6 +80,19 @@ int
 lws_context_init_ssl_library(struct lws_context *cx,
                              const struct lws_context_creation_info *info)
 {
+#if defined(USE_WOLFSSL) && !defined(USE_OLD_CYASSL)
+	/*
+	 * The generic crypto apis need wolfSSL initialized as well, whether
+	 * or not this context does tls: before 5.9, a wolfSSL built with
+	 * WC_RNG_SEED_CB (--enable-all has it) can't seed an rng until
+	 * wolfSSL_Init() told it how, so no key can be generated and no RSA
+	 * object made.  wolfSSL counts its inits: this one is given back when
+	 * the context is destroyed.
+	 */
+	if (wolfSSL_Init() != WOLFSSL_SUCCESS)
+		lwsl_cx_err(cx, "wolfSSL_Init failed");
+#endif
+
 	if (!lws_check_opt(info->options, LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT)) {
 #if !defined(LWS_WITH_MBEDTLS) && defined(LWS_WITH_NETWORK)
 		if (!info->provided_client_ssl_ctx)
@@ -143,6 +156,11 @@ lws_context_init_ssl_library(struct lws_context *cx,
 void
 lws_context_deinit_ssl_library(struct lws_context *context)
 {
+#if defined(USE_WOLFSSL) && !defined(USE_OLD_CYASSL)
+	/* the init lws_context_init_ssl_library() always does */
+	wolfSSL_Cleanup();
+#endif
+
 	if (!lws_check_opt(context->options,
 			   LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT))
 		return;
