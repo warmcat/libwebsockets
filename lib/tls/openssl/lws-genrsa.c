@@ -36,6 +36,11 @@
  * lws convention of 0 for success.
  */
 
+#if defined(USE_WOLFSSL) && defined(LWS_HAVE_wc_RsaPublicEncrypt_ex)
+#include <wolfssl/wolfcrypt/rsa.h>
+#include <wolfssl/wolfcrypt/random.h>
+#endif
+
 static int mode_map_crypt[] = { RSA_PKCS1_PADDING, RSA_PKCS1_OAEP_PADDING },
 	   mode_map_sig[]   = { RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING };
 
@@ -445,12 +450,15 @@ cleanup_1:
  *
  * wolfSSL is one that can't, although it has EVP_PKEY_CTX_set_rsa_oaep_md()
  * and it reports success: its EVP_PKEY_encrypt() and EVP_PKEY_decrypt() do
- * OAEP with SHA-1 whatever digest they were told to use.
+ * OAEP with SHA-1 whatever digest they were told to use.  wolfCrypt underneath
+ * takes the OAEP hash, so the other hashes go straight to that.
  */
 
 #if defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM) || \
     (defined(LWS_HAVE_EVP_PKEY_CTX_set_rsa_oaep_md) && !defined(USE_WOLFSSL))
 #define LWS_GENRSA_EVP_CRYPT
+#elif defined(USE_WOLFSSL) && defined(LWS_HAVE_wc_RsaPublicEncrypt_ex)
+#define LWS_GENRSA_WOLFSSL_OAEP
 #endif
 
 #if !defined(LWS_HAVE_EVP_PKEY_GET_BN_PARAM)
@@ -461,12 +469,107 @@ rsa_legacy_crypt_ok(struct lws_genrsa_ctx *ctx)
 	    ctx->oaep_hashid == LWS_GENHASH_TYPE_SHA1)
 		return 1;
 
-#if !defined(LWS_GENRSA_EVP_CRYPT)
+#if !defined(LWS_GENRSA_EVP_CRYPT) && !defined(LWS_GENRSA_WOLFSSL_OAEP)
 	lwsl_err("%s: this tls library can only do OAEP with SHA-1\n",
 		 __func__);
 #endif
 
 	return 0;
+}
+#endif
+
+#if defined(LWS_GENRSA_WOLFSSL_OAEP)
+/*
+ * OAEP with the ctx's hash, for both the OAEP and MGF1 digests, done by
+ * wolfCrypt on the key inside the WOLFSSL_RSA: enc is nonzero to encrypt with
+ * the public key, 0 to decrypt with the private one.
+ *
+ * Returns the number of bytes written to out, or -1.
+ */
+static int
+rsa_wolfssl_oaep(struct lws_genrsa_ctx *ctx, int enc, const uint8_t *in,
+		 size_t in_len, uint8_t *out, size_t out_max)
+{
+	enum wc_HashType ht;
+	RsaKey *key;
+	int mgf, n, lend = 0, have_rng = 0;
+	WC_RNG rng;
+
+	switch (ctx->oaep_hashid) {
+	case LWS_GENHASH_TYPE_SHA256:
+		ht = WC_HASH_TYPE_SHA256;
+		mgf = WC_MGF1SHA256;
+		break;
+	case LWS_GENHASH_TYPE_SHA384:
+		ht = WC_HASH_TYPE_SHA384;
+		mgf = WC_MGF1SHA384;
+		break;
+	case LWS_GENHASH_TYPE_SHA512:
+		ht = WC_HASH_TYPE_SHA512;
+		mgf = WC_MGF1SHA512;
+		break;
+	default:
+		lwsl_err("%s: unsupported OAEP hash\n", __func__);
+		return -1;
+	}
+
+	/* the key the WOLFSSL_RSA was given has to have reached wolfCrypt */
+
+	if (!ctx->rsa || !ctx->rsa->internal || !ctx->rsa->inSet) {
+		lwsl_err("%s: no wolfCrypt key\n", __func__);
+		return -1;
+	}
+	key = (RsaKey *)ctx->rsa->internal;
+
+	if (in_len > 0x7fffffff || out_max > 0x7fffffff)
+		return -1;
+
+	/*
+	 * Encryption needs an rng for the padding.  Decryption needs one for
+	 * blinding, if wolfSSL was built to blind, which is its default: that
+	 * one belongs to the wolfCrypt key, and newer wolfSSL only gives the
+	 * key one when its own RSA apis first need it.  If it has none yet, it
+	 * borrows ours for this operation.
+	 */
+
+#if defined(WC_RSA_BLINDING)
+	lend = !enc && !key->rng;
+#endif
+
+	if (enc || lend) {
+		if (wc_InitRng(&rng))
+			return -1;
+		have_rng = 1;
+	}
+
+	if (enc)
+		n = wc_RsaPublicEncrypt_ex(in, (word32)in_len, out,
+					   (word32)out_max, key, &rng,
+					   WC_RSA_OAEP_PAD, ht, mgf, NULL, 0);
+	else {
+#if defined(WC_RSA_BLINDING)
+		if (lend)
+			key->rng = &rng;
+#endif
+		n = wc_RsaPrivateDecrypt_ex(in, (word32)in_len, out,
+					    (word32)out_max, key,
+					    WC_RSA_OAEP_PAD, ht, mgf, NULL, 0);
+#if defined(WC_RSA_BLINDING)
+		if (lend)
+			key->rng = NULL;
+#endif
+	}
+
+	if (have_rng)
+		wc_FreeRng(&rng);
+
+	if (n < 0) {
+		lwsl_err("%s: %s failed: %d\n", __func__,
+			 enc ? "encrypt" : "decrypt", n);
+		return -1;
+	}
+
+	return n;
 }
 #endif
 
@@ -509,7 +612,10 @@ lws_genrsa_public_encrypt(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 		return n;
 	}
 #endif
-#if defined(LWS_GENRSA_EVP_CRYPT)
+#if defined(LWS_GENRSA_WOLFSSL_OAEP)
+	return rsa_wolfssl_oaep(ctx, 1, in, in_len, out,
+				(size_t)RSA_size(ctx->rsa));
+#elif defined(LWS_GENRSA_EVP_CRYPT)
 	{
 		size_t out_len = (size_t)EVP_PKEY_size(rsa_ctx_pkey(ctx));
 
@@ -651,7 +757,21 @@ lws_genrsa_private_decrypt(struct lws_genrsa_ctx *ctx, const uint8_t *in,
 		return n;
 	}
 #endif
-#if defined(LWS_GENRSA_EVP_CRYPT)
+#if defined(LWS_GENRSA_WOLFSSL_OAEP)
+	if (rsa_wolfssl_no_private(ctx, __func__))
+		return -1;
+
+	/* the same bound on out as the other ways to decrypt have */
+
+	if (out_max < (size_t)RSA_size(ctx->rsa)) {
+		lwsl_err("%s: out_max %d too small for key\n", __func__,
+			 (int)out_max);
+
+		return -1;
+	}
+
+	return rsa_wolfssl_oaep(ctx, 0, in, in_len, out, out_max);
+#elif defined(LWS_GENRSA_EVP_CRYPT)
 	{
 		size_t out_len = out_max;
 

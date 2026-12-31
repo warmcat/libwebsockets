@@ -435,7 +435,6 @@ For the rest of the generic crypto apis and JOSE on wolfSSL:
  - AES key wrap (JWE `A128KW` and the others) needs `--enable-aeskeywrap`;
  - a GCM tag shorter than wolfSSL's own floor is refused: 12 bytes, unless it
    was built with another `WOLFSSL_MIN_AUTH_TAG_SZ`;
- - RSA-OAEP is only done with SHA-1: JWE `RSA-OAEP`, but not `RSA-OAEP-256`;
  - EdDSA is done by wolfCrypt directly, with the curves wolfSSL was built
    with: `--enable-ed25519`, `--enable-ed448`.  Without Ed25519 there is no
    EdDSA.

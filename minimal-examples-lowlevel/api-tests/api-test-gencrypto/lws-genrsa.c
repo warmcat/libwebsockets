@@ -31,10 +31,11 @@
 #endif
 
 /*
- * wolfSSL only does OAEP with SHA-1: lws refuses any other OAEP hash on it,
- * rather than let it use SHA-1 for that as well
+ * A wolfSSL where lws can't reach wolfCrypt's own OAEP only does OAEP with
+ * SHA-1: lws refuses any other OAEP hash on it, rather than let it use SHA-1
+ * for that as well
  */
-#if defined(USE_WOLFSSL)
+#if defined(USE_WOLFSSL) && !defined(LWS_HAVE_wc_RsaPublicEncrypt_ex)
 #define GENRSA_OAEP_SHA1_ONLY
 #define GENRSA_OAEP_ROUNDTRIP_HASH LWS_GENHASH_TYPE_SHA1
 #else

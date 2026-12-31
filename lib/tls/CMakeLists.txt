@@ -724,11 +724,13 @@ if (LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL)
 	CHECK_FUNCTION_EXISTS(wc_AesKeyWrap LWS_HAVE_wc_AesKeyWrap PARENT_SCOPE)
 endif()
 
-# wolfSSL's EVP layer can't be relied on for EdDSA: lws goes to wolfCrypt for
-# it, where wolfSSL was built with the curve and its key generation
+# wolfSSL's EVP layer can't be relied on for these: lws goes to wolfCrypt for
+# EdDSA, where wolfSSL was built with the curve and its key generation, and
+# for RSA-OAEP with a hash other than SHA-1
 if (LWS_WITH_WOLFSSL AND NOT LWS_WITH_CYASSL)
 	CHECK_FUNCTION_EXISTS(wc_ed25519_make_public LWS_HAVE_wc_ed25519_make_public PARENT_SCOPE)
 	CHECK_FUNCTION_EXISTS(wc_ed448_make_public LWS_HAVE_wc_ed448_make_public PARENT_SCOPE)
+	CHECK_FUNCTION_EXISTS(wc_RsaPublicEncrypt_ex LWS_HAVE_wc_RsaPublicEncrypt_ex PARENT_SCOPE)
 endif()
 
 # wolfSSL only has QUIC if it was configured with --enable-quic, which is not
