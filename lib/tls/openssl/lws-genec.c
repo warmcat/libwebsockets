@@ -230,10 +230,35 @@ bail:
 	}
 
 #if defined(USE_WOLFSSL)
-	n = wolfSSL_EC_POINT_set_affine_coordinates_GFp(ec->group,
-                                                ec->pub_key,
-                                                bn_x, bn_y,
-                                                NULL);
+	/*
+	 * wolfSSL has no EC_KEY_set_public_key_affine_coordinates(): the
+	 * point is made on its own, and given to the key once it is proven
+	 * to be on the curve.  A peer's point (eg, a JWE epk) has to be,
+	 * before any ECDH with it, or an invalid-curve attack can recover our
+	 * private key; EC_KEY_check_key() is not used on wolfSSL, so a
+	 * wolfSSL too old to have EC_POINT_is_on_curve() can't import EC keys.
+	 *
+	 * Giving the point to the key with EC_KEY_set_public_key() is what
+	 * puts it in the wolfCrypt key behind the EC_KEY too: set straight
+	 * into the EC_KEY's own point, a key with no private part has nothing
+	 * in it that an EVP_PKEY can be made from.
+	 */
+	n = 0;
+#if defined(LWS_HAVE_EC_POINT_is_on_curve)
+	{
+		const EC_GROUP *group = EC_KEY_get0_group(ec);
+		EC_POINT *pt = group ? EC_POINT_new(group) : NULL;
+
+		if (pt &&
+		    wolfSSL_EC_POINT_set_affine_coordinates_GFp(group, pt, bn_x,
+								bn_y, NULL) == 1 &&
+		    wolfSSL_EC_POINT_is_on_curve(group, pt, NULL) == 1)
+			n = EC_KEY_set_public_key(ec, pt);
+		EC_POINT_free(pt);
+	}
+#else
+	lwsl_err("%s: wolfSSL lacks EC_POINT_is_on_curve()\n", __func__);
+#endif
 #else
 	n = EC_KEY_set_public_key_affine_coordinates(ec, bn_x, bn_y);
 #endif
@@ -262,24 +287,7 @@ bail:
 		}
 	}
 
-#if defined(USE_WOLFSSL)
-	/*
-	 * On wolfSSL the key is assembled by setting its point directly and
-	 * EC_KEY_check_key() is not used on it.  A peer's point (eg, a JWE
-	 * epk) must still be proven on the curve before any ECDH with it, or
-	 * an invalid-curve attack can recover our private key, so a wolfSSL
-	 * too old to have EC_POINT_is_on_curve() can't import EC keys.
-	 */
-#if defined(LWS_HAVE_EC_POINT_is_on_curve)
-	if (wolfSSL_EC_POINT_is_on_curve(ec->group, ec->pub_key, NULL) != 1) {
-		lwsl_err("%s: EC point not on curve\n", __func__);
-		goto bail;
-	}
-#else
-	lwsl_err("%s: wolfSSL lacks EC_POINT_is_on_curve()\n", __func__);
-	goto bail;
-#endif
-#else
+#if !defined(USE_WOLFSSL)
 	if (EC_KEY_check_key(ec) != 1) {
 		lwsl_err("%s: EC_KEY_check_key fail\n", __func__);
 		goto bail;
@@ -291,10 +299,11 @@ bail:
 
 	n = EVP_PKEY_assign_EC_KEY(*pkey, ec);
 	if (n != 1) {
-		lwsl_err("%s: EVP_PKEY_set1_EC_KEY failed\n", __func__);
+		lwsl_err("%s: EVP_PKEY_assign_EC_KEY failed\n", __func__);
 		EVP_PKEY_free(*pkey);
 		*pkey = NULL;
-		return -1;
+		/* it didn't take the key, so it is still ours */
+		goto bail;
 	}
 
 	return 0;
