@@ -388,13 +388,16 @@ __lws_free_wsi(struct lws *wsi)
 #endif
 		{
 			/*
-			 * Make certain it is disconnected from the ss by now
+			 * Make certain it is disconnected from the ss by now:
+			 * but the ss may have another wsi already, see
+			 * __lws_close_free_wsi()
 			 */
 			lws_ss_handle_t *h = (lws_ss_handle_t *)
 							wsi->a.opaque_user_data;
 
 			if (h) {
-				h->wsi = NULL;
+				if (h->wsi == wsi)
+					h->wsi = NULL;
 				wsi->a.opaque_user_data = NULL;
 			}
 		}
@@ -1196,6 +1199,21 @@ async_close:
 #endif
 		{
 			hh = (lws_ss_handle_t *)wsi->a.opaque_user_data;
+
+			if (hh && hh->wsi && hh->wsi != wsi) {
+				/*
+				 * The ss has another wsi already: its user
+				 * code connected again from inside the state
+				 * callback that told it this one was going,
+				 * eg, DISCONNECTED from the role's close
+				 * above.  That one is its connection now, and
+				 * what the ss keeps is about that one: we
+				 * just stop pointing at the ss, and have
+				 * nothing more to tell it.
+				 */
+				wsi->a.opaque_user_data = NULL;
+				hh = NULL;
+			}
 
 			if (hh) { // && (h->info.flags & LWSSSINFLAGS_ACCEPTED)) {
 
