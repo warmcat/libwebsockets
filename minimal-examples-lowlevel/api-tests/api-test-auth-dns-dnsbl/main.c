@@ -538,6 +538,10 @@ main(int argc, const char **argv)
 	info.listen_accept_role = "raw-skt";
 	info.listen_accept_protocol = "protocol-lws-auth-dns";
 	info.protocols = my_protocols;
+	/*
+	 * The pinned stub is the only possible resolver for the DNSBL
+	 * lookups: it is asked in place of any the platform has
+	 */
 	info.async_dns_servers = dns;
 	info.pvo = &pvo;
 
@@ -547,37 +551,6 @@ main(int argc, const char **argv)
 		close(cli_udp_fd);
 		close(stub_fd);
 		return 1;
-	}
-
-	/*
-	 * Drop any platform-assigned resolver entries, so the pinned stub
-	 * is the only possible resolver for the DNSBL lookups (the pin
-	 * itself only stops further platform acquisition, not entries the
-	 * watcher found before it existed).
-	 */
-
-	{
-		lws_sockaddr46 sa46;
-		lws_sockaddr46 pin;
-		int index = 0;
-
-		memset(&pin, 0, sizeof(pin));
-		pin.sa4.sin_family = AF_INET;
-		pin.sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-		while (!lws_plat_asyncdns_get_server(context, index++, &sa46)) {
-			char buf[64];
-
-			lws_sa46_write_numeric_address(&sa46, buf, sizeof(buf));
-
-			if (!lws_sa46_compare_ads(&sa46, &pin)) {
-				lwsl_user("keeping pinned stub resolver %s\n", buf);
-				continue;
-			}
-
-			lwsl_user("removing platform resolver %s\n", buf);
-			lws_async_dns_server_remove(context, &sa46);
-		}
 	}
 
 	memset(&auth_sa, 0, sizeof(auth_sa));

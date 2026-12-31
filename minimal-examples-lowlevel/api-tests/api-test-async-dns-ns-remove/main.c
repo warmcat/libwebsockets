@@ -24,6 +24,11 @@
  *    doesn't find it listed any more.  The callback only restores
  *    resolv.conf: "again.test" has to find the nameserver there by itself.
  *
+ *  - "added and removed again" (linux): as the last one, after we added the
+ *    nameserver resolv.conf lists ourselves, and removed it again.  With
+ *    that taken back the platform's nameservers are followed again, so it
+ *    is found in resolv.conf, and goes when resolv.conf stops listing it.
+ *
  *  - "removed by a lookup's callback": the callback telling us "first.test"
  *    was found removes the nameserver that answered it.  It isn't called a
  *    second time for that; it puts the nameserver back and "again.test" has
@@ -35,9 +40,8 @@
  *
  * The test runs under ctest, which gives the fake nameserver's port in
  * LWS_ASYNCDNS_PORT, the port the resolver asks its nameservers on, and the
- * resolv.conf we write in LWS_ASYNCDNS_RESOLV_CONF, so the platform's own
- * nameservers are not asked.  To run it by hand, set the port to any free udp
- * port, and the resolv.conf to a scratch file name.
+ * resolv.conf we write in LWS_ASYNCDNS_RESOLV_CONF.  To run it by hand, set
+ * the port to any free udp port, and the resolv.conf to a scratch file name.
  */
 
 #include <libwebsockets.h>
@@ -55,6 +59,7 @@
 enum {
 	PASS_REMOVE,		/* lws_async_dns_server_remove() */
 	PASS_RELOAD,		/* resolv.conf stops listing it */
+	PASS_UNPINNED,		/* ... after we added it, and removed it */
 	PASS_REMOVE_IN_CB,	/* ... from a lookup's own callback */
 };
 
@@ -73,6 +78,7 @@ static const struct pass {
 	{ "removed",				PASS_REMOVE },
 #if defined(__linux__)
 	{ "not in resolv.conf any more",	PASS_RELOAD },
+	{ "added and removed again",		PASS_UNPINNED },
 #endif
 	{ "removed by a lookup's callback",	PASS_REMOVE_IN_CB },
 };
@@ -106,6 +112,14 @@ fail(const char *why)
 }
 
 #if !defined(WIN32)
+/* the nameserver is the platform's, from resolv.conf, not one we added */
+
+static int
+from_platform(void)
+{
+	return pass->kind == PASS_RELOAD || pass->kind == PASS_UNPINNED;
+}
+
 /* the platform's nameserver is ours, or it has none */
 static int
 write_resolv_conf(int listed)
@@ -152,7 +166,7 @@ take_away(void)
 
 	taking_away = 1;
 #if !defined(WIN32)
-	if (pass->kind == PASS_RELOAD) {
+	if (from_platform()) {
 		if (write_resolv_conf(0))
 			fail("can't empty resolv.conf");
 		/* it tells us it has no nameserver now, as we meant */
@@ -167,7 +181,7 @@ static void
 bring_back(void)
 {
 #if !defined(WIN32)
-	if (pass->kind == PASS_RELOAD) {
+	if (from_platform()) {
 		/* the next lookup has to find it there by itself */
 		if (write_resolv_conf(1))
 			fail("can't restore resolv.conf");
@@ -412,7 +426,6 @@ run_pass(int argc, const char **argv, int ns_port)
 {
 	struct lws_context_creation_info info;
 	struct lws_vhost *vh;
-	lws_sockaddr46 sa46;
 	int n;
 
 	lwsl_user("*** pass: %s\n", pass->name);
@@ -421,7 +434,7 @@ run_pass(int argc, const char **argv, int ns_port)
 	held_asked = 0;
 
 #if !defined(WIN32)
-	if (write_resolv_conf(1)) {
+	if (write_resolv_conf(from_platform())) {
 		lwsl_err("Set LWS_ASYNCDNS_RESOLV_CONF to a writeable file\n");
 
 		return 1;
@@ -438,17 +451,20 @@ run_pass(int argc, const char **argv, int ns_port)
 		return 1;
 	}
 
-	if (pass->kind != PASS_RELOAD) {
-		/* only our nameserver may be asked, as one we added */
+	/*
+	 * Only our nameserver may be asked: one we add is asked in place of
+	 * any the platform has
+	 */
 
-		n = 0;
-		while (!lws_plat_asyncdns_get_server(cx, n++, &sa46))
-			lws_async_dns_server_remove(cx, &sa46);
-		if (!lws_async_dns_server_add(cx, &ns_sa46)) {
-			lwsl_err("Unable to add nameserver " NS_ADS "\n");
-			goto bail;
-		}
+	if (pass->kind != PASS_RELOAD &&
+	    !lws_async_dns_server_add(cx, &ns_sa46)) {
+		lwsl_err("Unable to add nameserver " NS_ADS "\n");
+		goto bail;
 	}
+
+	if (pass->kind == PASS_UNPINNED)
+		/* ... and with that taken back, the platform's are again */
+		lws_async_dns_server_remove(cx, &ns_sa46);
 
 	info.protocols = protocols;
 	info.port = CONTEXT_PORT_NO_LISTEN;

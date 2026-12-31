@@ -1403,28 +1403,29 @@ __lws_async_dns_server_find(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 	return NULL;
 }
 
-/* require: context lock */
+/*
+ * require: context lock
+ *
+ * Finds the nameserver, or lists it.  One that was not listed has no pins:
+ * it is the platform's, unless the caller pins it.
+ */
 
-lws_async_dns_server_t *
-__lws_async_dns_server_add(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
+static lws_async_dns_server_t *
+__lws_async_dns_server_get(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
 {
-	lws_async_dns_server_t *s;
+	lws_async_dns_server_t *s = __lws_async_dns_server_find(dns, sa46);
 
-	s = __lws_async_dns_server_find(dns, sa46);
-	if (s) {
-		s->refcount++;
+	if (s)
 		return s;
-	}
 
 	s = lws_zalloc(sizeof(*s), __func__);
+	if (!s)
+		return NULL;
 
-	if (s) {
-		s->sa46 = *sa46;
-		lws_dll2_add_tail(&s->list, &dns->nameservers);
-		s->refcount++;
-		/* 1 level (just tracking values), 5s short decay, 60s long decay */
-		s->adapt = lws_adapt_create(1, 5 * LWS_US_PER_SEC, 60 * LWS_US_PER_SEC);
-	}
+	s->sa46 = *sa46;
+	lws_dll2_add_tail(&s->list, &dns->nameservers);
+	/* 1 level (just tracking values), 5s short decay, 60s long decay */
+	s->adapt = lws_adapt_create(1, 5 * LWS_US_PER_SEC, 60 * LWS_US_PER_SEC);
 
 	return s;
 }
@@ -1509,29 +1510,58 @@ __lws_async_dns_server_destroy(lws_async_dns_server_t *dsrv)
 	lws_free(dsrv);
 }
 
-void
-__lws_async_dns_server_remove(lws_async_dns_t *dns, const lws_sockaddr46 *sa46)
+/*
+ * require: context lock
+ *
+ * The nameservers user code added are asked in place of the platform's, not
+ * along with them: says if there are any, having dropped the others.  check,
+ * if given, is told when that changed the list.
+ */
+
+static int
+__lws_async_dns_servers_pinned(lws_async_dns_t *dns,
+			       lws_async_dns_server_check_t *check)
 {
-	lws_async_dns_server_t *dsrv = __lws_async_dns_server_find(dns, sa46);
+	int pinned = 0;
 
-	/* it stays for as long as anyone else who added it wants it */
-	if (!dsrv || --dsrv->refcount)
-		return;
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&dns->nameservers)) {
+		if (lws_container_of(d, lws_async_dns_server_t, list)->pins)
+			pinned = 1;
+	} lws_end_foreach_dll(d);
 
-	__lws_async_dns_server_destroy(dsrv);
+	if (!pinned)
+		return 0;
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&dns->nameservers)) {
+		lws_async_dns_server_t *dsrv = lws_container_of(d,
+					lws_async_dns_server_t, list);
+
+		if (!dsrv->pins) {
+			__lws_async_dns_server_destroy(dsrv);
+			if (check)
+				*check = LADNS_CONF_SERVER_CHANGED;
+		}
+	} lws_end_foreach_dll_safe(d, d1);
+
+	return 1;
 }
 
 int
 lws_async_dns_server_add(struct lws_context *cx, const lws_sockaddr46 *sa46)
 {
 	lws_async_dns_server_t *dsrv;
-	int r;
+	int r = 0;
 
 	lws_context_lock(cx, __func__);
-	dsrv = __lws_async_dns_server_add(&cx->async_dns, sa46);
-	if (dsrv)
-		dsrv->pinned = 1;
-	r = !!dsrv;
+	dsrv = __lws_async_dns_server_get(&cx->async_dns, sa46);
+	if (dsrv && dsrv->pins != UINT32_MAX) {
+		dsrv->pins++;
+		/* from now, not from when the platform is next looked at */
+		__lws_async_dns_servers_pinned(&cx->async_dns, NULL);
+		r = 1;
+	}
 	lws_context_unlock(cx);
 
 	return r;
@@ -1540,8 +1570,17 @@ lws_async_dns_server_add(struct lws_context *cx, const lws_sockaddr46 *sa46)
 void
 lws_async_dns_server_remove(struct lws_context *cx, const lws_sockaddr46 *sa46)
 {
+	lws_async_dns_server_t *dsrv;
+
 	lws_context_lock(cx, __func__);
-	__lws_async_dns_server_remove(&cx->async_dns, sa46);
+	dsrv = __lws_async_dns_server_find(&cx->async_dns, sa46);
+	/*
+	 * One removal takes back one add: it stays while it was added more
+	 * times than that.  One nobody added is the platform's, and goes
+	 * until the platform's configuration is looked at again.
+	 */
+	if (dsrv && (!dsrv->pins || !--dsrv->pins))
+		__lws_async_dns_server_destroy(dsrv);
 	lws_context_unlock(cx);
 }
 
@@ -1555,7 +1594,7 @@ lws_plat_asyncdns_init(struct lws_context *context, lws_async_dns_t *dns)
 	lws_async_dns_server_check_t s = LADNS_CONF_SERVER_SAME;
 	lws_async_dns_server_t *dsrv;
 	lws_sockaddr46 sa46t;
-	int n = 0, any_pinned = 0, ndots = 1;
+	int n = 0, ndots = 1;
 
 	/*
 	 * The search list goes with the platform's resolver configuration
@@ -1567,31 +1606,31 @@ lws_plat_asyncdns_init(struct lws_context *context, lws_async_dns_t *dns)
 	dns->ndots = (uint8_t)ndots;
 	n = 0;
 
+	if (__lws_async_dns_servers_pinned(dns, &s))
+		return s;
+
+	/* nobody added any: the list is what the platform has now */
+
 	lws_start_foreach_dll(struct lws_dll2 *, d,
-				   lws_dll2_get_head(&dns->nameservers)) {
-		dsrv = lws_container_of(d, lws_async_dns_server_t, list);
-		if (dsrv->pinned)
-			any_pinned = 1;
-		dsrv->seen = 0;
+			      lws_dll2_get_head(&dns->nameservers)) {
+		lws_container_of(d, lws_async_dns_server_t, list)->seen = 0;
 	} lws_end_foreach_dll(d);
 
-	if (!any_pinned) {
-		while (lws_plat_asyncdns_get_server(context, n++, &sa46t) == 0) {
-			dsrv = __lws_async_dns_server_find(dns, &sa46t);
-			if (!dsrv) {
-				dsrv = __lws_async_dns_server_add(dns, &sa46t);
-				s = LADNS_CONF_SERVER_CHANGED;
-			}
-			if (dsrv)
-				dsrv->seen = 1;
+	while (lws_plat_asyncdns_get_server(context, n++, &sa46t) == 0) {
+		dsrv = __lws_async_dns_server_find(dns, &sa46t);
+		if (!dsrv) {
+			dsrv = __lws_async_dns_server_get(dns, &sa46t);
+			s = LADNS_CONF_SERVER_CHANGED;
 		}
+		if (dsrv)
+			dsrv->seen = 1;
 	}
 
 	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
 				   lws_dll2_get_head(&dns->nameservers)) {
 		dsrv = lws_container_of(d, lws_async_dns_server_t, list);
-		if (!dsrv->seen && !dsrv->pinned) {
-			__lws_async_dns_server_remove(dns, &dsrv->sa46);
+		if (!dsrv->seen) {
+			__lws_async_dns_server_destroy(dsrv);
 			s = LADNS_CONF_SERVER_CHANGED;
 		}
 	} lws_end_foreach_dll_safe(d, d1);

@@ -1285,7 +1285,8 @@ struct lws_context_creation_info {
 	/**< CONTEXT: NULL, or a pointer to an array of strings containing the
 	 * numeric IP like "8.8.8.8" or "2001:4860:4860::8888" for a list of DNS
 	 * server to forcibly add.  If given, the list of strings must be
-	 * terminated with a NULL.
+	 * terminated with a NULL.  They are asked in place of the platform's
+	 * own DNS servers, as with lws_async_dns_server_add().
 	 */
 
 #endif

@@ -432,10 +432,6 @@ lws_adns_dsrv_rtt(lws_async_dns_server_t *dsrv, lws_usec_t us);
 
 lws_async_dns_server_t *
 __lws_async_dns_server_find(lws_async_dns_t *dns, const lws_sockaddr46 *sa46);
-lws_async_dns_server_t *
-__lws_async_dns_server_add(lws_async_dns_t *dns, const lws_sockaddr46 *sa46);
-void
-__lws_async_dns_server_remove(lws_async_dns_t *dns, const lws_sockaddr46 *sa46);
 
 #if defined(LWS_WITH_SYS_ASYNC_DNS_DNSSEC)
 /*

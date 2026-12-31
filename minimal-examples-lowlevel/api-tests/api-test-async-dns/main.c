@@ -1306,16 +1306,6 @@ sc_run(int mode)
 		goto restore;
 	}
 
-	/* only the pinned nameserver, ie, only our own fake one */
-
-	{
-		lws_sockaddr46 sa46;
-		int index = 0;
-
-		while (!lws_plat_asyncdns_get_server(sc_cx, index++, &sa46))
-			lws_async_dns_server_remove(sc_cx, &sa46);
-	}
-
 	{
 		int n, nq = mode == SC_MODE_TIDS ? SC_TID_NAMES :
 			    (mode == SC_MODE_PORTS ? SC_PORT_NAMES :
@@ -2002,16 +1992,6 @@ sf_run(void)
 		goto restore;
 	}
 
-	/* only the pinned nameserver, ie, only our own fake one */
-
-	{
-		lws_sockaddr46 sa46;
-		int index = 0;
-
-		while (!lws_plat_asyncdns_get_server(sf_cx, index++, &sa46))
-			lws_async_dns_server_remove(sf_cx, &sa46);
-	}
-
 	/* the first ones go out together */
 
 	sf_issued = lws_now_usecs();
@@ -2204,16 +2184,6 @@ ff_run(int mode) /* 0 = control, 4 = -4, 6 = -6 */
 		lwsl_err("%s: context create failed\n", __func__);
 		ff_fail++;
 		goto restore;
-	}
-
-	/* only the pinned nameserver, ie, only our own fake one */
-
-	{
-		lws_sockaddr46 sa46;
-		int index = 0;
-
-		while (!lws_plat_asyncdns_get_server(ff_cx, index++, &sa46))
-			lws_async_dns_server_remove(ff_cx, &sa46);
 	}
 
 	memset(&i, 0, sizeof(i));
@@ -2774,18 +2744,6 @@ main(int argc, const char **argv)
 		fixup(0);
 		fixup(5);
 		fixup(6);
-	}
-
-	{
-		lws_sockaddr46 sa46;
-		int index = 0;
-
-		while (!lws_plat_asyncdns_get_server(context, index++, &sa46)) {
-			char buf[64];
-			lws_sa46_write_numeric_address(&sa46, buf, sizeof(buf));
-			lwsl_user("REMOVING SYSTEM DNS: %s\n", buf);
-			lws_async_dns_server_remove(context, &sa46);
-		}
 	}
 
 	if (lws_cmdline_option(argc, argv, switches[LWS_SW_L].sw)) {

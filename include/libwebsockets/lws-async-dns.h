@@ -300,9 +300,16 @@ lws_async_dns_query_direct_cancel(struct lws_adns_direct **pd);
  * \param cx: the lws_context
  * \param sa46: the ipv4 or ipv6 DNS server address to add
  *
- * Adds the given DNS server to the lws list of async DNS servers to query.
- * If the address is already listed, its refcount is increased, otherwise a new
- * entry is made.
+ * Adds the given DNS server to the lws list of async DNS servers to query, and
+ * returns nonzero if it is listed now.
+ *
+ * The servers user code adds, with this or with info.async_dns_servers, are
+ * asked in place of the ones the platform's resolver configuration lists, not
+ * along with them: from the first one added, the platform's are dropped and
+ * not looked for.  There is no need to remove those first.
+ *
+ * Each add is counted, and is taken back by one
+ * lws_async_dns_server_remove() of the same address.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_async_dns_server_add(struct lws_context *cx, const lws_sockaddr46 *sa46);
@@ -313,10 +320,14 @@ lws_async_dns_server_add(struct lws_context *cx, const lws_sockaddr46 *sa46);
  * \param cx: the lws_context
  * \param sa46: the ipv4 or ipv6 DNS server address to remove
  *
- * Removes the given DNS server from the lws list of async DNS servers to query.
- * If the address does not correspond to an existing entry, no action is taken.
- * If it does, the refcount on it is decremented, and if it reaches zero, the
- * entry is detached from the list and destroyed.
+ * Takes back one lws_async_dns_server_add() of the given DNS server.  When it
+ * was the last one for that address, the server leaves the lws list of async
+ * DNS servers to query; when no added server is left at all, the platform's
+ * are looked for again at the next lookup.
+ *
+ * If nobody added the address, and it is listed because the platform's
+ * resolver configuration has it, it leaves the list until that configuration
+ * is next read.  If it is not listed, no action is taken.
  *
  * The lookups that were waiting on that server then fail.  Their callbacks are
  * not called from inside this api, but from the event loop afterwards, so it

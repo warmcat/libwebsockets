@@ -549,9 +549,8 @@ main(int argc, const char **argv)
 	struct lws_context_creation_info info;
 	pthread_t ns_pthread;
 	char portstr[16];
-	lws_sockaddr46 sa46;
 	uint16_t ns_port;
-	int n, index = 0, result = 1;
+	int n, result = 1;
 	const char *p;
 	void *retval;
 
@@ -580,6 +579,7 @@ main(int argc, const char **argv)
 
 	info.port		= CONTEXT_PORT_NO_LISTEN;
 	info.options		|= LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+	/* only our own nameserver is asked */
 	info.async_dns_servers	= servers;
 	/*
 	 * By default, size everything to the process fd limit, which has room
@@ -610,10 +610,6 @@ main(int argc, const char **argv)
 	}
 
 	threads = lws_get_count_threads(context);
-
-	/* only our own nameserver */
-	while (!lws_plat_asyncdns_get_server(context, index++, &sa46))
-		lws_async_dns_server_remove(context, &sa46);
 
 	/* the raw listener our connections resolve to */
 	info.port		= 0;

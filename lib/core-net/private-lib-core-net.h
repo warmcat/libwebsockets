@@ -342,11 +342,15 @@ typedef struct lws_async_dns_server {
 	lws_usec_t		last_queried_us;
 	lws_usec_t		last_responded_us;
 
-	int			refcount;
+	/*
+	 * How many times user code added it and did not remove it again.
+	 * While any nameserver has these, only those that do are listed: the
+	 * platform's, which have none, are listed when nobody added any.
+	 */
+	uint32_t		pins;
 
 	time_t			time_set_server;
-	uint8_t			seen:1;
-	uint8_t			pinned:1;
+	uint8_t			seen:1; /* the platform listed it just now */
 	uint8_t			rtt_known:1; /* adapt has had an rtt */
 } lws_async_dns_server_t;
 

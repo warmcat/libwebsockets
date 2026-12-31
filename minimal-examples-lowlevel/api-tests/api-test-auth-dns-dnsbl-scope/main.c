@@ -349,6 +349,7 @@ main(int argc, const char **argv)
 	info.listen_accept_role		= "raw-skt";
 	info.listen_accept_protocol	= "protocol-lws-auth-dns";
 	info.protocols			= my_protocols;
+	/* the stub is the only resolver: not the platform's as well */
 	info.async_dns_servers		= dns;
 	info.pvo			= &pvo;
 
@@ -356,20 +357,6 @@ main(int argc, const char **argv)
 	if (!context) {
 		lwsl_err("lws init failed\n");
 		goto bail;
-	}
-
-	/* drop resolvers the platform found, so the stub is the only one */
-	{
-		lws_sockaddr46 sa46, pin;
-		int index = 0;
-
-		memset(&pin, 0, sizeof(pin));
-		pin.sa4.sin_family = AF_INET;
-		pin.sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-		while (!lws_plat_asyncdns_get_server(context, index++, &sa46))
-			if (lws_sa46_compare_ads(&sa46, &pin))
-				lws_async_dns_server_remove(context, &sa46);
 	}
 
 	memset(&auth_sa, 0, sizeof(auth_sa));

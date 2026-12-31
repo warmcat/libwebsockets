@@ -1034,15 +1034,6 @@ main(int argc, const char **argv)
 		return 1;
 	}
 
-	/* only the pinned nameserver, ie, only our own fake one */
-	{
-		lws_sockaddr46 sa46;
-		int index = 0;
-
-		while (!lws_plat_asyncdns_get_server(cx, index++, &sa46))
-			lws_async_dns_server_remove(cx, &sa46);
-	}
-
 	if (make_hierarchy()) {
 		fails++;
 		goto bail;
