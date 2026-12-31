@@ -311,12 +311,19 @@ lws_async_dns_server_add(struct lws_context *cx, const lws_sockaddr46 *sa46);
  * lws_async_dns_server_remove() - remove a DNS server from the lws async DNS list
  *
  * \param cx: the lws_context
- * \param sa46: the ipv4 or ipv6 DNS server address to add
+ * \param sa46: the ipv4 or ipv6 DNS server address to remove
  *
  * Removes the given DNS server from the lws list of async DNS servers to query.
  * If the address does not correspond to an existing entry, no action is taken.
  * If it does, the refcount on it is decremented, and if it reaches zero, the
  * entry is detached from the list and destroyed.
+ *
+ * The lookups that were waiting on that server then fail.  Their callbacks are
+ * not called from inside this api, but from the event loop afterwards, so it
+ * may be called from anywhere, including from a lookup's callback, and a
+ * callback may start another lookup or change the list of servers again.  The
+ * same goes for servers that disappear from the platform's resolver
+ * configuration, eg, at lws_async_dns_server_reload().
  */
 LWS_VISIBLE LWS_EXTERN void
 lws_async_dns_server_remove(struct lws_context *cx, const lws_sockaddr46 *sa46);

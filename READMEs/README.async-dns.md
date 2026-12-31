@@ -252,4 +252,10 @@ lws_async_dns_server_reload(context);
 
 This is particularly useful on Android, where native C code cannot easily hook onto Java `ConnectivityManager` link change broadcasts. Android applications can listen to `onLinkPropertiesChanged()` natively in Kotlin/Java and call a JNI function that executes `lws_async_dns_server_reload()` out-of-band to proactively trigger the failover.
 
+Lookups still waiting on a nameserver when it leaves the list, by any of these
+or by `lws_async_dns_server_remove()`, fail with `LADNS_RET_FAILED`.  Their
+callbacks come from the event loop afterwards, never from inside the call that
+removed it, so a callback can ask again at once and is answered from the new
+list.
+
 For testing, the `LWS_ASYNCDNS_RESOLV_CONF` env var redirects resolv.conf-shaped platform discovery to an arbitrary file path, so tests can drive discovery and change detection through a scratch file they control.

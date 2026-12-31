@@ -190,11 +190,13 @@ typedef int (*lws_async_dns_find_t)(const char *name, void *opaque,
  * thread touches a wsi another thread services.  A query asked for from
  * another thread opens them from its first sul, lws_adns_q_start_cb().  Its
  * answers are taken on its own thread, but a DNSSEC zone it waits on may
- * settle on another, and a nameserver may be removed on any: either way it
- * finishes through lws_adns_q_finish(), which hands it to its own thread to
- * tell the requesters, so they are only ever called back on the thread they
- * live on.  Removing a nameserver retires its sockets on every pt from
- * whichever thread removes it: that only needs the context lock and
+ * settle on another: then it finishes through lws_adns_q_finish(), which
+ * hands it to its own thread to tell the requesters, so they are only ever
+ * called back on the thread they live on.  A nameserver may be removed on any
+ * thread, and from anywhere: the queries waiting on it are always handed to
+ * their own thread's event loop to fail, so no requester is called back from
+ * inside the removal.  Removing a nameserver retires its sockets on every pt
+ * from whichever thread removes it: that only needs the context lock and
  * lws_set_timeout(), which may be used on another pt's wsi.
  *
  * A thread touching a sul that may be on another pt's list does it with that
