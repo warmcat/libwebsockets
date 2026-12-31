@@ -379,6 +379,14 @@ platforms" of one backend's dimension is usually a version split.
  - **JOSE / COSE / GENCRYPTO on wolfSSL** are only in the Sai config
    `wolfssl-jose-cose`; `default-wolfssl` says nothing about them.
    `api-test-gencrypto` was not built on wolfSSL at all until 2026-12.
+ - **A wolfSSL without a mode** (no `--enable-aeskeywrap`, or no
+   `--enable-aesgcm-stream`): `lws_genaes_create()` returns -2 for it,
+   `lws_jwe_encrypt()` / `lws_jwe_auth_and_decrypt()` pass the -2 on, and
+   `api-test-jose` skips the case instead of failing.  Sai's wolfSSL has
+   every mode, so only a lean wolfSSL built for it shows this; it needs
+   `-DLWS_ROLE_QUIC=0 -DLWS_WITH_HTTP3=0`, cmake stops a QUIC build on it.
+   A test that goes on from a skipped step must stop there: the key wrap
+   round trip used to decrypt the buffer the skipped encrypt never wrote.
  - **Reproducing Sai's wolfSSL build**: it is configured as
    `READMEs/README.quic.md` says, and runs the tests.  Where there are
    no autotools, wolfSSL's cmake build with `-DWOLFSSL_USER_SETTINGS=yes
