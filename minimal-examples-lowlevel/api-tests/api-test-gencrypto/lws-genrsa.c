@@ -31,6 +31,17 @@
 #endif
 
 /*
+ * wolfSSL only does OAEP with SHA-1: lws refuses any other OAEP hash on it,
+ * rather than let it use SHA-1 for that as well
+ */
+#if defined(USE_WOLFSSL)
+#define GENRSA_OAEP_SHA1_ONLY
+#define GENRSA_OAEP_ROUNDTRIP_HASH LWS_GENHASH_TYPE_SHA1
+#else
+#define GENRSA_OAEP_ROUNDTRIP_HASH LWS_GENHASH_TYPE_SHA256
+#endif
+
+/*
  * PKCS#1 v1.5 public encrypt / private decrypt alone: the data-op backends,
  * and GnuTLS, which has these two but not their sign-like counterparts
  */
@@ -368,9 +379,9 @@ test_genrsa_oaep_roundtrips(struct lws_context *context)
 
 	if (lws_genrsa_create(&pub_ctx, pub_el, context,
 			      LGRSAM_PKCS1_OAEP_PSS,
-			      LWS_GENHASH_TYPE_SHA256) ||
+			      GENRSA_OAEP_ROUNDTRIP_HASH) ||
 	    lws_genrsa_create(&ctx, el, context, LGRSAM_PKCS1_OAEP_PSS,
-			      LWS_GENHASH_TYPE_SHA256)) {
+			      GENRSA_OAEP_ROUNDTRIP_HASH)) {
 		lwsl_err("%s: lws_genrsa_create failed\n", __func__);
 		goto bail;
 	}
@@ -1202,6 +1213,19 @@ test_genrsa_oaep_vectors(struct lws_context *context)
 						genrsa_oaep_kats[i].ct_len,
 						back, sizeof(back));
 			lws_genrsa_destroy(&ctx);
+
+#if defined(GENRSA_OAEP_SHA1_ONLY)
+			/* another hash is refused, for its own vector too */
+			if (genrsa_oaep_kats[j].hash != LWS_GENHASH_TYPE_SHA1) {
+				if (n >= 0) {
+					lwsl_err("%s: %s hash not refused\n",
+						 __func__,
+						 genrsa_oaep_kats[j].name);
+					goto bail;
+				}
+				continue;
+			}
+#endif
 
 			if (i == j &&
 			    (n != (int)plain_len ||

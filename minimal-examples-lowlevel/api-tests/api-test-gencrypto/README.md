@@ -30,6 +30,9 @@ created for its own OAEP hash and fail with the other one: OAEP encryption is
 randomized, so a round trip alone can't catch a backend that ignores the OAEP
 hash it was given and uses SHA-1 on both sides.
 
+wolfSSL is such a backend: it only does OAEP with SHA-1, so lws refuses any
+other OAEP hash on it, and there the test checks that it does.
+
 ## AES key wrap known answers
 
 On the backends that do RFC 3394 key wrap (`LWS_GAESM_KW`), `lws-genaes.c`
