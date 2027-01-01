@@ -231,11 +231,8 @@ int main(int argc, const char **argv)
 		return 1;
 	}
 
-	/* only our fake nameserver may be asked */
+	/* only our fake nameserver may be asked: it replaces the platform's */
 
-	n = 0;
-	while (!lws_plat_asyncdns_get_server(cx, n++, &sa46))
-		lws_async_dns_server_remove(cx, &sa46);
 	memset(&sa46, 0, sizeof(sa46));
 	if (lws_sa46_parse_numeric_address("127.0.0.1", &sa46) ||
 	    !lws_async_dns_server_add(cx, &sa46)) {

@@ -25,8 +25,8 @@
  * The test runs under ctest, which gives the fake nameserver's port in
  * LWS_ASYNCDNS_PORT, the port the resolver asks its nameservers on, and the
  * resolv.conf we write in LWS_ASYNCDNS_RESOLV_CONF, so the platform's own
- * nameservers are not asked.  To run it by hand, set the port to any free udp
- * port, and the resolv.conf to a scratch file name.
+ * resolver configuration stays out of it.  To run it by hand, set the port to
+ * any free udp port, and the resolv.conf to a scratch file name.
  */
 
 #include <libwebsockets.h>
@@ -316,7 +316,7 @@ static const struct lws_protocols tester_protocols[] = {
 };
 
 #if !defined(WIN32)
-/* the platform's nameserver is ours, so a reload doesn't ask others */
+/* the platform's resolver configuration is ours, so its search list is too */
 static int
 write_resolv_conf(const char *path)
 {
@@ -340,7 +340,7 @@ main(int argc, const char **argv)
 	struct lws_protocol_vhost_options pvo_cli_opt, pvo_cli;
 	struct lws_context_creation_info info;
 	const char *p = getenv("LWS_ASYNCDNS_PORT");
-	int ns_port = p ? atoi(p) : 0, port, m = 0;
+	int ns_port = p ? atoi(p) : 0, port;
 	lws_sockaddr46 sa46;
 	struct lws_vhost *vh;
 	char connect[64];
@@ -383,10 +383,8 @@ main(int argc, const char **argv)
 		return 1;
 	}
 
-	/* only our nameserver may be asked */
+	/* only ours may be asked: it replaces the platform's */
 
-	while (!lws_plat_asyncdns_get_server(context, m++, &sa46))
-		lws_async_dns_server_remove(context, &sa46);
 	memset(&sa46, 0, sizeof(sa46));
 	if (lws_sa46_parse_numeric_address("127.0.0.1", &sa46) ||
 	    !lws_async_dns_server_add(context, &sa46)) {

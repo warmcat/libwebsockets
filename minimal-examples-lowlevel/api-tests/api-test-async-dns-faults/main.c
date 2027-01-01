@@ -48,8 +48,8 @@
  * The test runs under ctest, which gives the fake nameservers' port in
  * LWS_ASYNCDNS_PORT, the port the resolver asks its nameservers on, and the
  * resolv.conf we write in LWS_ASYNCDNS_RESOLV_CONF, so the platform's own
- * nameservers are not asked.  To run it by hand, set the port to any free udp
- * port, and the resolv.conf to a scratch file name.
+ * resolver configuration stays out of it.  To run it by hand, set the port to
+ * any free udp port, and the resolv.conf to a scratch file name.
  */
 
 #include <libwebsockets.h>
@@ -549,7 +549,7 @@ sigint_handler(int sig)
 }
 
 #if !defined(WIN32)
-/* the platform's nameservers are ours, so a reload doesn't ask others */
+/* the platform's resolver configuration is ours, so its search list is too */
 static int
 write_resolv_conf(const char *path)
 {
@@ -578,7 +578,6 @@ run_pass(int argc, const char **argv, int ns_port)
 	struct lws_context_creation_info info;
 	lws_sockaddr46 sa46;
 	size_t n;
-	int m;
 
 	lwsl_user("*** pass: %s\n", pass->name);
 
@@ -605,11 +604,8 @@ run_pass(int argc, const char **argv, int ns_port)
 		return 1;
 	}
 
-	/* only our nameservers may be asked, in our order */
+	/* only ours may be asked, in our order: they replace the platform's */
 
-	m = 0;
-	while (!lws_plat_asyncdns_get_server(cx, m++, &sa46))
-		lws_async_dns_server_remove(cx, &sa46);
 	for (n = 0; n < pass->nnss; n++) {
 		memset(&sa46, 0, sizeof(sa46));
 		if (lws_sa46_parse_numeric_address(pass->nss[n].ads, &sa46) ||

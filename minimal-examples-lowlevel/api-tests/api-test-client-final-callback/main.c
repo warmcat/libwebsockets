@@ -542,12 +542,12 @@ main(int argc, const char **argv)
 
 #if defined(LWS_WITH_SYS_ASYNC_DNS) && defined(LWS_WITH_UDP)
 	if (port_dns) {
-		/* the silent nameserver is the only one lws may ask */
+		/*
+		 * The silent nameserver is the only one lws may ask: it
+		 * replaces the platform's
+		 */
 		lws_sockaddr46 sa46;
-		int ns = 0;
 
-		while (!lws_plat_asyncdns_get_server(cx, ns++, &sa46))
-			lws_async_dns_server_remove(cx, &sa46);
 		memset(&sa46, 0, sizeof(sa46));
 		if (lws_sa46_parse_numeric_address(FCB_DNS_ADS, &sa46) ||
 		    !lws_async_dns_server_add(cx, &sa46) ||
