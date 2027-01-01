@@ -94,11 +94,17 @@ typedef struct lws_dhcpc_req {
 	lws_dhcpc_state_t	state;
 
 	lws_dhcpc_ifstate_t	is;
+	/*
+	 * The lease the interface is configured for, while applied is set:
+	 * is belongs to the exchange in progress, eg, a renewal's
+	 */
+	lws_dhcpc_ifstate_t	held;
 
 	uint16_t		retry_count_conn;
 	uint16_t		retry_count_write;
 	uint8_t			xid[4];
 	uint8_t			af;	    /* address family */
+	uint8_t			applied;    /* held is on the interface */
 } lws_dhcpc_req_t;
 /* interface name is overallocated here */
 
