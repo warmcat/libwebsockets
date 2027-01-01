@@ -431,7 +431,8 @@ for the normal payloads, as they can appear inside normal payload messages.
 ### `tls_trust_store`
 
 The name of the trust store described in the `trust_stores` section to apply
-to validate the remote server cert.
+to validate the remote server cert.  The certs in that trust store are all
+the streamtype trusts: the OS trust store is not added to them.
 
 If missing and tls is enabled on the streamtype, then validation is
 attempted using the OS trust store, otherwise the connection fails.

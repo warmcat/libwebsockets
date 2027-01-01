@@ -367,7 +367,14 @@ lws_ss_policy_ref_trust_store(struct lws_context *context,
 			return NULL;
 		}
 
-	i.options = context->options;
+	/*
+	 * The store is all this vhost trusts.  Where the tls library adds the
+	 * CA a vhost gives to the OS trust store, instead of using it alone,
+	 * eg, OpenSSL, it must be told not to: otherwise any OS root would do
+	 * for a streamtype that pins its own, and the first connection waits
+	 * for the whole OS trust store to load, which can take seconds.
+	 */
+	i.options = context->options | LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS;
 	i.vhost_name = pol->trust.store->name;
 	lwsl_debug("%s: %s\n", __func__, i.vhost_name);
 #if defined(LWS_WITH_TLS) && defined(LWS_WITH_CLIENT)
