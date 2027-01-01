@@ -847,6 +847,9 @@ if (LWS_WITH_MBEDTLS)
 		set(LWS_HAVE_mbedtls_rsa_complete 1 CACHE BOOL x) # not on xenial 2.2
 		set(LWS_HAVE_mbedtls_internal_aes_encrypt 1 CACHE BOOL x) # not on xenial 2.2
 		set(LWS_HAVE_mbedtls_ssl_export_keying_material 1 CACHE BOOL x)
+		# not probed here: without it lws matches a peer cert's
+		# iPAddress SANs itself, which only mbedtls before 3.5 needs
+		set(LWS_HAVE_mbedtls_x509_crt_parse_cn_inet_pton 1 CACHE BOOL x)
 	elseif (LWS_PICO_PLATFORM)
 		# compile only (see above): CHECK_FUNCTION_EXISTS declares the
 		# function itself, so would always pass.  Ask the headers.
@@ -863,6 +866,7 @@ if (LWS_WITH_MBEDTLS)
 			   ssl:mbedtls_ssl_export_keying_material
 			   net_sockets:mbedtls_net_init
 			   x509_crt:mbedtls_x509_crt_parse_file
+			   x509_crt:mbedtls_x509_crt_parse_cn_inet_pton
 			   md:mbedtls_md_setup
 			   rsa:mbedtls_rsa_complete
 			   aes:mbedtls_internal_aes_encrypt)
@@ -889,6 +893,9 @@ if (LWS_WITH_MBEDTLS)
 		CHECK_FUNCTION_EXISTS(mbedtls_rsa_complete LWS_HAVE_mbedtls_rsa_complete PARENT_SCOPE) # not on xenial 2.2
 		CHECK_FUNCTION_EXISTS(mbedtls_internal_aes_encrypt LWS_HAVE_mbedtls_internal_aes_encrypt PARENT_SCOPE) # not on xenial 2.2
 		CHECK_FUNCTION_EXISTS(mbedtls_ssl_export_keying_material LWS_HAVE_mbedtls_ssl_export_keying_material PARENT_SCOPE)
+		# came with mbedtls 3.5, which is also when it began to check
+		# a peer cert's iPAddress SANs: before it, lws does that
+		CHECK_FUNCTION_EXISTS(mbedtls_x509_crt_parse_cn_inet_pton LWS_HAVE_mbedtls_x509_crt_parse_cn_inet_pton PARENT_SCOPE)
 	endif()
 	if (LWS_PICO_PLATFORM)
 		set(CMAKE_TRY_COMPILE_TARGET_TYPE ${_lws_pico_tctt})
