@@ -45,6 +45,16 @@
 #include <SystemConfiguration/SCDynamicStore.h>
 #include <dispatch/dispatch.h>
 
+/*
+ * 10.6 has everything we use here, but its dispatch headers are from before
+ * the queue attributes got names in 10.7: there the attribute is documented
+ * as "unused, pass NULL", which is what DISPATCH_QUEUE_SERIAL has been defined
+ * as since, and the queue is serial either way.
+ */
+#if !defined(DISPATCH_QUEUE_SERIAL)
+#define DISPATCH_QUEUE_SERIAL NULL
+#endif
+
 #define LWS_APPLE_DNS_MAX_SERVERS 16
 
 /* dynamic store keys: the global (primary service) resolver set... */
