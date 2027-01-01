@@ -4,6 +4,7 @@ include(CheckCSourceCompiles)
 include(LwsCheckRequirements)
 
 set(requirements 1)
+require_lws_config(LWS_WITH_NETWORK 1 requirements)
 require_lws_config(LWS_WITH_SYS_ASYNC_DNS 1 requirements)
 require_lws_config(LWS_WITH_UDP 1 requirements)
 require_lws_config(LWS_WITH_IPV4 1 requirements)
