@@ -362,11 +362,59 @@ lws_tls_ctx_from_wsi(struct lws *wsi)
 	return wsi->io->tls.ssl->ctx;
 }
 
+#if !defined(LWS_HAVE_mbedtls_x509_crt_parse_cn_inet_pton)
+/*
+ * mbedtls before 3.5 checks the name it was given against the peer cert's
+ * dNSName SANs, or its CN, and nothing else: a server reached by an address
+ * never matches, whatever its cert has.  It keeps every SAN entry of the cert
+ * though, so when the name we gave it is an address, look for it among the
+ * iPAddress ones, which are the 4 or 16 bytes of the address (RFC 5280
+ * 4.2.1.6).  Nonzero if the peer cert has the address we asked for.
+ */
+
+static int
+lws_mbedtls_peer_cert_has_address(struct lws *wsi)
+{
+	mbedtls_ssl_context *ssl = &wsi->io->tls.ssl->ssl;
+	const mbedtls_x509_sequence *cur;
+	const mbedtls_x509_crt *crt;
+	uint8_t ads[16];
+	int n;
+
+	if (!ssl->MBEDTLS_PRIVATE(hostname))
+		return 0;
+
+	n = lws_parse_numeric_address(ssl->MBEDTLS_PRIVATE(hostname), ads,
+				      sizeof(ads));
+	if (n != 4 && n != 16)
+		return 0;
+
+	crt = mbedtls_ssl_get_peer_cert(ssl);
+	if (!crt)
+		return 0;
+
+	/* a cert with no SAN has the one entry, with nothing in it */
+
+	for (cur = &crt->subject_alt_names; cur;
+	     cur = cur->MBEDTLS_PRIVATE_V30_ONLY(next))
+		if (cur->buf.MBEDTLS_PRIVATE_V30_ONLY(p) &&
+		    cur->buf.MBEDTLS_PRIVATE_V30_ONLY(tag) ==
+				(MBEDTLS_ASN1_CONTEXT_SPECIFIC | 7) &&
+		    cur->buf.MBEDTLS_PRIVATE_V30_ONLY(len) == (size_t)n &&
+		    !memcmp(cur->buf.MBEDTLS_PRIVATE_V30_ONLY(p), ads,
+			    (size_t)n))
+			return 1;
+
+	return 0;
+}
+#endif
+
 /*
  * The peer cert verification result as lws judges it.  A client sends its
  * SNI name even when it was told not to check the server's cert against
  * it, and mbedtls checks the cert against the same name: that mismatch is
- * not a failure he asked us to care about.
+ * not a failure he asked us to care about.  Nor is the mismatch an mbedtls
+ * that can't check an address reports for an address the cert has.
  */
 
 uint32_t
@@ -376,6 +424,12 @@ lws_mbedtls_verify_result(struct lws *wsi)
 
 	if (wsi->use_ssl & LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK)
 		flags &= ~(uint32_t)MBEDTLS_X509_BADCERT_CN_MISMATCH;
+
+#if !defined(LWS_HAVE_mbedtls_x509_crt_parse_cn_inet_pton)
+	if ((flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) &&
+	    lws_mbedtls_peer_cert_has_address(wsi))
+		flags &= ~(uint32_t)MBEDTLS_X509_BADCERT_CN_MISMATCH;
+#endif
 
 	return flags;
 }
