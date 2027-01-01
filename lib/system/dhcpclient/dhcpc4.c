@@ -142,6 +142,23 @@ lws_dhcpc4_prep(uint8_t *start, unsigned int bufsiz, lws_dhcpc_req_t *r, int op)
 	return lws_ptr_diff(p, start);
 }
 
+/*
+ * Is the interface already configured the way this lease wants it?  That is
+ * what lws_plat_ifconfig() applies: the address, its mask and the router.
+ */
+
+static int
+lws_dhcpc4_applied(const lws_dhcpc_req_t *r)
+{
+	return r->applied &&
+	       !lws_sa46_compare_ads(&r->held.sa46[LWSDH_SA46_IP],
+				     &r->is.sa46[LWSDH_SA46_IP]) &&
+	       !lws_sa46_compare_ads(&r->held.sa46[LWSDH_SA46_IPV4_ROUTER],
+				     &r->is.sa46[LWSDH_SA46_IPV4_ROUTER]) &&
+	       r->held.nums[LWSDH_IPV4_SUBNET_MASK] ==
+				     r->is.nums[LWSDH_IPV4_SUBNET_MASK];
+}
+
 static int
 callback_dhcpc4(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 	       void *in, size_t len)
@@ -187,16 +204,26 @@ callback_dhcpc4(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		 * that's it... commit to the configuration
 		 */
 
-		/* set up our network interface as offered */
+		/*
+		 * Set up our network interface as offered... unless that is
+		 * how we left it, as at an ordinary renewal.  Configuring it
+		 * takes it down first, which drops its routes, and with them
+		 * every connection that was using it.
+		 */
 
-		if (lws_plat_ifconfig(r->wsi_raw->io->desc.sockfd, &r->is))
-			/*
-			 * Problem setting the IP... maybe something
-			 * transient like racing with NetworkManager?
-			 * Since the sul retries are still around it
-			 * will retry
-			 */
-			return -1;
+		if (!lws_dhcpc4_applied(r)) {
+			if (lws_plat_ifconfig(r->wsi_raw->io->desc.sockfd,
+					      &r->is))
+				/*
+				 * Problem setting the IP... maybe something
+				 * transient like racing with NetworkManager?
+				 * Since the sul retries are still around it
+				 * will retry
+				 */
+				return -1;
+			r->applied = 1;
+		}
+		r->held = r->is;
 
 #if defined(LWS_WITH_SYS_ASYNC_DNS)
 		/*
@@ -378,8 +405,14 @@ lws_dhcpc4_retry_conn(struct lws_sorted_usec_list *sul)
 		return;
 	}
 
-	/* force the network if up */
-	lws_plat_if_up((const char *)&r[1], r->wsi_raw->io->desc.sockfd, 0);
+	/*
+	 * Force the network if up, from down so it starts clean... but not
+	 * while it carries a lease of ours, eg, at a renewal: down takes its
+	 * routes and the connections using them with it
+	 */
+	if (!r->applied)
+		lws_plat_if_up((const char *)&r[1],
+			       r->wsi_raw->io->desc.sockfd, 0);
 	lws_plat_if_up((const char *)&r[1], r->wsi_raw->io->desc.sockfd, 1);
 
 	r->wsi_raw->user_space = r;
