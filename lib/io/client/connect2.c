@@ -445,6 +445,16 @@ solo:
 		return NULL;
 
 #if defined(LWS_WITH_TLS)
+	/*
+	 * We are going to make a network connection of our own.  If it is the
+	 * first tls one of the vhost's client ctx, that may have the OS trust
+	 * store to load, which can take seconds.  It is done here, while
+	 * there is no peer yet: left until the tls session is made, the server
+	 * has accepted us and is timing our handshake meanwhile.
+	 */
+	if (wsi->use_ssl & LCCSCF_USE_SSL)
+		lws_tls_client_vhost_os_trust(wsi->a.vhost);
+
 	if (wsi->a.context->alpn_cache && wsi->use_ssl && wsi->c_port) {
 		char key[256];
 		const char *cached_alpn;

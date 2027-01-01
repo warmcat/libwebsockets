@@ -48,7 +48,9 @@ them reach `srv`.  It is run only on the OpenSSL family.
 Loading the OS trust store is by far the most expensive part of making a
 client tls ctx, and every tls vhost has one, though most never connect.  So
 the OS trust is loaded into a ctx by its first client connection, not when
-the ctx is made.
+the ctx is made.  That connection loads it as it starts, before it connects:
+the load can take seconds, and a server that has already accepted the
+connection would be timing its handshake meanwhile.
 
 |vhost|created with|connecting to `srv`|
 |---|---|---|
