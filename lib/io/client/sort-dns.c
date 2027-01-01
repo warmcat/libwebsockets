@@ -687,10 +687,14 @@ lws_sort_dns(struct lws *wsi, const struct addrinfo *result)
 		/*
 		 * Let's assess this DNS result in terms of route
 		 * selection, eg, if no usable net route or gateway for it,
-		 * we don't have a way to use it if we listed it
+		 * we don't have a way to use it if we listed it.
+		 *
+		 * A packet socket is opened on a network interface, and is
+		 * not sent anywhere by the routing table: it is how a dhcp
+		 * client gets the address the routes come from.
 		 */
 
-		if (use_rt && !wsi->io->do_bind) {
+		if (use_rt && !wsi->io->do_bind && !wsi->io->pf_packet) {
 
 			estr = _lws_route_est_outgoing(pt, &ds->dest);
 			if (!estr) {

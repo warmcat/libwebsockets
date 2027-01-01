@@ -1031,9 +1031,10 @@ lws_create_adopt_udp2(struct lws *wsi, const char *ads,
 		 * the routing-table checks judge a wildcard bind like :: or
 		 * 0.0.0.0 as an unreachable destination and cull the listener
 		 * when the netlink coldplug completes on a host without a
-		 * route of that family.
+		 * route of that family.  A packet socket is not connected
+		 * either, and the routes changing under it must not close it.
 		 */
-		if (!wsi->io->do_bind)
+		if (!wsi->io->do_bind && !wsi->io->pf_packet)
 			lws_io_peer_set(wsi, &s->dest, LWS_PEER_KIND_SOCKET,
 					LWS_PEER_CRED_HEARSAY);
 
@@ -1217,7 +1218,7 @@ lws_create_adopt_udp2(struct lws *wsi, const char *ads,
 
 	if (wsi->io->udp)
 		wsi->io->udp->sa46 = dest;
-	if (!wsi->io->do_bind)
+	if (!wsi->io->do_bind && !wsi->io->pf_packet)
 		lws_io_peer_set(wsi, &dest, LWS_PEER_KIND_SOCKET,
 				LWS_PEER_CRED_HEARSAY);
 
