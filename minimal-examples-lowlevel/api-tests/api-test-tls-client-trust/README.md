@@ -39,7 +39,7 @@ The clients verify the server cert for real, with no relaxations.
 
 ## The OS trust store
 
-With `--os-trust`, only `g` and `h` are made and run instead.  They have no CA
+With `--os-trust`, `g` and `h` are made and run instead.  They have no CA
 of their own and the OS trust store on.  The ctest runs it with
 `SSL_CERT_FILE` naming `localhost-100y.cert`, so that the OpenSSL family's
 default verify paths, which stand for the OS trust store, are all that lets
@@ -55,6 +55,18 @@ the ctx is made.
 |`g`|no CA, the OS trust store on|served: its connection loads the OS trust first|
 |`h`|the same as `g`, sharing its ctx|served|
 
+Where lws has Secure Streams with a JSON policy, a stream then tries `srv`
+too.  Its policy's trust store holds only `unrelated-ca.crt`, and the vhost
+lws makes for a trust store is named for it, `pin`:
+
+|vhost|created with|connecting to `srv`|
+|---|---|---|
+|`pin`|by the policy, from its trust store|refused: what a policy pins is all its streams trust, whatever the OS trusts|
+
+The OpenSSL family adds the CA a client vhost is given to the OS trust store
+unless the vhost has `LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS`, which a trust
+store's vhost used to lack: the stream was served.
+
 ## Running it
 
 ```
@@ -66,4 +78,4 @@ $ lws-api-test-tls-client-trust -p 7681 --certs <this dir>
 |`-p <port>`|Port of the server vhost (default 7681)|
 |`-s <address>`|Address the clients connect to (default `localhost`)|
 |`--certs <dir>`|Dir holding the certs and key (default `.`)|
-|`--os-trust`|Run the OS trust store cases `g` and `h` instead, see above|
+|`--os-trust`|Run the OS trust store cases instead, see above|
