@@ -376,6 +376,22 @@ platforms" of one backend's dimension is usually a version split.
    - its own `--enable-libwebsockets` defines `OPENSSL_NO_EC`: lws then
      leaves out the server's ECDH curve setup and the ACME ECDSA CSR, but
      not `lws_genec`, which works on it.
+ - **A wolfSSL api can arrive before it does what lws wants**, and a
+   cmake probe for the function can't tell.
+   `EVP_PKEY_new_raw_private_key()` is in 5.9.2 and 5.9.4, taking
+   Ed25519 / Ed448 / X25519 / X448 keys only: `EVP_PKEY_HMAC` is refused
+   until 5.9.6.  `lws_genhmac` used it wherever it was found, so on those
+   every HMAC failed at init, and HKDF, the QUIC Initial keys, and the
+   JOSE and COSE HMACs with it.  wolfSSL stays on `HMAC_CTX`.  Before
+   using a newly found OpenSSL-compat api on wolfSSL, read what the
+   oldest wolfSSL that has it does with it.
+ - **Sai's wolfSSL is not the release its version says** (2027-01): it
+   reports 5.9.1 and has apis the 5.9.1 release lacks
+   (`wolfSSL_EVP_PKEY_new_raw_private_key`, `wolfSSL_BN_bn2binpad`), ie,
+   it is wolfSSL git from between 5.9.1 and 5.9.2.  Compare the
+   `Looking for` lines of a Sai wolfSSL task's cmake step with your own
+   before trusting a local reproduction: the 5.9.1 tarball passes what
+   fails there.
  - **JOSE / COSE / GENCRYPTO on wolfSSL** are only in the Sai config
    `wolfssl-jose-cose`; `default-wolfssl` says nothing about them.
    `api-test-gencrypto` was not built on wolfSSL at all until 2026-12.
@@ -398,6 +414,14 @@ platforms" of one backend's dimension is usually a version split.
    `CMAKE_ASM_FLAGS` as well as `CMAKE_C_FLAGS`.
    A set of defines is a wolfSSL version's: one from a newer wolfSSL
    doesn't build an older one.
+   After 5.9.1 the cmake build also needs `WOLFSSL_WC_MLKEM` among the
+   defines and `-DWOLFSSL_MLKEM=yes` (else it compiles the liboqs
+   ML-KEM), and, with `WC_RNG_BANK_SUPPORT` among them,
+   `wolfcrypt/src/rng_bank.c` added to the sources in
+   `cmake/functions.cmake`: without it the library links with undefined
+   symbols, and every lws function probe then fails with "requires a
+   wolfSSL that also has...".  `make install` puts cmake's own
+   `wolfssl/options.h` back each time.
 
 ## FreeRTOS / ESP32
 

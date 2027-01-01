@@ -744,7 +744,10 @@ a log is evidence that something was or was not emitted.
  - `LWS_WITH_NETLINK` defaults ON on Linux even with
    `LWS_WITH_NETWORK=0`, so a test asking only for netlink is built on
    Sai's nonetwork builds and fails to compile there: ask for
-   `LWS_WITH_NETWORK 1` too.  Library code in features that build without
+   `LWS_WITH_NETWORK 1` too.  The same goes for `LWS_WITH_SYS_ASYNC_DNS`,
+   `LWS_WITH_UDP` and `LWS_WITH_IPV4`, which also stay ON.
+   `cmake .. -DLWS_WITH_NETWORK=0 && make` checks it in a couple of
+   minutes.  Library code in features that build without
    network (eg dlo) can't call `lws_sul_schedule()` outside a
    network-only guard, or libwebsockets.so fails to link on nonetwork.
  - Raw-socket wsi skip the close shutdown (close.c, role_ops_raw_skt): an

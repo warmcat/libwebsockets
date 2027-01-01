@@ -636,6 +636,14 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    backend forgives only an unknown issuer / unverifiable leaf, so an
    expired cert is still refused there without `LCCSCF_ALLOW_EXPIRED`.
    api-test-tls-client-expired pins what the flags forgive.
+ - **A server reached by its address** needs the cert to have it as an
+   iPAddress SAN, and not every library looks: BearSSL never does, nor
+   mbedtls before 3.5 (Sai still builds 2.28).  lws matches it itself
+   there, from the cert the backend already holds
+   (`lws_mbedtls_verify_result()`, bearssl's `wrap_end_chain()`).  A tls
+   test that dials an address passes on the big libraries and fails on
+   those two if a new backend path forgets it; api-test-tls-client-trust
+   has both the address the cert has and one it lacks.
 
 ## Raw connections
 
@@ -841,6 +849,13 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
    is; the redirect counter was not, and reset to 0 on every redirect that
    needed a new connection (G-026).  h1 and h3 keep the request on the
    same wsi.
+ - **A role's `client_bind` returns 1 for "I took the wsi"**, 0 for "not
+   mine", and below zero to fail the connect.  Returning 1 on an error
+   path, as the quic one did, has the caller go on with a wsi whose
+   `role_ops` is NULL and crash on it.  `connect2.c` binds a wsi again
+   that is already in the quic role (a learned alt-svc): a failure there
+   must leave what the role's close will free, a failure before the role
+   was set must free what the bind made.
 
 ## State machines
 
