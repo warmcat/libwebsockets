@@ -613,6 +613,11 @@ a log is evidence that something was or was not emitted.
  - Any minimal example runs on libuv with `--uv` when `LD_LIBRARY_PATH`
    includes the build tree's `lib/` (where the evlib plugin is built): a
    quick way to fault-inject the evlib-plugin paths.
+ - `LWS_WITH_SYS_ASYNC_DNS`, `LWS_WITH_UDP` and `LWS_WITH_IPV4` stay ON
+   with `LWS_WITH_NETWORK=0`, so a test asking only for those is built on
+   Sai's nonetwork builds and fails to compile there: ask for
+   `LWS_WITH_NETWORK 1` too.  `cmake .. -DLWS_WITH_NETWORK=0 && make`
+   checks it in a couple of minutes.
  - Raw-socket wsi skip the close shutdown (close.c, role_ops_raw_skt): an
    lws raw client that sets SO_LINGER 0 and returns -1 sends a
    deterministic RST, an easy way to test a server seeing a peer reset.
