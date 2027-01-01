@@ -2151,7 +2151,13 @@ lws_create_context(const struct lws_context_creation_info *info)
 			ii.vhost_name	= "system";
 			ii.pprotocols	= pp;
 			ii.port		= CONTEXT_PORT_NO_LISTEN;
-			ii.options	= LWS_SERVER_OPTION_VH_INSTANTIATE_ALL_PROTOCOLS;
+			/*
+			 * No pvos, so all of the vhost's own protocols are
+			 * instantiated.  It must not ask for that with
+			 * LWS_SERVER_OPTION_VH_INSTANTIATE_ALL_PROTOCOLS:
+			 * that instantiates every plugin protocol as well,
+			 * in every context, on a vhost nobody can reach.
+			 */
 
 			ccop = context->protocols_copy;
 			context->protocols_copy = NULL;
