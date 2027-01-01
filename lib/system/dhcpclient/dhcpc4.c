@@ -267,12 +267,26 @@ callback_dhcpc4(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 							   LWS_US_PER_SEC);
 		}
 
-		lws_state_transition_steps(&wsi->a.context->mgr_system,
-					   LWS_SYSTATE_OPERATIONAL);
+		/*
+		 * What is left is user code, the system state's notifiers and
+		 * the lease callback, and either may remove the interface:
+		 * r is not ours to touch once they ran.  So the wsi lets go
+		 * of r first, and closes on its own when we return, and the
+		 * callback is given the lease from a copy.
+		 */
+		{
+			lws_dhcpc_ifstate_t is = r->is;
+			void *opaque = r->opaque;
+			dhcpc_cb_t cb = r->cb;
 
-		r->cb(r->opaque, &r->is);
+			r->wsi_raw = NULL;
+			wsi->user_space = NULL;
 
-		r->wsi_raw = NULL;
+			lws_state_transition_steps(&wsi->a.context->mgr_system,
+						   LWS_SYSTATE_OPERATIONAL);
+
+			cb(opaque, &is);
+		}
 
 		return -1; /* close the broadcast wsi */
 
