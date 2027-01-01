@@ -941,6 +941,36 @@ lws_gnutls_client_hostname(struct lws *wsi, char *buf, size_t len)
 	return !buf[0];
 }
 
+#if defined(LWS_SSL_CLIENT_DEFER_OS_CA_CERTS)
+/*
+ * The creds get the OS trust store before the first client session verifies
+ * with them: its connection loads it as it starts, before it connects, since
+ * that can take over a second.
+ */
+
+void
+lws_tls_client_vhost_os_trust(struct lws_vhost *vh)
+{
+	int n = 0;
+
+	lws_context_lock(vh->context, __func__); /* ------------- cx { */
+
+	if (vh->tls.ssl_client_ctx &&
+	    vh->tls.ssl_client_ctx->system_trust_pending) {
+		/* nothing can have verified with the creds before this */
+		vh->tls.ssl_client_ctx->system_trust_pending = 0;
+		n = gnutls_certificate_set_x509_system_trust(
+					vh->tls.ssl_client_ctx->creds);
+	}
+
+	lws_context_unlock(vh->context); /* } cx ------------- */
+
+	if (n < 0)
+		lwsl_vhost_warn(vh, "unable to load OS trust store: %s",
+				gnutls_strerror(n));
+}
+#endif
+
 int
 lws_ssl_client_bio_create(struct lws *wsi)
 {
@@ -1041,20 +1071,8 @@ lws_ssl_client_bio_create(struct lws *wsi)
 
 	wsi->io->tls.ssl = (lws_tls_conn *)session;
 
-#if defined(LWS_SSL_CLIENT_DEFER_OS_CA_CERTS)
-	if (wsi->a.vhost->tls.ssl_client_ctx->system_trust_pending) {
-		int n;
-
-		/* nothing can have verified with the creds before this */
-		wsi->a.vhost->tls.ssl_client_ctx->system_trust_pending = 0;
-		n = gnutls_certificate_set_x509_system_trust(
-				wsi->a.vhost->tls.ssl_client_ctx->creds);
-		if (n < 0)
-			lwsl_vhost_warn(wsi->a.vhost,
-					"unable to load OS trust store: %s",
-					gnutls_strerror(n));
-	}
-#endif
+	/* usually loaded already, as the connection started */
+	lws_tls_client_vhost_os_trust(wsi->a.vhost);
 
 	gnutls_priority_set(session, wsi->a.vhost->tls.ssl_client_ctx->priority);
 	gnutls_credentials_set(session, GNUTLS_CRD_CERTIFICATE, wsi->a.vhost->tls.ssl_client_ctx->creds);

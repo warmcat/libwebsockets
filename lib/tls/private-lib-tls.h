@@ -394,6 +394,21 @@ lws_tls_client_vhost_extra_cert_mem(struct lws_vhost *vh, const uint8_t *der, si
 int
 lws_tls_client_vhost_ca_mem_parse(struct lws_vhost *vh, const void *ca_mem,
 				  unsigned int ca_mem_len);
+
+/*
+ * Where the OS trust store is left for a client tls ctx's first connection to
+ * load, loads it into vh's if it is still waiting.  That can take seconds, so
+ * a client connection does it as it starts, before it has a peer whose
+ * handshake timeout would be running meanwhile.  Otherwise it does nothing.
+ */
+#if defined(LWS_WITH_SCHANNEL) || defined(LWS_WITH_BEARSSL) || \
+    defined(LWS_WITH_MBEDTLS) || defined(LWS_WITH_OPENHITLS) || \
+    (defined(LWS_WITH_GNUTLS) && !defined(LWS_SSL_CLIENT_DEFER_OS_CA_CERTS))
+#define lws_tls_client_vhost_os_trust(_vh) (void)(_vh)
+#else
+void
+lws_tls_client_vhost_os_trust(struct lws_vhost *vh);
+#endif
 #endif
 
 int

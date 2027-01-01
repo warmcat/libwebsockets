@@ -339,13 +339,14 @@ OpenSSL_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ctx)
  * Loading the OS trust store into a client ctx is by far the most expensive
  * part of making one: OpenSSL's default verify paths parse the whole system
  * bundle, ~10ms on linux and ~600ms on windows, and on windows the platform
- * store is imported as well.  Every tls vhost gets a client ctx, but most
- * never make a client connection, so the trust is loaded by the first
- * connection that will verify against it, not when the ctx is made.
+ * store is imported as well; wolfSSL 5.9 can take seconds.  Every tls vhost
+ * gets a client ctx, but most never make a client connection, so the trust is
+ * loaded by the first connection that will verify against it, not when the ctx
+ * is made.  That connection loads it as it starts, before it connects.
  */
 
-static void
-lws_tls_client_ctx_os_trust(struct lws_vhost *vh)
+void
+lws_tls_client_vhost_os_trust(struct lws_vhost *vh)
 {
 	struct lws_tls_client_reuse *tcr = vh->tls.tcr;
 
@@ -443,7 +444,8 @@ lws_ssl_client_bio_create(struct lws *wsi)
 		return -1;
 	}
 
-	lws_tls_client_ctx_os_trust(wsi->a.vhost);
+	/* usually loaded already, as the connection started */
+	lws_tls_client_vhost_os_trust(wsi->a.vhost);
 
 	wsi->io->tls.ssl = SSL_new(wsi->a.vhost->tls.ssl_client_ctx);
 	if (!wsi->io->tls.ssl) {
@@ -1241,7 +1243,7 @@ lws_tls_client_create_vhost_context(struct lws_vhost *vh,
 	tcr->ssl_client_ctx = vh->tls.ssl_client_ctx;
 	tcr->refcount = 1;
 	tcr->unshared = !!info->client_ssl_ctx_unshared;
-	/* see lws_tls_client_ctx_os_trust() */
+	/* see lws_tls_client_vhost_os_trust() */
 	tcr->os_trust_pending = !lws_check_opt(vh->options,
 					LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS);
 	memcpy(tcr->hash, hash, len);
