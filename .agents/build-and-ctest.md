@@ -44,9 +44,12 @@
    implied option off** (eg, `-DLWS_ROLE_DBUS=0` where dbus headers are
    missing): `CMakeLists-implied-options.txt` sets them as plain variables
    after the cache.  Spell the option list out instead, in a fresh tree.
- - **`LWS_WITH_SYS_DHCP_CLIENT` gates the system state** at
-   `LWS_SYSTATE_DHCP` until an interface has a lease: with it on, client
-   tests sit forever before OPERATIONAL.  Never put it in a ctest config.
+ - **`LWS_WITH_SYS_DHCP_CLIENT` holds the boot** at `LWS_SYSTATE_DHCP`
+   only while an interface was given to `lws_dhcpc_request()` and none has
+   a lease, so it can be in a ctest config.  In trees from before that
+   ("dhcpc: the boot only waits for a lease when an interface was given to
+   us"), building it in was enough: every client test sat forever before
+   OPERATIONAL.
  - **The auth-server plugin needs `LWS_WITH_STRUCT_JSON=1`.**  The lwsws-oauth tests are
    load-sensitive: server stalls inside sqlite commits (G-676) time clients
    out, and lwsws-oauth-rows can outlast its 60s `jwt-validity-secs` under
