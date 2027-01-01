@@ -166,6 +166,16 @@ if (requirements)
 			
 			list(APPEND mytests http-client-fi-user-est-fail)
 			add_test(NAME http-client-fi-user-est-fail COMMAND lws-minimal-http-client -l --server ${LWS_CTEST_SERVER_RESOLVE} -p ${PORT_HC_SRV} --expected-exit 3 --fault-injection "wsi/user_reject_at_est")	
+
+			#
+			# An h3 client whose quic bind fails, here at making
+			# its Initial keys, is a connection that could not be
+			# started, as the caller hears from the connect
+			#
+			if (has_h3)
+				list(APPEND mytests http-client-fi-quic-bindfail)
+				add_test(NAME http-client-fi-quic-bindfail COMMAND lws-minimal-http-client --h3 -l --server ${LWS_CTEST_SERVER_RESOLVE} -p ${PORT_HC_SRV} --expected-exit 3 --fault-injection "wsi=user/quic_cli_initial_keys")
+			endif()
 		else()
 			message("... NO LWS_WITH_SYS_FAULT_INJECTION")
 		endif()
