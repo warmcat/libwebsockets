@@ -463,6 +463,11 @@ typedef int (*dhcpc_cb_t)(void *opaque, lws_dhcpc_ifstate_t *is);
  *
  * Register a network interface as being managed by DHCP.  lws will proceed to
  * try to acquire an IP.  Requires LWS_WITH_SYS_DHCP_CLIENT at cmake.
+ *
+ * While there are interfaces registered and none has a lease, the boot waits
+ * at LWS_SYSTATE_DHCP: so register before the boot gets there, eg, straight
+ * after creating the context, if the later states should have the network.
+ * With no interface registered, the boot does not wait there for the client.
  */
 LWS_EXTERN LWS_VISIBLE int
 lws_dhcpc_request(struct lws_context *c, const char *i, int af, dhcpc_cb_t cb,
