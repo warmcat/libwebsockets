@@ -79,6 +79,9 @@ enum {
 	LWSDHC4POPT_END_OPTIONS		= 255
 };
 
+/* how many nameservers of a lease we keep, LWSDH_SA46_DNS_SRV_1.. */
+#define LWS_DHCPC_DNS_COUNT (LWSDH_SA46_DNS_SRV_4 + 1 - LWSDH_SA46_DNS_SRV_1)
+
 typedef struct lws_dhcpc_req {
 	lws_dll2_t		list;
 
@@ -100,6 +103,11 @@ typedef struct lws_dhcpc_req {
 	 */
 	lws_dhcpc_ifstate_t	held;
 
+#if defined(LWS_WITH_SYS_ASYNC_DNS)
+	/* the lease's nameservers that we added to the resolver ourselves */
+	lws_sockaddr46		dns[LWS_DHCPC_DNS_COUNT];
+#endif
+
 	uint16_t		retry_count_conn;
 	uint16_t		retry_count_write;
 	uint8_t			xid[4];
@@ -119,3 +127,8 @@ lws_dhcpc4_parse(lws_dhcpc_req_t *r, void *in, size_t len);
 
 void
 lws_dhcpc_retry_write(struct lws_sorted_usec_list *sul);
+
+#if defined(LWS_WITH_SYS_ASYNC_DNS)
+void
+lws_dhcpc_dns_sync(lws_dhcpc_req_t *r, const lws_dhcpc_ifstate_t *is);
+#endif

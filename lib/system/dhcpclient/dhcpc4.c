@@ -230,13 +230,13 @@ callback_dhcpc4(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 		 * Only now we accepted and applied the offer do the DNS
 		 * servers it mentioned get pinned into the resolver... the
 		 * parser deliberately only collected them, since a packet we
-		 * end up rejecting must not be able to steer our name lookups
+		 * end up rejecting must not be able to steer our name lookups.
+		 *
+		 * They take the place of the ones the lease before this one
+		 * brought, eg, at a renewal.
 		 */
 
-		for (n = LWSDH_SA46_DNS_SRV_1; n <= LWSDH_SA46_DNS_SRV_4; n++)
-			if (r->is.sa46[n].sa4.sin_family == AF_INET)
-				lws_async_dns_server_add(r->context,
-							 &r->is.sa46[n]);
+		lws_dhcpc_dns_sync(r, &r->is);
 #endif
 
 		/* clear timeouts related to the broadcast socket */

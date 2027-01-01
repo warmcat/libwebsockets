@@ -36,10 +36,52 @@ lws_dhcpc_retry_write(struct lws_sorted_usec_list *sul)
 		lws_callback_on_writable(r->wsi_raw);
 }
 
+#if defined(LWS_WITH_SYS_ASYNC_DNS)
+/*
+ * The resolver asks the nameservers of the lease we hold.  is is the lease
+ * just committed, or NULL when we are going away: its nameservers are added,
+ * and the ones we added for the lease before it are taken back.  Each removal
+ * takes back an add of our own, so what user code or another interface added
+ * stays.
+ *
+ * The new ones are added first: one that is in both leases, as at any
+ * ordinary renewal, then stays listed throughout, and the lookups waiting on
+ * it are not failed.
+ */
+
+void
+lws_dhcpc_dns_sync(lws_dhcpc_req_t *r, const lws_dhcpc_ifstate_t *is)
+{
+	lws_sockaddr46 was[LWS_DHCPC_DNS_COUNT];
+	int n;
+
+	memcpy(was, r->dns, sizeof(was));
+	memset(r->dns, 0, sizeof(r->dns));
+
+	for (n = 0; is && n < LWS_DHCPC_DNS_COUNT; n++) {
+		const lws_sockaddr46 *sa46 = &is->sa46[LWSDH_SA46_DNS_SRV_1 + n];
+
+		/* one we could not add is not ours to take back later */
+		if (sa46->sa4.sin_family == AF_INET &&
+		    lws_async_dns_server_add(r->context, sa46))
+			r->dns[n] = *sa46;
+	}
+
+	for (n = 0; n < LWS_DHCPC_DNS_COUNT; n++)
+		if (was[n].sa4.sin_family)
+			lws_async_dns_server_remove(r->context, &was[n]);
+}
+#endif
+
 static void
 lws_dhcpc_destroy(lws_dhcpc_req_t **pr)
 {
 	lws_dhcpc_req_t *r = *pr;
+
+#if defined(LWS_WITH_SYS_ASYNC_DNS)
+	/* the resolver stops asking the nameservers our lease brought */
+	lws_dhcpc_dns_sync(r, NULL);
+#endif
 
 	lws_sul_cancel(&r->sul_conn);
 	lws_sul_cancel(&r->sul_write);

@@ -513,6 +513,11 @@ typedef int (*dhcpc_cb_t)(void *opaque, lws_dhcpc_ifstate_t *is);
  *
  * Register a network interface as being managed by DHCP.  lws will proceed to
  * try to acquire an IP.  Requires LWS_WITH_SYS_DHCP_CLIENT at cmake.
+ *
+ * With LWS_WITH_SYS_ASYNC_DNS, the nameservers the lease names are added to
+ * the resolver as by lws_async_dns_server_add(), so they are asked in place
+ * of the platform's.  Those of a later lease replace them, and
+ * lws_dhcpc_remove() takes them back.
  */
 LWS_EXTERN LWS_VISIBLE int
 lws_dhcpc_request(struct lws_context *c, const char *i, int af, dhcpc_cb_t cb,
@@ -524,7 +529,9 @@ lws_dhcpc_request(struct lws_context *c, const char *i, int af, dhcpc_cb_t cb,
  * \param context: the lws_context
  * \param iface: the interface name, like "eth0"
  *
- * Remove handling of the network interface from dhcp.
+ * Remove handling of the network interface from dhcp.  The nameservers its
+ * lease added to the resolver are removed from it.  \p iface NULL removes
+ * every interface.
  */
 LWS_EXTERN LWS_VISIBLE int
 lws_dhcpc_remove(struct lws_context *context, const char *iface);
