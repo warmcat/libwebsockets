@@ -122,7 +122,7 @@ htmlss_parse(htmlss_t *m)
 			 * The last one out resumes the parse from here.
 			 */
 
-			if (lws_dlo_ss_assets_active(m->cx)) {
+			if (lws_dlo_ss_assets_active_lhp(m->cx, &m->lhp)) {
 				m->lhp.await_assets = 1;
 				lwsl_notice("%s: deferring completion for "
 					    "outstanding assets\n", __func__);
