@@ -587,6 +587,21 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
 
 ## TLS
 
+ - **On the OpenSSL family a CA given to a client vhost is added to the OS
+   trust store, not used alone** (GnuTLS and Schannel use it alone): the
+   vhost still accepts a cert any OS root signed, unless it has
+   `LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS`.  Secure Streams trust store
+   vhosts have it (api-test-tls-client-trust `--os-trust`, which stands
+   the OS store in with `SSL_CERT_FILE`); plain client vhosts and JIT
+   trust vhosts are as the app made them.
+ - **The OS trust store is loaded by a client ctx's first connection, not
+   with the ctx** (OpenSSL family; GnuTLS with
+   `LWS_SSL_CLIENT_DEFER_OS_CA_CERTS`), and it blocks the event loop for
+   as long as the tls library takes: ~10ms for OpenSSL on linux, ~600ms on
+   windows, seconds for wolfSSL 5.9.  It happens in
+   `lws_client_connect_2_dnsreq()`, before there is a peer.  Anything that
+   moves it later than the connect has a server timing the handshake
+   while the client is parsing certs.
  - Never close the fd a TLS object was created with as if it were still
    the wsi's socket: QUIC client TLS is created lazily, and racer
    promotion or socket swaps reuse fd numbers.
@@ -647,6 +662,12 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
 
 ## Raw connections
 
+ - **`listen_accept_role` / `listen_accept_protocol` do nothing without
+   `LWS_SERVER_OPTION_ADOPT_APPLY_LISTEN_ACCEPT_CONFIG`** on the vhost:
+   what it accepts is http, which answers a tls hello or anything else
+   that isn't a request with a 400 at once.  A test's "server that never
+   says anything" made without it is not silent (api-test-dlo-ui was
+   passing only because of that 400).
  - **Raw-skt connections get no timeout at all**: accepted or reached by
    http fallback, they have `NO_PENDING_TIMEOUT` set before the adoption
    callback (ops-raw-skt.c, server.c `lws_http_to_raw()`), so a raw
@@ -886,6 +907,9 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
 
 ## Secure Streams
 
+ - **A streamtype's `tls_trust_store` is all it trusts**: the vhost made
+   for the store has the OS trust off on every tls library.  A streamtype
+   with no trust store uses the OS trust, on `_ss_default`.
  - **The SS proxy's peer-credential check covers only abstract (`@`)
    sockets**: a filesystem-path proxy socket with no `ss_proxy_perms` is
    protected only by the umask (G-599).  An SS tx callback's returned
@@ -968,6 +992,14 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
 
 ## lhp (html / css)
 
+ - **One context can be laying out several documents at once** (a dlo
+   ui's title strip and the page in its body), and the asset lists are
+   the context's.  Anything a document does about "assets" must pick its
+   own by `ds->lhp`: an asset resumes only the document that asked for
+   it, so a document that waits on another's is never woken (it deferred
+   its completion on `lws_dlo_ss_assets_active()`, over the whole context,
+   until "lhp: a document waits for its own assets only").  api-test-dlo-ui's steps 16 - 18 are the two-document
+   case.
  - **`lws_fx_t` between -1 and 0 has `whole == 0` and a negative `frac`**,
    so test the sign with `lws_neg()`, never `whole < 0`.  dlo-rect's
    `isect()` took the square root of -0.25 that way, drawing the top row of
@@ -1171,6 +1203,15 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
 
 ## Plugins and stubs
 
+ - **Every vhost lists every plugin protocol, but one is instantiated only
+   where it is asked for** (a pvo naming it, or
+   `LWS_SERVER_OPTION_VH_INSTANTIATE_ALL_PROTOCOLS`).  lws's own "system"
+   vhost asks for none (api-test-system-vhost).  With
+   `LWS_WITH_PLUGINS_BUILTIN`, which `LWS_WITH_DISTRO_RECOMMENDED` turns
+   on, every context of every test has all the plugins, so a
+   `PROTOCOL_INIT` that does real work costs every vhost that
+   instantiates it: protocol_webtransport_test fills and hashes 4MB, 80 -
+   100ms here and up to 2.7s under gcov on an arm builder.
  - **dht-dnssec `fetch_zone`:** the fetch cb is called while the request
    is still listed, so cancelling from inside cb is a use-after-free; a
    cancel with domain NULL drops every request with that opaque (G-220).
