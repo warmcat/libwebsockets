@@ -98,6 +98,12 @@ struct lws_tls_conn {
 #endif
 
 	char *client_hostname;
+	/*
+	 * client_hostname as the 4 or 16 bytes of an address, when it is one
+	 * and the server cert must have it: see wrap_start_chain()
+	 */
+	uint8_t peer_ads[16];
+	uint8_t peer_ads_len;
 	size_t pending_app_data_len;
 	struct lws_tls_ctx *ctx;
 	unsigned int tls_use_ssl;

@@ -1027,11 +1027,114 @@ out:
 }
 #endif
 
+/*
+ * Nonzero if the cert's subjectAltName has the address ads as an iPAddress,
+ * which is the 4 or 16 bytes of it (RFC 5280 4.2.1.6).  Anything we can't
+ * follow in the cert is "no".
+ */
+
+static int
+lws_x509_has_address(const struct lws_x509_cert *x509, const uint8_t *ads,
+		     size_t ads_len)
+{
+	const uint8_t *p, *end, *tbs_end, *ext_end, *e_end, *oid;
+	size_t tlen, oid_len;
+	int tag, n;
+
+	if (!x509 || !x509->der || !ads_len)
+		return 0;
+
+	p = x509->der;
+	end = p + x509->der_len;
+
+	/* Certificate, and the TBSCertificate it starts with */
+	if (lws_asn1_get_tlv(&p, end, &tag, &tlen) || tag != 0x30)
+		return 0;
+	end = p + tlen;
+	if (lws_asn1_get_tlv(&p, end, &tag, &tlen) || tag != 0x30)
+		return 0;
+	tbs_end = p + tlen;
+
+	/* version [0] EXPLICIT, optional */
+	if (p < tbs_end && *p == 0xa0) {
+		if (lws_asn1_get_tlv(&p, tbs_end, &tag, &tlen))
+			return 0;
+		p += tlen;
+	}
+
+	/* serialNumber, signature, issuer, validity, subject, SPKI */
+	for (n = 0; n < 6; n++) {
+		if (lws_asn1_get_tlv(&p, tbs_end, &tag, &tlen))
+			return 0;
+		p += tlen;
+	}
+
+	/* issuerUniqueID [1] and subjectUniqueID [2] IMPLICIT, optional */
+	while (p < tbs_end && ((*p & 0xdf) == 0x81 || (*p & 0xdf) == 0x82)) {
+		if (lws_asn1_get_tlv(&p, tbs_end, &tag, &tlen))
+			return 0;
+		p += tlen;
+	}
+
+	/* extensions [3] EXPLICIT SEQUENCE OF Extension */
+	if (p >= tbs_end || *p != 0xa3 ||
+	    lws_asn1_get_tlv(&p, tbs_end, &tag, &tlen) ||
+	    lws_asn1_get_tlv(&p, p + tlen, &tag, &tlen) || tag != 0x30)
+		return 0;
+	ext_end = p + tlen;
+
+	while (p < ext_end) {
+		/* Extension: extnID, optional critical, extnValue */
+		if (lws_asn1_get_tlv(&p, ext_end, &tag, &tlen) || tag != 0x30)
+			return 0;
+		e_end = p + tlen;
+		if (lws_asn1_get_tlv(&p, e_end, &tag, &tlen) || tag != 0x06)
+			return 0;
+		oid = p;
+		oid_len = tlen;
+		p += tlen;
+		if (p < e_end && *p == 0x01) {
+			if (lws_asn1_get_tlv(&p, e_end, &tag, &tlen))
+				return 0;
+			p += tlen;
+		}
+		if (lws_asn1_get_tlv(&p, e_end, &tag, &tlen) || tag != 0x04)
+			return 0;
+
+		/* id-ce-subjectAltName is 2.5.29.17, and there is only one */
+		if (oid_len != 3 || oid[0] != 0x55 || oid[1] != 0x1d ||
+		    oid[2] != 0x11) {
+			p = e_end;
+			continue;
+		}
+
+		/* GeneralNames: iPAddress is [7] IMPLICIT OCTET STRING */
+		if (lws_asn1_get_tlv(&p, e_end, &tag, &tlen) || tag != 0x30)
+			return 0;
+		e_end = p + tlen;
+		while (p < e_end) {
+			if (lws_asn1_get_tlv(&p, e_end, &tag, &tlen))
+				return 0;
+			if (tag == 0x87 && tlen == ads_len &&
+			    !memcmp(p, ads, ads_len))
+				return 1;
+			p += tlen;
+		}
+
+		return 0;
+	}
+
+	return 0;
+}
+
 static void
 wrap_start_chain(const br_x509_class **ctx, const char *server_name)
 {
 	lws_tls_conn *conn = lws_container_of((br_x509_minimal_context *)ctx, lws_tls_conn, x509_ctx);
+	int n;
+
 	conn->capturing_peer_cert = 1;
+	conn->peer_ads_len = 0;
 	if (conn->peer_cert) lws_x509_destroy(&conn->peer_cert);
 	/*
 	 * The client sends its SNI even when it was told not to check the
@@ -1039,6 +1142,21 @@ wrap_start_chain(const br_x509_class **ctx, const char *server_name)
 	 */
 	if (conn->tls_use_ssl & LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK)
 		server_name = NULL;
+	else if (conn->client_hostname) {
+		/*
+		 * BearSSL checks the name against the cert's dNSName SANs, or
+		 * its CN: it has nothing for a server reached by an address.
+		 * So it isn't asked, and wrap_end_chain() looks for the
+		 * address in the cert we captured.
+		 */
+		n = lws_parse_numeric_address(conn->client_hostname,
+					      conn->peer_ads,
+					      sizeof(conn->peer_ads));
+		if (n == 4 || n == 16) {
+			conn->peer_ads_len = (uint8_t)n;
+			server_name = NULL;
+		}
+	}
 	br_x509_minimal_vtable.start_chain(ctx, server_name);
 }
 
@@ -1147,6 +1265,17 @@ wrap_end_chain(const br_x509_class **ctx)
 {
 	lws_tls_conn *conn = lws_container_of((br_x509_minimal_context *)ctx, lws_tls_conn, x509_ctx);
 	unsigned err = br_x509_minimal_vtable.end_chain(ctx);
+
+	/*
+	 * The name is an address, so it is ours to check, see
+	 * wrap_start_chain().  BearSSL looks at the name before it looks at
+	 * who signed the chain, so a name that is wrong is what is reported
+	 * for an untrusted chain too, as LCCSCF_ALLOW_SELFSIGNED expects.
+	 */
+	if (conn->peer_ads_len && (!err || err == BR_ERR_X509_NOT_TRUSTED) &&
+	    !lws_x509_has_address(conn->peer_cert, conn->peer_ads,
+				  conn->peer_ads_len))
+		err = BR_ERR_X509_BAD_SERVER_NAME;
 
 	/*
 	 * record the real chain result for LWS_TLS_CERT_INFO_VERIFIED; the
