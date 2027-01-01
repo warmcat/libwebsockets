@@ -59,6 +59,16 @@ Run it under `timeout 20 python3 -u ...`: the whole log of a finished task
 arrives in a few seconds, so a longer timeout only waits longer.  Get the
 `problems` and `excerpts` first, they return at once.
 
+What a fuzz task finds is in neither an event's problems nor its log.  It
+goes to sai-server as a finding only admins can see (sai's
+`READMEs/README-findings.md`), and most come from idle tasks, which are in no
+event.  So a sanitizer report arrives pasted.  Its `file:line` says which
+branch was fuzzed: look at that line in each branch before anything else,
+since a stable branch can lack a fix main has had for weeks.  Reproduce it
+with the fuzz target built from that branch (`fuzz/README.md`), and leave the
+input in `fuzz/fuzz-<name>/seeds/`, which the `fuzz-<name>-smoke` test
+replays under the sanitizers.
+
 The fleet logs are what the Sai daemons themselves logged on every host
 (sai-server, sai-builder, sai-virt, sai-power), tagged with the build they
 were about.  They show what happened around a build that its task log
@@ -95,6 +105,14 @@ time, eg, a fedora VM's first lines came an hour early, so a time window
 can miss a VM's lines entirely.  If a source you expect is missing, ask
 for its host (`src=sai-vm-fedora44-*`) over a wider window and look at
 where its lines landed.
+
+A test that fails on one branch's event and passes on another's, on the
+same builder, with the same code in both, is usually the builder being
+busier for one of them.  Compare how long the same tests took in the two
+task logs before looking for a regression: with wolfSSL on the rk3588
+builder, every tls client test took 2 - 3 times longer in one event than
+in the other run at the same time, which put two tests with a 5s budget
+over it in one branch only.
 
 ## Windows
 
@@ -298,10 +316,15 @@ platforms" of one backend's dimension is usually a version split.
      earlier handshake (5.9.6 did not): tests that judge the cert served
      now must not resume;
    - with `WOLFSSL_SYS_CA_CERTS` a client ctx's first connection blocks
-     while the OS trust store loads: ~20ms on 5.8.x, 0.4 - 1s on 5.9.6,
-     more under sanitizers and load.  Tests that time a connection turn
-     the OS trust off, and the client's h3 grace period does not count
-     the session setup (`lws_tls_quic_session()`);
+     while the OS trust store loads: ~20ms on 5.8.x, 0.4 - 1.1s on 5.9.x,
+     and 1.7 - 5s on the rk3588 builder depending how busy it is.  The
+     connection loads it as it starts, before its dns lookup and connect
+     (`lws_tls_client_vhost_os_trust()`), so no server is timing its
+     handshake meanwhile; a Secure Streams trust store's vhost never
+     loads it.  A test that gives a client a fixed few seconds still
+     loses them: tests that time a connection turn the OS trust off, and
+     the client's h3 grace period does not count the session setup
+     (`lws_tls_quic_session()`);
    - 5.9.6's `wolfSSL_check_domain_name()` takes only a fully-qualified
      name or `localhost`: an address goes to `wolfSSL_check_ip_address()`,
      which older wolfSSL lacks, and a single-label name is refused;
