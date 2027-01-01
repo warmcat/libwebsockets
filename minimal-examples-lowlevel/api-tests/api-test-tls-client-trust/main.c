@@ -32,7 +32,7 @@
  *  - "c" again, reaching srv by an address its cert has: served
  *  - "c" again, reaching srv as an address its cert doesn't have: refused
  *
- * With --os-trust, only "g" and "h" are made, and run.  They have no CA of
+ * With --os-trust, "g" and "h" are made and run instead.  They have no CA of
  * their own and the OS trust store on, and are run with SSL_CERT_FILE naming
  * localhost-100y.cert, so the OS trust is all that lets them reach srv.  The
  * OS trust is loaded into a client ctx by its first connection, not when the
@@ -40,6 +40,9 @@
  *
  *  - "g": must be served, its connection loading the OS trust first
  *  - "h", created the same way, shares g's ctx: served too
+ *  - "pin", the vhost a Secure Streams policy makes for its trust store, which
+ *    holds only unrelated-ca.crt: a stream using it must be refused.  What a
+ *    policy pins is all its streams trust, whatever the OS trusts
  */
 
 #include <libwebsockets.h>
@@ -86,14 +89,25 @@ static const struct {
 #define CTT_BY_ADDRESS		0x200
 /* the case asks srv for an address its cert doesn't have: always refused */
 #define CTT_WRONG_ADDRESS	0x400
+/* the case is a secure stream whose policy pins unrelated-ca.crt: refused */
+#define CTT_SS_PINNED		0x800
 #define CTT_VH(_c)		((_c) & 0xff)
+
+#if defined(LWS_WITH_SECURE_STREAMS) && \
+    !defined(LWS_WITH_SECURE_STREAMS_STATIC_POLICY_ONLY)
+#define CTT_WITH_SS
+#endif
 
 /* b's outcome depends on whether the backend shares ctxs, it isn't checked */
 static const int cases_trust[] = { CTT_VH_A, CTT_VH_C, CTT_VH_D, CTT_VH_E,
 				   CTT_VH_F, CTT_VH_C | CTT_WRONG_NAME,
 				   CTT_VH_C | CTT_BY_ADDRESS,
 				   CTT_VH_C | CTT_WRONG_ADDRESS };
-static const int cases_os_trust[] = { CTT_VH_G, CTT_VH_H };
+static const int cases_os_trust[] = { CTT_VH_G, CTT_VH_H,
+#if defined(CTT_WITH_SS)
+				      CTT_SS_PINNED,
+#endif
+};
 
 static const int *cases = cases_trust;
 static int case_count = (int)LWS_ARRAY_SIZE(cases_trust);
@@ -112,11 +126,44 @@ static const char *server_addr = "localhost", *certs = ".",
 static int port = 7681, cur = -1, failures, result = 1, status;
 static char case_over;
 
+#if defined(CTT_WITH_SS)
+/* unrelated-ca.crt's DER, the way a policy holds a cert */
+static const char unrelated_ca_der_b64[] =
+	"MIIDdzCCAl+gAwIBAgIUEXIcrmXh32r8prI+eg4IIGJNdlMwDQYJKoZIhvcNAQEL"
+	"BQAwQjEbMBkGA1UECgwSbGlid2Vic29ja2V0cy10ZXN0MSMwIQYDVQQDDBpsd3Mg"
+	"Y2VydC1kaXN0IHRlc3QgbVRMUyBDQTAgFw0yNjA5MjgwNjIwMTZaGA8yMTI2MDkw"
+	"NDA2MjAxNlowQjEbMBkGA1UECgwSbGlid2Vic29ja2V0cy10ZXN0MSMwIQYDVQQD"
+	"DBpsd3MgY2VydC1kaXN0IHRlc3QgbVRMUyBDQTCCASIwDQYJKoZIhvcNAQEBBQAD"
+	"ggEPADCCAQoCggEBAJfDe4DLiIH9+/zMtAJlr19xZ5J0gOzBPUliTKtN4pzG9zhe"
+	"RY3wQJzJ5hrHHwNUZ89vBj8N+Mks6A39n0RJKBXbnaATDFBPCQyIzqcSsZwD7c+P"
+	"Ba2+94WnfgQ51ypRKC7QX0JcZsdQ/HUasWfHxyD4kgJXoBvwx7oogXc0DCyx7qJN"
+	"uWcHLZfFLs8Vb425Gidc53bu9MKQTE7F6RDA0UpAXn5O62+UJeWI2SOdFLcKCpLv"
+	"/Bm8q6JE5G+HLkrXNgxdruUpAVIIgp7KMVib1TqsgYpR96tw4fTFSI0w1Gt2sEk+"
+	"x8hpEHpSPmojpWSwhPuHjw130f/iUldOCZ5XA+sCAwEAAaNjMGEwHQYDVR0OBBYE"
+	"FNikdEIEBuWDCJDmCmx5Tr7SN/H7MB8GA1UdIwQYMBaAFNikdEIEBuWDCJDmCmx5"
+	"Tr7SN/H7MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3"
+	"DQEBCwUAA4IBAQAMAhqauEZnGIrgI8pByzJl4gPDCDxIy88YkSIDbob/J7iJ+Yvn"
+	"7ou/hx0GyJs284LylaEAVUrgn7kf0vtSZIvvAshL0PTBYhNOPRkVvSYV5x4+ah6H"
+	"3fEKfPj0r4RVMGxkzp39TH8l+0OTK2SUm23uyRMd8o9KdU47Ob6tV7/8B9x/Shph"
+	"O7XMK18mhSTI5Fp5SwbgZ5GFZbA+byhgvpsyZf6hx0Da+8WeG4IWvpUwtSO2m2D2"
+	"ynguXFR1W/NIN/qjh3xAukK52LaUD3O+Yjcga4cE+6+AO5pXLtrr8J2pghP3f8Ap"
+	"xIFyjohZF2ym7aI0EGyqe0tqrrpIIEJo+bfq";
+
+static char policy[sizeof(unrelated_ca_der_b64) + 1024];
+static struct lws_ss_handle *ss_pinned;
+#endif
+
 static void next_case(lws_sorted_usec_list_t *sul);
 
 static const char *
 case_name(char *buf, size_t len)
 {
+	if (cases[cur] & CTT_SS_PINNED) {
+		lws_snprintf(buf, len, "pin, a secure stream");
+
+		return buf;
+	}
+
 	lws_snprintf(buf, len, "%s%s%s%s", vhs[CTT_VH(cases[cur])].name,
 		     cases[cur] & CTT_WRONG_NAME ? ", wrong name" : "",
 		     cases[cur] & CTT_BY_ADDRESS ? ", by address" : "",
@@ -129,7 +176,8 @@ static void
 case_finish(const char *why)
 {
 	int want = vhs[CTT_VH(cases[cur])].served &&
-		   !(cases[cur] & (CTT_WRONG_NAME | CTT_WRONG_ADDRESS));
+		   !(cases[cur] & (CTT_WRONG_NAME | CTT_WRONG_ADDRESS |
+				   CTT_SS_PINNED));
 	char nb[32];
 	const char *name = case_name(nb, sizeof(nb));
 
@@ -206,11 +254,69 @@ callback_cli(struct lws *wsi, enum lws_callback_reasons reason,
 	return lws_callback_http_dummy(wsi, reason, user, in, len);
 }
 
+#if defined(CTT_WITH_SS)
+
+typedef struct ctt_ss {
+	struct lws_ss_handle	*ss;
+	void			*opaque_data;
+} ctt_ss_t;
+
+static lws_ss_state_return_t
+ctt_ss_rx(void *userobj, const uint8_t *buf, size_t len, int flags)
+{
+	return LWSSSSRET_OK;
+}
+
+static lws_ss_state_return_t
+ctt_ss_state(void *userobj, void *sh, lws_ss_constate_t state,
+	     lws_ss_tx_ordinal_t ack)
+{
+	ctt_ss_t *m = (ctt_ss_t *)userobj;
+
+	lwsl_ss_user(m->ss, "%s", lws_ss_state_name(state));
+
+	switch (state) {
+	case LWSSSCS_CONNECTED:
+		/* the server cert was accepted */
+		status = 1;
+		case_finish(NULL);
+		break;
+
+	case LWSSSCS_UNREACHABLE:
+	case LWSSSCS_ALL_RETRIES_FAILED:
+		case_finish(NULL);
+		break;
+
+	default:
+		break;
+	}
+
+	/* the stream is destroyed from outside its callbacks, by next_case() */
+
+	return LWSSSSRET_OK;
+}
+
+static const lws_ss_info_t ssi_ctt = {
+	.handle_offset			= offsetof(ctt_ss_t, ss),
+	.opaque_user_data_offset	= offsetof(ctt_ss_t, opaque_data),
+	.streamtype			= "pinned",
+	.rx				= ctt_ss_rx,
+	.state				= ctt_ss_state,
+	.user_alloc			= sizeof(ctt_ss_t),
+};
+
+#endif
+
 static void
 next_case(lws_sorted_usec_list_t *sul)
 {
 	struct lws_client_connect_info i;
 	char nb[32];
+
+#if defined(CTT_WITH_SS)
+	if (ss_pinned)
+		lws_ss_destroy(&ss_pinned);
+#endif
 
 	if (++cur >= case_count) {
 		result = !!failures;
@@ -224,6 +330,17 @@ next_case(lws_sorted_usec_list_t *sul)
 	case_over = 0;
 	lws_sul_schedule(context, 0, &sul_watchdog, watchdog_cb,
 			 CTT_CASE_TIMEOUT_S * LWS_US_PER_SEC);
+
+#if defined(CTT_WITH_SS)
+	if (cases[cur] & CTT_SS_PINNED) {
+		if (lws_ss_create(context, 0, &ssi_ctt, NULL, &ss_pinned,
+				  NULL, NULL) ||
+		    lws_ss_client_connect(ss_pinned))
+			case_finish("unable to start the stream");
+
+		return;
+	}
+#endif
 
 	memset(&i, 0, sizeof(i));
 	i.context		= context;
@@ -284,6 +401,26 @@ int main(int argc, const char **argv)
 	if (os) {
 		cases = cases_os_trust;
 		case_count = (int)LWS_ARRAY_SIZE(cases_os_trust);
+#if defined(CTT_WITH_SS)
+		/*
+		 * one streamtype, to srv, trusting the "pin" store alone,
+		 * with no retries
+		 */
+		lws_snprintf(policy, sizeof(policy),
+			"{\"release\":\"1\",\"product\":\"ctt\",\"schema-version\":1,"
+			 "\"retry\":[{\"none\":{\"backoff\":[],\"conceal\":0,"
+				"\"jitterpc\":0,\"svalidping\":30,\"svalidhup\":35}}],"
+			 "\"certs\":[{\"unrelated_ca\":\"%s\"}],"
+			 "\"trust_stores\":[{\"name\":\"pin\","
+				"\"stack\":[\"unrelated_ca\"]}],"
+			 "\"s\":[{\"pinned\":{"
+				"\"endpoint\":\"%s\",\"port\":%d,\"protocol\":\"h1\","
+				"\"http_method\":\"GET\",\"http_url\":\"\","
+				"\"retry\":\"none\","
+				"\"tls\":true,\"tls_trust_store\":\"pin\"}}]}",
+			unrelated_ca_der_b64, server_addr, port);
+		info.pss_policies_json = policy;
+#endif
 	}
 
 	signal(SIGINT, sigint_handler);
@@ -395,6 +532,10 @@ int main(int argc, const char **argv)
 
 bail:
 	lws_sul_cancel(&sul_watchdog);
+#if defined(CTT_WITH_SS)
+	if (ss_pinned)
+		lws_ss_destroy(&ss_pinned);
+#endif
 	lws_context_destroy(context);
 
 	if (ca_der)
