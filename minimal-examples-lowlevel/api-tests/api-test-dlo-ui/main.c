@@ -1953,6 +1953,8 @@ main(int argc, const char **argv)
 
 	info.port = 0;
 	info.vhost_name = "silent";
+	/* without this, what it accepts is http, which answers a tls hello */
+	info.options |= LWS_SERVER_OPTION_ADOPT_APPLY_LISTEN_ACCEPT_CONFIG;
 	info.protocols = protocols;
 	info.listen_accept_role = "raw-skt";
 	info.listen_accept_protocol = "silent";
