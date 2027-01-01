@@ -200,11 +200,14 @@ lws_state_notify_protocol_init(struct lws_state_manager *mgr,
 #if defined(LWS_WITH_SYS_DHCP_CLIENT)
 	if (target == LWS_SYSTATE_DHCP) {
 		/*
-		 * Don't let it past here until at least one iface has been
-		 * configured for operation with DHCP
+		 * With interfaces given to the lws dhcp client, don't let it
+		 * past here until one of them has a lease.  With none, eg, the
+		 * client is built in but the OS looks after the network, there
+		 * is nothing to wait for.
 		 */
 
-		if (!lws_dhcpc_status(context, NULL)) {
+		if (context->dhcpc_owner.count &&
+		    !lws_dhcpc_status(context, NULL)) {
 			lws_boot_wait(context, target, "lws dhcp client");
 			return 1;
 		}
