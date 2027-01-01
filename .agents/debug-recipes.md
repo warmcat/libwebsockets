@@ -17,6 +17,19 @@ these, plus reading, over brute-force looping.
    simulate NAT rebinding.  Some kernels have neither `netem` nor `prio`:
    `tc` says "Specified qdisc kind is unknown".  `nft` may still work in
    the namespace.
+ - **The lws DHCP client end to end**: it has no ctest (it needs a
+   `PF_PACKET` socket and to configure an interface), but `unshare -Urn`
+   gives both.  In the namespace, `ip link add v0 type veth peer name v1`,
+   bring both up, answer DISCOVER / REQUEST on `v0` from a small scratch
+   responder on an `AF_PACKET`, `SOCK_DGRAM` socket (it sees the IP header
+   on, as the client does), and run `lws-api-test-dhcpc -i v1`, or a
+   scratch client built with the library's `flags.make` against
+   `libwebsockets.a` to see private state.  A lease of 20s renews at 10s.
+   Don't give `v0` an address in the leased subnet: the lease's router is
+   then local and `SIOCADDRT` fails with ENETUNREACH.  `ip -ts monitor
+   route` shows what a renewal does to the routes; the kernel reports no
+   deletion for routes lost to an interface going down, only their
+   return.
  - **Force h3 → h2 fallback**: loopback QUIC always wins otherwise.  In
    the namespace, drop UDP to the server's port with nft:
 
