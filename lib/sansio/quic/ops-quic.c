@@ -6784,7 +6784,7 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 		    !(i->local_protocol_name &&
 		      !strcmp(i->local_protocol_name, "webtransport"))) {
 			if (lws_create_client_ws_object(i, wsi))
-				return 1;
+				goto bail;
 			wsi->do_ws = 1;
 		}
 #endif
@@ -6793,7 +6793,7 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
                 if (!wsi->quic.qn) {
                         wsi->quic.qn = lws_zalloc(sizeof(*wsi->quic.qn), "quic_netconn");
 			if (!wsi->quic.qn)
-				return 1;
+				goto bail;
 		}
 
 		wsi->quic.qn->nwsi = wsi;
@@ -6836,25 +6836,28 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 		/* Generate random CIDs */
 		dcid.len = 8;
 		if (lws_get_random(wsi->a.context, dcid.id, 8) != 8)
-			return 1;
+			goto bail;
 		wsi->quic.qn->rem_cid = dcid;
 		/* the server's original_destination_connection_id must be it */
 		wsi->quic.qn->orig_dcid = dcid;
 
 		wsi->quic.qn->loc_cid.len = 8;
-		if (lws_get_random(wsi->a.context, wsi->quic.qn->loc_cid.id, 8) != 8) return 1;
+		if (lws_get_random(wsi->a.context, wsi->quic.qn->loc_cid.id,
+				   8) != 8)
+			goto bail;
 
 		/* Derive Initial Keys */
-		if (lws_quic_derive_initial_keys(wsi, &dcid)) {
+		if (lws_fi(&wsi->fic, "quic_cli_initial_keys") ||
+		    lws_quic_derive_initial_keys(wsi, &dcid)) {
 			lwsl_wsi_err(wsi, "Failed to derive initial keys");
-			return 1;
+			goto bail;
 		}
 
 		{
 			uint8_t *local_tp_buf = lws_malloc(4096, "quic tp scratch");
 			if (!local_tp_buf) {
 				lwsl_wsi_err(wsi, "OOM allocating tp scratch buffer");
-				return 1;
+				goto bail;
 			}
 			uint8_t *tp = local_tp_buf;
 			uint8_t *tp_end = tp + 4096;
@@ -6915,7 +6918,7 @@ rops_client_bind_quic(struct lws *wsi, const struct lws_client_connect_info *i)
 tp_overflow2:
 			lws_free(local_tp_buf);
 			lwsl_wsi_err(wsi, "QUIC TX: tp buffer overflow");
-			return 1;
+			goto bail;
 tp_ok2:
 			;
 #undef LWS_QUIC_WRITE_TP_VARINT
@@ -6927,6 +6930,19 @@ tp_ok2:
 		return 1;
 	}
 	return 0;
+
+bail:
+	/*
+	 * Below zero is what says we failed: 1 is "bound", and the caller
+	 * would go on with a wsi that has no role.  The netconn goes with a
+	 * wsi in the quic role, eg, one the connect path put there before
+	 * binding it again for a learned alt-svc; for one that has no role
+	 * yet, nothing else will destroy what we made for it.
+	 */
+	if (wsi->role_ops != &role_ops_quic)
+		lws_quic_netconn_destroy(&wsi->quic.qn);
+
+	return -1;
 }
 #endif
 
