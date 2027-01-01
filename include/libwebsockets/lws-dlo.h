@@ -748,12 +748,27 @@ lws_dlo_ss_find(struct lws_context *cx, const char *url, lws_dlo_image_t *u);
  *
  * \param cx: the lws_context
  *
- * Returns nonzero if any image or stylesheet asset is being fetched, or is
- * queued waiting for an in-flight slot.  A document whose own stream has
- * ended should defer considering itself complete until this returns 0.
+ * Returns nonzero if any image or stylesheet asset, of any document being
+ * laid out in the context, is being fetched, or is queued waiting for an
+ * in-flight slot.
  */
 LWS_VISIBLE LWS_EXTERN int
 lws_dlo_ss_assets_active(struct lws_context *cx);
+
+/**
+ * lws_dlo_ss_assets_active_lhp() - are a document's assets fetching or queued?
+ *
+ * \param cx: the lws_context
+ * \param lhp: the document's html parser context
+ *
+ * Returns nonzero if an image or stylesheet asset the document asked for is
+ * being fetched, or is queued waiting for an in-flight slot.  A document
+ * whose own stream has ended defers considering itself complete until this
+ * returns 0: its last asset to finish resumes it.  Another document's assets
+ * don't count, since they only resume that document.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_dlo_ss_assets_active_lhp(struct lws_context *cx, struct lhp_ctx *lhp);
 
 /**
  * lws_dlo_ss_stop_any_active() - destroy all tracked document assets

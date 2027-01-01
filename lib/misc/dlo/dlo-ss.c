@@ -254,19 +254,34 @@ dlo_asset_holds_layout_up(const dloss_t *ds)
 	return 1;
 }
 
-static int
-dlo_assets_outstanding(struct lws_context *cx)
-{
-	/* a queued asset has not started, so it has no dimensions yet */
+/*
+ * Nonzero if an asset of the document lhp parses is outstanding, or with a
+ * NULL lhp, of any document.
+ *
+ * A context may be laying out several documents at once, eg, a ui's title
+ * strip and the page in its body.  An asset only ever resumes the document
+ * that asked for it, so a document must wait for its own alone: one that
+ * waited for another's was never resumed when that one arrived.
+ */
 
-	if (cx->pending_assets.head)
-		return 1;
+static int
+dlo_assets_outstanding(struct lws_context *cx, const lhp_ctx_t *lhp)
+{
+	lws_start_foreach_dll(struct lws_dll2 *, d,
+			      lws_dll2_get_head(&cx->pending_assets)) {
+		dloss_t *ds = lws_container_of(d, dloss_t, active_asset_list);
+
+		/* a queued asset has not started, so it has no dimensions yet */
+
+		if (!lhp || ds->lhp == lhp)
+			return 1;
+	} lws_end_foreach_dll(d);
 
 	lws_start_foreach_dll(struct lws_dll2 *, d,
 			      lws_dll2_get_head(&cx->active_assets)) {
 		dloss_t *ds = lws_container_of(d, dloss_t, active_asset_list);
 
-		if (dlo_asset_holds_layout_up(ds))
+		if ((!lhp || ds->lhp == lhp) && dlo_asset_holds_layout_up(ds))
 			return 1;
 	} lws_end_foreach_dll(d);
 
@@ -274,7 +289,7 @@ dlo_assets_outstanding(struct lws_context *cx)
 }
 
 /*
- * The last outstanding asset finished: resume a document that deferred
+ * The document's last outstanding asset finished: resume it if it deferred
  * deciding it was complete until its assets were done
  */
 static void
@@ -283,7 +298,7 @@ dlo_assets_maybe_drained(struct lws_context *cx, lhp_ctx_t *lhp)
 	/* a cancelled document must not be resumed by its assets draining */
 
 	if (lhp && !lhp->cancelled && lhp->await_assets &&
-	    !dlo_assets_outstanding(cx)) {
+	    !dlo_assets_outstanding(cx, lhp)) {
 		lhp->await_assets = 0;
 		lws_lhp_ss_html_parse_from_lhp(lhp);
 	}
@@ -1086,9 +1101,21 @@ int
 lws_dlo_ss_assets_active(struct lws_context *cx)
 {
 #if defined(LWS_WITH_SECURE_STREAMS)
-	return dlo_assets_outstanding(cx);
+	return dlo_assets_outstanding(cx, NULL);
 #else
 	(void)cx;
+	return 0;
+#endif
+}
+
+int
+lws_dlo_ss_assets_active_lhp(struct lws_context *cx, struct lhp_ctx *lhp)
+{
+#if defined(LWS_WITH_SECURE_STREAMS)
+	return dlo_assets_outstanding(cx, lhp);
+#else
+	(void)cx;
+	(void)lhp;
 	return 0;
 #endif
 }
