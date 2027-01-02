@@ -213,6 +213,10 @@ lws_socks5c_ads_server(struct lws_vhost *vh,
 
 	/* socks proxy */
 	if (info->socks_proxy_address) {
+		/* "" means explicitly no socks proxy, and no env fallback */
+		if (!info->socks_proxy_address[0])
+			return 0;
+
 		/* override for backwards compatibility */
 		if (info->socks_proxy_port)
 			vh->socks_proxy_port = info->socks_proxy_port;
