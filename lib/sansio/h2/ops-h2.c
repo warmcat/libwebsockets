@@ -921,6 +921,29 @@ rops_close_kill_connection_h2(struct lws *wsi, enum lws_close_status reason)
 			lwsl_wsi_info(wsi, "%s: couldn't queue RST_STREAM",
 				      __func__);
 	}
+#if defined(LWS_WITH_CLIENT)
+	else if (wsi->client_mux_substream &&
+		 !wsi->h2.END_STREAM &&
+		 wsi->h2.h2_state != LWS_H2_STATE_CLOSED &&
+		 wsi->h2.h2_state != LWS_H2_STATE_IDLE &&
+		 wsi->mux.parent_wsi &&
+		 !lwsi_close_started(wsi->mux.parent_wsi)) {
+		/*
+		 * The client counterpart: the stream is going away before the
+		 * peer ended its answer, eg, the user aborted the request.
+		 * Without a reset the server would go on producing the answer
+		 * for a stream nobody reads, for ever if it never ends, and
+		 * keep the stream open on the connection.  A stream never
+		 * sent (IDLE) has nothing to reset, nor has one the peer
+		 * ended or reset, nor one whose connection is closing, which
+		 * says it for every stream.
+		 */
+		if (lws_h2_rst_stream(wsi, H2_ERR_CANCEL,
+				      "request abandoned"))
+			lwsl_wsi_info(wsi, "%s: couldn't queue RST_STREAM",
+				      __func__);
+	}
+#endif
 
 	lwsl_info(" %s, his parent %s: siblings:\n", lws_wsi_tag(wsi), lws_wsi_tag(wsi->mux.parent_wsi));
 	lws_wsi_mux_dump_children(wsi);
