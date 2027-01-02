@@ -10,7 +10,7 @@ The `lws-dht-dnssec-monitor` plugin automates the tracking, signing, and uploadi
 5. Automatically signs (or re-signs) the zone if the upstream `.zone` file is newer than the `.signed` file, or if the DHT-detected external addresses its `${EXTIP4}` / `${EXTIP6}` records resolve to have changed (see below), and re-signs it when half of its signatures' validity has passed.  The signatures are valid for 6 days by default (`signature-duration`, or the UI's Signature Validity): every version of a zone ever signed verifies until its signatures expire, and a DHT node that never held the zone may be offered any of them, so the validity is kept short.
 6. Automatically publishes the resulting JWS payloads directly into the libwebsockets DHT for propagation: each one when it is (re)signed, and every one it finds at startup, since it can't know they were published before.  The DHT ignores a zone it already has, since it only takes a validly signed one with a later serial.  A publication the DHT peer does not answer is tried again after 30s, doubling up to every 10 minutes, until it gets through or the zone is signed again.
 
-This monitor is designed specifically to work in tandem with the [lws-acme-client](../acme-client/protocol_lws_acme_client.md) using the centralized multi-certificate management flow, allowing your LAN servers to handle thousands of domains securely.
+This monitor is designed specifically to work in tandem with the [lws-acme-client](../protocol_lws_acme_client/protocol_lws_acme_client.md) using the centralized multi-certificate management flow, allowing your LAN servers to handle thousands of domains securely.
 
 ### Web UI
 The plugin includes a set of HTML/JS/CSS assets for a modern, Web-based management UI that interfaces securely with the backend JSON WS proxy using stateless `lws_jwt_auth` API verification.
@@ -149,7 +149,7 @@ mount above always sends its own.
 
 ## Domain JSON Configuration (`$dns_base_dir/domains`)
 
-This plugin shares the exact same JSON format parsed by the [lws-acme-client](../acme-client/protocol_lws_acme_client.md). For every `<domain>` directory inside `$dns_base_dir/domains`:
+This plugin shares the exact same JSON format parsed by the [lws-acme-client](../protocol_lws_acme_client/protocol_lws_acme_client.md). For every `<domain>` directory inside `$dns_base_dir/domains`:
 
 1. The monitor looks for `$dns_base_dir/domains/<domain>/conf.d/<domain>.json` and extracts `common-name`. It can also extract custom generator keys like `"key-type"` (e.g. `RSA` or `EC`), `"key-curve"` (e.g. `P-256` or `P-384`), and `"key-bits"` (e.g. `4096`).
 2. It looks inside `$dns_base_dir/domains/<domain>/` for the respective `<domain>.zone` base file.
