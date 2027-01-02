@@ -82,6 +82,10 @@ const char * /* format an lws_fx_t into a buffer */
 lws_fx_string(const lws_fx_t *a, char *buf, size_t size
 ```
 
+Results too large to represent saturate at a whole part of +/-`INT32_MAX`
+rather than overflowing.  Dividing by zero, and the square root of a
+negative value, give zero.
+
 div and sqrt operations are iterative, up to 64 loops.  Multiply is relatively cheap
 since it devolves to four integer multiply-adds.  Add and Sub are trivially cheap.
 

@@ -112,6 +112,14 @@ static const struct {
 	{ {  7,         0 }, {   2, 0 }, {  3,  50000000 } },
 	{ { 255,        0 }, { 100, 0 }, {  2,  55000000 } },
 	{ {  5,         0 }, {   0, 0 }, {  0,         0 } },	/* / 0 */
+	/* whole part of the divisor, or of the quotient, at 2^30 and up */
+	{ { -4602, -81000000 }, { 2147483647, 0 }, { 0,     -214 } },
+	{ { 2000000000,   0 }, { 2000000000, 0 }, {  1,         0 } },
+	{ { 1073741824,   0 }, { 1073741824, 50000000 }, { 1,        0 } },
+	{ { 1073741824,   0 }, {   1, 0 }, { 1073741824,        0 } },
+	{ { 2147483647,   0 }, {  -1, 0 }, { -2147483647,       0 } },
+	{ { 1073741824,   0 }, {   0, 50000000 }, { INT32_MAX,  0 } },
+	{ { -2147483647,  0 }, {   0, 25000000 }, { -INT32_MAX, 0 } },
 };
 
 static const lws_fx_t fx_fix64_ref[] = {
@@ -287,6 +295,16 @@ main(int argc, const char **argv)
 	lws_fx_set(a, 2, 25000000);	/* 2.25 */
 	lws_fx_sqrt(&r, &a);
 	CHK(fx2d(&r) == 1.5, "sqrt 2.25 = %f", fx2d(&r));
+
+	/* a negative value has no real root: zero, whichever part is signed */
+
+	lws_fx_set(a, -4, 0);
+	lws_fx_sqrt(&r, &a);
+	CHK(!r.whole && !r.frac, "sqrt -4 = { %d, %d }", r.whole, r.frac);
+	a.whole = 0;
+	a.frac = -25000000;
+	lws_fx_sqrt(&r, &a);
+	CHK(!r.whole && !r.frac, "sqrt -0.25 = { %d, %d }", r.whole, r.frac);
 
 	lws_fx_set(a, -1, 50000000);
 	lws_fx_set(b, 1, 25000000);
