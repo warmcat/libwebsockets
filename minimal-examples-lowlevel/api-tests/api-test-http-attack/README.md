@@ -90,6 +90,9 @@ h2, raw frames:
 |hpack index past both tables, huffman EOS|GOAWAY COMPRESSION_ERROR|
 |hpack table size over the limit|clamped, served|
 |hpack table shrunk below the number of entries lws holds, then its newest entry referred to|served|
+|an hpack table size update after a field, or a third one in a header block|GOAWAY COMPRESSION_ERROR|
+|hpack table emptied by a size update of 0, then an index into it|GOAWAY COMPRESSION_ERROR|
+|hpack table emptied by a size update of 0 and given a size again, then an entry added and referred to|served|
 |frame over SETTINGS_MAX_FRAME_SIZE|GOAWAY FRAME_SIZE_ERROR|
 |WINDOW_UPDATE past 2^31 - 1|GOAWAY FLOW_CONTROL_ERROR|
 |a `get ` field smuggling a path, an uppercase field name, a pseudo-header name running on past one lws knows (`:methodx`)|GOAWAY PROTOCOL_ERROR|

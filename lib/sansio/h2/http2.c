@@ -1969,6 +1969,8 @@ lws_h2_parse_frame_header(struct lws *wsi)
 		h2n->cont_count = 0;
 		h2n->hpack_no_store = 0;
 		h2n->hpack_trailers_oversized = 0;
+		h2n->hpack_block_field = 0;
+		h2n->hpack_block_resizes = 0;
 		lwsl_info("HEADERS: frame header: sid = %u\n",
 				(unsigned int)h2n->sid);
 

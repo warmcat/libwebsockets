@@ -694,11 +694,10 @@ lws_token_from_index(struct lws *wsi, int index, const char **arg, int *len,
 
 	/*
 	 * dyn is the address of a member inside h2n and can never be NULL.
-	 * What is possible is the table storage is not allocated (it was
-	 * destroyed, eg, by a peer dynamic table size update of 0), or the
-	 * table is empty.  Either way there is nothing at this dynamic
-	 * index: treat it as the compression error it is rather than
-	 * dereferencing dyn->entries.
+	 * What is possible is the table storage is not allocated, or the
+	 * table is empty, eg, after a peer dynamic table size update of 0.
+	 * Either way there is nothing at this dynamic index: treat it as the
+	 * compression error it is rather than dereferencing dyn->entries.
 	 */
 	if (!dyn->entries || !dyn->used_entries) {
 		lwsl_info("%s: dynamic table empty for index %d\n", __func__,
@@ -941,6 +940,25 @@ lws_dynamic_token_insert(struct lws *wsi, int hdr_len, int lws_hdr_index,
 	return 0;
 }
 
+/* evict everything, oldest first: only the entries in use hold anything */
+
+static void
+lws_hpack_dynamic_empty(struct hpack_dynamic_table *dyn)
+{
+	int n;
+
+	while (dyn->entries && dyn->used_entries) {
+		n = lws_safe_modulo(dyn->pos - dyn->used_entries,
+				    dyn->num_entries);
+		if (n < 0)
+			n += dyn->num_entries;
+		lws_dynamic_free(dyn, n);
+	}
+
+	dyn->pos = 0;
+	dyn->virtual_payload_usage = 0;
+}
+
 int
 lws_hpack_dynamic_size(struct lws *wsi, int size)
 {
@@ -975,14 +993,15 @@ lws_hpack_dynamic_size(struct lws *wsi, int size)
 		  (unsigned int)nwsi->a.vhost->h2.set.s[H2SET_HEADER_TABLE_SIZE]);
 
 	if (!size) {
-		size = dyn->num_entries * 8;
 		/*
-		 * wsi here is normally the substream whose HEADERS block we
-		 * are interpreting; the dynamic table belongs to the network
-		 * connection.  destroy is a no-op on a wsi without h2n, so we
-		 * have to pass the network wsi we already resolved.
+		 * A table of no size holds nothing: its entries go, which
+		 * costs what the peer stored in it, and it keeps its slots.
+		 * Freeing the slots, to allocate as many again below, made
+		 * each of these updates cost a table of the size we
+		 * advertised, and a header block can be all updates.
 		 */
-		lws_hpack_destroy_dynamic_header(nwsi);
+		lws_hpack_dynamic_empty(dyn);
+		size = dyn->num_entries * 8;
 	}
 
 	if (size < 0) {
@@ -1016,9 +1035,9 @@ lws_hpack_dynamic_size(struct lws *wsi, int size)
 		min = dyn->used_entries;
 
 	/*
-	 * Nothing to do if the slot count is unchanged... but if the entries
-	 * storage went away (a resize to 0 destroys it above), we have to
-	 * fall through and reallocate, or the table stays unusable.
+	 * Nothing to do if the slot count is unchanged... but with no entries
+	 * storage yet, we have to fall through and allocate it, or the table
+	 * stays unusable.
 	 */
 	if (dyn->entries && size == dyn->num_entries)
 		return 0;
@@ -1033,8 +1052,8 @@ lws_hpack_dynamic_size(struct lws *wsi, int size)
 		goto bail;
 
 	/*
-	 * The entries storage may have gone away above, if this is a move
-	 * away from a table size of 0... there is nothing to evict then.
+	 * There may be no entries storage yet, if this is the first time the
+	 * table is given a size... there is nothing to evict then.
 	 */
 	while (dyn->entries && dyn->virtual_payload_usage && dyn->used_entries &&
 	       dyn->virtual_payload_usage > dyn->virtual_payload_max) {
@@ -1130,10 +1149,9 @@ lws_hpack_destroy_dynamic_header(struct lws *wsi)
 	 * state as well, or later users of the table trust used_entries
 	 * and virtual_payload_usage that describe freed storage.
 	 *
-	 * num_entries is left alone... it describes the current slot
-	 * capacity, which lws_hpack_dynamic_size() still needs after
-	 * calling us on a resize to zero (and at teardown, h2n is freed
-	 * whole immediately afterwards anyway).
+	 * num_entries is left alone... it describes the slot capacity
+	 * the storage had, and at teardown, the only time we are called,
+	 * h2n is freed whole immediately afterwards anyway.
 	 */
 	dyn->used_entries = 0;
 	dyn->pos = 0;
@@ -1702,6 +1720,10 @@ int lws_hpack_interpret(struct lws *wsi, unsigned char c)
 		h2n->custom_name = 0;
 		ah->parser_state = 255;
 
+		/* all but a table size update (001xxxxx) is a field */
+		if ((c & 0xe0) != 0x20)
+			h2n->hpack_block_field = 1;
+
 		if (c & 0x80) { /* 1....  indexed header field only */
 			/* just a possibly-extended integer */
 			h2n->hpack_type = HPKT_INDEXED_HDR_7;
@@ -1814,6 +1836,22 @@ int lws_hpack_interpret(struct lws *wsi, unsigned char c)
 
 		case 0x20:
 		case 0x30: /* header table size update */
+			/*
+			 * RFC 7541 4.2: size updates come at the beginning of
+			 * a header block, and an encoder has at most two to
+			 * send there, the smallest size since its last block,
+			 * then the one it settled on.  Each can cost us a
+			 * table of the size we advertised, so what no encoder
+			 * sends is refused, not paid for a byte at a time.
+			 */
+			if (h2n->hpack_block_field ||
+			    h2n->hpack_block_resizes == 2)
+				return lws_h2_goaway(nwsi,
+					      H2_ERR_COMPRESSION_ERROR,
+					      "dyntable resize not at start");
+			h2n->hpack_block_resizes = (unsigned int)
+					(h2n->hpack_block_resizes + 1) & 3;
+
 			/* possibly-extended size value (5) */
 			lwsl_header("HPKT_SIZE_5 %x\n", c &0x1f);
 			h2n->hpack_type = HPKT_SIZE_5;

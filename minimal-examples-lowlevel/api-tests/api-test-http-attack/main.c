@@ -2422,6 +2422,88 @@ b_hpack_table_shrink(struct txb *t)
 	return 5;
 }
 
+/*
+ * RFC 7541 4.2: dynamic table size updates come at the beginning of a header
+ * block, and an encoder has at most two to send there.  One can cost lws a
+ * table of the size it advertised, so one after a field, or a third, is a
+ * decoding error, not something the peer can have as often as it likes.
+ */
+
+static uint32_t
+b_hpack_resize_after_field(struct txb *t)
+{
+	uint8_t hb[512], *p = hp_request(hb, HP_METHOD_GET, "/alive");
+
+	p = hp_int(p, 0x20, 5, 64);
+	/* so it isn't refused for being the last thing in the block */
+	p = hp_lit(p, HP_IDX_USER_AGENT, "a", 1);
+	h2_preface(t);
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+
+	return 1;
+}
+
+static uint32_t
+b_hpack_resize_thrice(struct txb *t)
+{
+	uint8_t hb[512], *p = hp_int(hb, 0x20, 5, 0);
+
+	p = hp_int(p, 0x20, 5, 4096);
+	p = hp_int(p, 0x20, 5, 0);
+	p = hp_request(p, HP_METHOD_GET, "/alive");
+	h2_preface(t);
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 1, hb,
+		 lws_ptr_diff_size_t(p, hb));
+
+	return 1;
+}
+
+/*
+ * A size update of 0 empties the table, and one after it gives it a size
+ * again: the two an encoder sends after its table was taken away and given
+ * back.  What was in the table is gone, and it takes entries as before.
+ */
+
+static uint32_t
+b_hpack_emptied_index(struct txb *t)
+{
+	uint8_t hb[64], *p = hp_int(hb, 0x20, 5, 0);
+
+	h2_preface(t);
+	h2_get_indexing(t, 1, "/alive");
+
+	*p++ = HP_METHOD_GET;
+	*p++ = HP_SCHEME_HTTP;
+	p = hp_lit(p, HP_IDX_AUTHORITY, "localhost", 9);
+	p = hp_int(p, 0x80, 7, HP_IDX_DYN_NEWEST);
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 3, hb,
+		 lws_ptr_diff_size_t(p, hb));
+
+	return 3;
+}
+
+static uint32_t
+b_hpack_emptied_refilled(struct txb *t)
+{
+	uint8_t hb[64], *p = hp_int(hb, 0x20, 5, 0);
+
+	h2_preface(t);
+	h2_get_indexing(t, 1, "/gone");
+
+	p = hp_int(p, 0x20, 5, 4096);
+	*p++ = HP_METHOD_GET;
+	*p++ = HP_SCHEME_HTTP;
+	p = hp_lit(p, HP_IDX_AUTHORITY, "localhost", 9);
+	p = hp_lit_indexing(p, HP_IDX_PATH, "/alive", 6);
+	h2_frame(t, H2_HEADERS, H2F_END_STREAM | H2F_END_HEADERS, 3, hb,
+		 lws_ptr_diff_size_t(p, hb));
+
+	h2_get_indexed(t, 5);
+
+	return 5;
+}
+
 static const struct h2_attack h2_attacks[] = {
 	{ "bad preface", b_bad_preface, V_NO_2XX, 0, 0, NULL },
 	{ "CONTINUATION flood", b_continuation_flood, V_GOAWAY,
@@ -2445,6 +2527,15 @@ static const struct h2_attack h2_attacks[] = {
 	  V_ECHO, 200, 0, NULL },
 	{ "hpack table shrunk below the entries lws holds",
 	  b_hpack_table_shrink, V_ECHO, 200, 0, NULL },
+	{ "hpack table size update after a field",
+	  b_hpack_resize_after_field, V_GOAWAY, H2_ERR_COMPRESSION_ERROR, 0,
+	  NULL },
+	{ "a third hpack table size update in a block", b_hpack_resize_thrice,
+	  V_GOAWAY, H2_ERR_COMPRESSION_ERROR, 0, NULL },
+	{ "hpack index into a table emptied by a size update of 0",
+	  b_hpack_emptied_index, V_GOAWAY, H2_ERR_COMPRESSION_ERROR, 0, NULL },
+	{ "hpack table emptied, given a size again and used",
+	  b_hpack_emptied_refilled, V_ECHO, 200, 0, NULL },
 #if defined(LWS_WITH_CUSTOM_HEADERS)
 	{ "custom field from the dynamic table", b_custom_indexed, V_ECHO,
 	  200, 0, "/alive xe=a" },
