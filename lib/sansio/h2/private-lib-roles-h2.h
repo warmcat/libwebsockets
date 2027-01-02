@@ -327,6 +327,10 @@ struct lws_h2_netconn {
 	unsigned int is_first_header_char:1;
 	unsigned int zero_huff_padding:1;
 	unsigned int last_action_dyntable_resize:1;
+	/* a field has begun in the header block being decoded */
+	unsigned int hpack_block_field:1;
+	/* the dynamic table size updates that block has had so far */
+	unsigned int hpack_block_resizes:2;
 
 	uint32_t hdr_idx;
 	uint32_t hpack_len;
