@@ -273,6 +273,14 @@ and `READMEs/README.sans-io-port.md`; read those before changing either.
  - **h2/h3 trailers never reach the request headers:**
    `lws_h2_hpack_no_store()` gates every hpack store once the stream has
    left `LRS_HEADERS`, and h3 drops trailer fields after validating them.
+ - **The hpack dynamic table is a slot array of its size / 8 entries**,
+   8192 slots and ~200KiB at the 65536 lws advertises, allocated per
+   connection.  Nothing a byte of a header block can ask for may allocate,
+   clear or walk all of it: a table size update of 0 (`0x20`) did all
+   three, and one frame of them took seconds.  Size updates are now only
+   taken at the start of a header block, at most two (RFC 7541 4.2), and
+   one of 0 evicts the entries in use and keeps the slots.  Cost any new
+   hpack / qpack instruction by what the peer paid to send it.
  - **JWT cookies are interchangeable across purposes.**
    `lws_jwt_get_http_cookie_validate_jwt()` checks signature, iss, aud,
    nbf, exp and sub only; the client chooses the cookie name.  Two cookies

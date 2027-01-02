@@ -69,6 +69,13 @@ with the fuzz target built from that branch (`fuzz/README.md`), and leave the
 input in `fuzz/fuzz-<name>/seeds/`, which the `fuzz-<name>-smoke` test
 replays under the sanitizers.
 
+A finding sai calls "unknown" can be a `slow-unit-<sha1>`: there is no
+sanitizer report, only an input that took seconds, given in the log as
+`Base64:`.  Decode it and time the target on it.  `LWS_FUZZ_VERBOSE=1` shows
+what lws was doing: a log line repeated thousands of times is the loop.  It
+is the peer's bytes buying that much of our cpu, so treat it as a defect in
+the library, not in the fuzzer.
+
 The fleet logs are what the Sai daemons themselves logged on every host
 (sai-server, sai-builder, sai-virt, sai-power), tagged with the build they
 were about.  They show what happened around a build that its task log
