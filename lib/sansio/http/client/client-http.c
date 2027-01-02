@@ -1651,6 +1651,35 @@ lws_http_client_response_is_interim(struct lws *wsi)
 }
 
 /*
+ * A guy that was queued on a connection that turned out not to be kept alive
+ * has never had a connection of his own.  Restart him from connect2, where
+ * he will make one.  This runs from the event loop, not from inside the
+ * leader's handshake interpretation that dequeued him, and if the connect
+ * fails, he is closed and his user is told.
+ */
+static void
+lws_client_restart_dequeued(lws_sorted_usec_list_t *sul)
+{
+	struct lws *wsi = lws_container_of(sul, struct lws, sul_timeout);
+
+	/*
+	 * As a redirect's restart does: he is a client in LRS_UNCONNECTED,
+	 * so the attach goes on to start his transport, dns first.  If that
+	 * fails he has been closed, and his user told, and is gone.
+	 */
+	switch (lws_header_table_attach(wsi, 0)) {
+	case LWS_AH_ATTACH_OK:
+	case LWS_AH_ATTACH_WAITING: /* the connect starts when he gets one */
+	case LWS_AH_ATTACH_WSI_GONE:
+		break;
+	default:
+		lws_close_free_wsi(wsi, LWS_CLOSE_STATUS_NOSTATUS,
+				   "restart dequeued: no ah");
+		break;
+	}
+}
+
+/*
  * Returns LWS_HPI_RET_HANDLED, or when the response ended the wsi's part in
  * this pass, what the close of it said: LWS_HPI_RET_WSI_ALREADY_DIED, it was
  * freed, or LWS_HPI_RET_CLOSING, it lives on, in its close or restarted to
@@ -2092,7 +2121,21 @@ lws_client_interpret_server_handshake(struct lws *wsi)
 
 				/* go back to "trying to connect" state */
 				lws_wsi_event_role(ww, LWS_WSIEV_RESTART, rops);
-				ww->user_space = NULL;
+				/*
+				 * Keep his user_space: it is his user's, and
+				 * the restart still reports to it
+				 */
+				if (ww->close_decided)
+					/*
+					 * His close (eg, an abort) is already
+					 * armed on his sul_timeout: don't
+					 * restart him, let it close him
+					 */
+					continue;
+
+				lws_sul_schedule(ww->a.context, ww->tsi,
+						 &ww->sul_timeout,
+						 lws_client_restart_dequeued, 1);
 			} lws_end_foreach_dll_safe(d, d1);
 			lws_vhost_unlock(wsi->a.vhost);
 		}
