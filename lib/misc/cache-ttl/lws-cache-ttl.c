@@ -217,6 +217,75 @@ lws_cache_write_through(struct lws_cache_ttl_lru *cache,
 }
 
 /*
+ * How long L1 may answer a lookup by itself when the backing store could not
+ * be asked, eg, because another process held the cookie jar lock
+ */
+#define LWS_CACHE_BS_RETRY_US (1 * LWS_US_PER_SEC)
+
+/*
+ * Add the unexpired items in L1 that match wildcard_key by the rules of the
+ * backing store level, and are not on results_owner already
+ */
+
+static int
+__lws_cache_lookup_l1(struct lws_cache_ttl_lru *l1,
+		      struct lws_cache_ttl_lru *backing,
+		      const char *wildcard_key, lws_dll2_owner_t *results_owner)
+{
+	lws_usec_t now = lws_cx_now(l1->info.cx, l1->info.tsi);
+	lws_dll2_owner_t l1_owner;
+
+	memset(&l1_owner, 0, sizeof(l1_owner));
+
+	/*
+	 * L1's own wildcard rules may not be the backing store's (eg, the
+	 * cookie path match), so take all of L1 and match it ourselves
+	 */
+	if (l1->info.ops->lookup(l1, "*", &l1_owner)) {
+		lws_cache_clear_matches(&l1_owner);
+		return 1;
+	}
+
+	lws_start_foreach_dll_safe(struct lws_dll2 *, d, d1,
+				   lws_dll2_get_head(&l1_owner)) {
+		lws_cache_match_t *m = lws_container_of(d, lws_cache_match_t,
+							list);
+		const char *tag = (const char *)&m[1];
+		char dupe = 0;
+
+		lws_dll2_remove(d);
+
+		if (*tag == META_ITEM_LEADING ||
+		    (m->expiry && m->expiry <= now) ||
+		    backing->info.ops->tag_match(backing, wildcard_key, tag, 1)) {
+			lws_free(m);
+			continue;
+		}
+
+		lws_start_foreach_dll(struct lws_dll2 *, e,
+				      lws_dll2_get_head(results_owner)) {
+			lws_cache_match_t *i = lws_container_of(e,
+						lws_cache_match_t, list);
+
+			if (i->tag_size == m->tag_size &&
+			    !strcmp(tag, (const char *)&i[1])) {
+				dupe = 1;
+				break;
+			}
+		} lws_end_foreach_dll(e);
+
+		if (dupe) {
+			lws_free(m);
+			continue;
+		}
+
+		lws_dll2_add_tail(&m->list, results_owner);
+	} lws_end_foreach_dll_safe(d, d1);
+
+	return 0;
+}
+
+/*
  * We want to make a list of unique keys that exist at any cache level
  * matching a wildcard search key.
  *
@@ -232,7 +301,7 @@ __lws_cache_lookup(struct lws_cache_ttl_lru *cache, const char *wildcard_key,
 	lws_usec_t expiry = 0;
 	uint8_t *p, *temp;
 	size_t sum = 0;
-	int n;
+	int n, bs_failed = 0;
 
 	memset(&results_owner, 0, sizeof(results_owner));
 
@@ -252,12 +321,42 @@ __lws_cache_lookup(struct lws_cache_ttl_lru *cache, const char *wildcard_key,
 		cache = cache->info.parent;
 
 	if (cache->info.ops->lookup(cache, wildcard_key, &results_owner)) {
-		/* eg, OOM */
+		/*
+		 * eg, OOM, or the cookie jar is locked by another process,
+		 * which we don't wait for.  L1 can still answer for what it
+		 * holds, but only briefly: the backing store has to be asked
+		 * again soon.
+		 */
 
 		lwsl_cache("%s: bs lookup fail\n", __func__);
 
 		lws_cache_clear_matches(&results_owner);
+		bs_failed = 1;
+	}
+
+	/*
+	 * When the backing store could not be asked at all, eg, another
+	 * process held the cookie jar lock, L1 may still hold items the
+	 * backing store does not: writes L1 accepted while the backing
+	 * store was refusing them.  Answer from those, matched with the
+	 * rules of the backing store level.  A backing store that did
+	 * answer is authoritative, so do not top its results up from L1:
+	 * an item it refused, eg, an unsafe cookie name, must not leak
+	 * back in from L1.
+	 */
+
+	if (bs_failed && l1 != cache &&
+	    __lws_cache_lookup_l1(l1, cache, wildcard_key, &results_owner)) {
+		lws_cache_clear_matches(&results_owner);
 		return 1;
+	}
+
+	if (bs_failed) {
+		lws_usec_t retry = lws_cx_now(l1->info.cx, l1->info.tsi) +
+				   LWS_CACHE_BS_RETRY_US;
+
+		if (!expiry || retry < expiry)
+			expiry = retry;
 	}
 
 	/*
